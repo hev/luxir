@@ -536,6 +536,7 @@ struct FieldCompiler {
         case FieldClass::ID:     index = IndexMode::MATCH; break;
         case FieldClass::STRING: index = IndexMode::MATCH; break;
         case FieldClass::TEXT:   index = IndexMode::MATCH; break;
+        case FieldClass::SPARSE_VECTOR: index = IndexMode::MATCH; break;
         case FieldClass::INT:    index = IndexMode::NONE; break;
         default: index = IndexMode::NONE; break;
       }
@@ -546,6 +547,7 @@ struct FieldCompiler {
         case FieldClass::ID:     column = true; break;
         case FieldClass::STRING: column = true; break;
         case FieldClass::TEXT:   column = false; break;
+        case FieldClass::SPARSE_VECTOR: column = false; break;
         case FieldClass::INT:    column = true; break;
         default: column = true; break;
       }
@@ -555,6 +557,12 @@ struct FieldCompiler {
       throw SchemaError(
         "column=true is not supported for analyzed text fields; use string for a sortable/facetable lexical value "
         "(field: " + std::string(name) + ")");
+    }
+    if (r.type == FieldClass::SPARSE_VECTOR && column) {
+      throw SchemaError("column=true is not supported for sparse_vector fields (field: " + std::string(name) + ")");
+    }
+    if (r.type == FieldClass::SPARSE_VECTOR && index == IndexMode::NONE) {
+      throw SchemaError("index=none is not supported for sparse_vector fields (field: " + std::string(name) + ")");
     }
 
     if (r.longTerms) {
@@ -608,6 +616,8 @@ struct FieldCompiler {
     if (index == IndexMode::MATCH) {
       if (r.type == FieldClass::TEXT) {
         flags |= FieldType::INDEX_DOCS_FREQS_POSITIONS;
+      } else if (r.type == FieldClass::SPARSE_VECTOR) {
+        flags |= FieldType::INDEX_DOCS_FREQS;
       } else {
         flags |= FieldType::INDEX_DOCS;
       }
@@ -675,6 +685,9 @@ struct FieldCompiler {
       case FieldClass::GEO_POINT:
         ft = std::make_shared<GeoPointFieldType>(name, flags, r.geoIgnoreMalformed.value_or(false),
                                                  r.geoIgnoreZValue.value_or(true));
+        break;
+      case FieldClass::SPARSE_VECTOR:
+        ft = std::make_shared<SparseVectorFieldType>(name, flags);
         break;
       case FieldClass::VECTOR: {
         // VECTOR is always fixed-size (every value in a segment must share dims).

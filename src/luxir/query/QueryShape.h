@@ -50,6 +50,8 @@ inline Query::ScoreProfile scoreProfile(const Query& query) {
     case QueryKind::ALL:
       return Query::ScoreProfile::automatic(1.0f);
     case QueryKind::TERM:
+    case QueryKind::SPARSE_TERM:
+    case QueryKind::SPARSE:
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FORCE_PREPARE:
@@ -84,6 +86,8 @@ inline bool canOmitWeightForCacheFirstMembership(const Query& query) {
       return canOmitWeightForCacheFirstMembership(
           *static_cast<const DisMaxQuery&>(query).getMembership());
     case QueryKind::TERM:
+    case QueryKind::SPARSE_TERM:
+    case QueryKind::SPARSE:
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FUZZY:
@@ -126,6 +130,8 @@ inline bool exactDomainIdentity(const Query& query) {
     case QueryKind::ALL:
       return true;
     case QueryKind::TERM:
+    case QueryKind::SPARSE_TERM:
+    case QueryKind::SPARSE:
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::DIS_MAX:
@@ -176,6 +182,8 @@ inline bool directCountAvailable(const Query& query, IndexReader& reader) {
     case QueryKind::ALL:
     case QueryKind::NONE:
       return true;
+    case QueryKind::SPARSE_TERM:
+    case QueryKind::SPARSE:
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FORCE_PREPARE:
@@ -218,6 +226,7 @@ inline bool hasRequiredConjunction(const Query& query) {
 inline Query::VerificationWork membershipVerificationWork(const Query& query) {
   switch (query.getKind()) {
     case QueryKind::TERM:
+    case QueryKind::SPARSE_TERM:
     case QueryKind::COMBINED_FIELDS:
       return Query::VerificationWork::ABSENT;
     case QueryKind::PHRASE:
@@ -236,6 +245,7 @@ inline Query::VerificationWork membershipVerificationWork(const Query& query) {
     case QueryKind::DIS_MAX:
       return membershipVerificationWork(
           *static_cast<const DisMaxQuery&>(query).getMembership());
+    case QueryKind::SPARSE:
     case QueryKind::FORCE_PREPARE:
     case QueryKind::FUZZY:
     case QueryKind::NUMERIC_PREDICATE:

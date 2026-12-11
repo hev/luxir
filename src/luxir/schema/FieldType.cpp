@@ -14,7 +14,7 @@ namespace luxir {
 
 std::string_view FieldType::typeName(Type type) {
   static constexpr std::string_view names[] = {
-    "none", "string", "text", "bin", "int", "float", "double", "id", "vector", "date", "geo_point"
+    "none", "string", "text", "bin", "int", "float", "double", "id", "vector", "date", "geo_point", "sparse_vector"
   };
   return (unsigned)type < std::size(names) ? names[(unsigned)type] : "unknown";
 }
@@ -25,7 +25,7 @@ uint32_t FieldType::typeParameters(Type type, uint32_t typeFlags) {
       DateFieldType::unitFromTypeFlags(typeFlags);
       return typeFlags;
     case NONE: case STRING: case TEXT: case BIN: case INT: case FLOAT:
-    case DOUBLE: case ID: case VECTOR: case GEO_POINT:
+    case DOUBLE: case ID: case VECTOR: case GEO_POINT: case SPARSE_VECTOR:
       if (typeFlags == 0) return 0;
       throw std::runtime_error(std::format(
           "Unknown type flags 0x{:x} for persisted field type '{}'", typeFlags, typeName(type)));

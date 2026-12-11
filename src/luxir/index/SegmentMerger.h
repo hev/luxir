@@ -840,7 +840,8 @@ private:
     if (type == FieldType::Type::STRING && (allFlags & FieldType::INDEX_DOCS) != 0) {
       return MergeCostModel::ORD_COL_STREAMS;
     }
-    if (type == FieldType::Type::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
+    if ((type == FieldType::Type::TEXT || type == FieldType::Type::SPARSE_VECTOR)
+        && (allFlags & FieldType::INDEX_DOCS) != 0) {
       return MergeCostModel::TEXT_STREAMS;
     }
     if ((type == FieldType::Type::STRING || type == FieldType::Type::VECTOR)
@@ -1774,6 +1775,8 @@ private:
       // Non-indexed string/binary column (column-only storage).  Vector columns use
       // the same fixed-size binary blob format (VectorHandler extends StrColHandler).
       mergeStrCol(sortedFields, postingsWriter, outputFieldInfo);
+    } else if (type == FieldType::Type::SPARSE_VECTOR) {
+      // Postings-only field (f16 weights in the freq slot); no column to merge.
     } else {
       // int column that is not an ord column (assume all other field types have this (currently true)
       std::vector<BKDWriter::Point> geoPoints;

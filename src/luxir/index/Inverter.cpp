@@ -15,6 +15,7 @@
 #include "luxir/index/handler/IntColHandler.h"
 #include "luxir/index/handler/StrHandler.h"
 #include "luxir/index/handler/FullTextHandler.h"
+#include "luxir/index/handler/SparseVectorHandler.h"
 
 namespace luxir {
 
@@ -152,6 +153,9 @@ Inverter::IndexHandler& Inverter::createPhysicalHandler(
       break;
     case FieldType::Type::VECTOR:
       fieldHandler = pool.make_unique<handler::VectorHandler>(*this, name, fieldType);
+      break;
+    case FieldType::Type::SPARSE_VECTOR:
+      fieldHandler = pool.make_unique<handler::SparseVectorHandler>(*this, name, fieldType);
       break;
     default:
       throw std::runtime_error("Unknown field type: " + std::string(name));

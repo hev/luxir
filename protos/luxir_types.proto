@@ -344,6 +344,7 @@ message Query {
     MultiMatchQuery multi_match = 20; // one text over several weighted fields
     DisMaxQuery dis_max = 25;       // best query score plus tie times the other scores
     PluginQuery plugin = 26;        // a query type registered by a compiled-in plugin
+    SparseQuery sparse = 27;        // sparse dot-product query over f16 postings
   }
 }
 
@@ -565,6 +566,18 @@ message AnyOfQuery {
 message PluginQuery {
   string name = 1;
   map<string, Val> params = 2;
+}
+
+// Sparse dot-product query over a sparse_vector field.  Each term's weight
+// is f16-encoded in the postings freq slot; the scorer computes
+// sum(q_w * decode_f16(doc_freq)).  Accepts either a string-keyed map
+// ({"field": "splade", "vector": {"apple": 1.42}}) or integer-indexed
+// parallel arrays ({"field": "splade", "indices": [104], "values": [1.42]}).
+message SparseQuery {
+  string field = 1;
+  map<string, float> vector = 2;
+  repeated int32 indices = 3;
+  repeated float values = 4;
 }
 
 // Matches documents whose field value falls in the given range.  All bounds
@@ -2280,6 +2293,7 @@ message FieldDef {
     VECTOR = 7;    // dense float vector
     DATE = 8;      // timestamp, stored as int64 units since the Unix epoch (see unit)
     GEO_POINT = 9; // latitude/longitude point
+    SPARSE_VECTOR = 10; // learned sparse weights (SPLADE, BGE-M3)
   }
   optional FieldClass type = 2; // required unless inherited from parent
 

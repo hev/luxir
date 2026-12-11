@@ -51,7 +51,8 @@ public:
     ID,       // unique id field
     VECTOR,   // dense float vector; column-stored as fixed-size bytes
     DATE,     // timestamp; column-stored as int64 epoch units (default ms)
-    GEO_POINT // latitude/longitude point; packed into one int64 column value
+    GEO_POINT, // latitude/longitude point; packed into one int64 column value
+    SPARSE_VECTOR // learned sparse weights (SPLADE, BGE-M3); f16-in-freq postings
   };
 
   static std::string_view typeName(Type type);
@@ -348,6 +349,14 @@ public:
     : FieldType(name, FieldType::GEO_POINT, flags),
       ignoreMalformed(ignoreMalformed), ignoreZValue(ignoreZValue) {
   }
+};
+
+// Learned sparse vector field (SPLADE, BGE-M3, BM42). Each term's weight is
+// stored as an f16 bit pattern in the postings freq slot (INDEX_DOCS_FREQS).
+class SparseVectorFieldType : public FieldType {
+public:
+  SparseVectorFieldType(std::string_view name, int flags = INDEX_DOCS_FREQS)
+    : FieldType(name, FieldType::SPARSE_VECTOR, flags) {}
 };
 
 // Unique id field

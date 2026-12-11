@@ -77,6 +77,7 @@ class ProtobufQueryParser {
   Query* parseRescore(const luxir::api::RescoreQuery& rescoreQuery);
   Query* parseMultiMatch(const luxir::api::MultiMatchQuery& query);
   Query* parseDisMax(const luxir::api::DisMaxQuery& query);
+  Query* parseSparse(const luxir::api::SparseQuery& query);
   Query* parsePlugin(const luxir::api::PluginQuery& query);
 
   static std::optional<float> constantOutput(const ValueProgram& program);

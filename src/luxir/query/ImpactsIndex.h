@@ -10,6 +10,7 @@
 
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/search/Similarity.h"
+#include "luxir/util/Float16.h"
 #include "luxir/util/MemPool.h"
 
 namespace luxir {
@@ -62,6 +63,7 @@ private:
   Similarity::BM25Scorer* simScorer = nullptr;
   float boost = 1.0f;
   bool useFrontierBound = true;
+  bool sparse = false;
   bool lazyGroupHeaders = false;
   float globalMax = 0.0f;
 
@@ -85,10 +87,12 @@ private:
   }
 
   float scoreImpact(int32_t tf, int32_t norm) const {
+    if (sparse) return boost * decodeF16((uint16_t)tf);
     return boost * simScorer->score((float) tf, (int64_t) norm);
   }
 
   float scoreFrontier(const DocsEnumMeta::GroupImpactHeader& header) const {
+    if (sparse) return scoreImpact(header.spanMaxTf, header.spanMinNorm);
     if (useFrontierBound && !header.frontierNorms.empty()) {
       return simScorer->scoreFrontier(header.frontierNorms, header.frontierTfBytes,
                                       header.frontierTfWidth, boost);
@@ -223,6 +227,7 @@ public:
     simScorer = &simScorer_;
     boost = boost_;
     useFrontierBound = useFrontierBound_;
+    sparse = false;
     lazyGroupHeaders = false;
     globalMax = 0.0f;
     count = docsEnum_.numImpactBlocks();
@@ -289,6 +294,71 @@ public:
         groupUpper[g] = scoreImpact(groups.spanMaxTfs[(size_t) g],
                                     groups.spanMinNorms[(size_t) g]);
       }
+      chunks[g] = nullptr;
+    }
+    float running = 0.0f;
+    for (int32_t g = groupCount - 1; g >= 0; g--) {
+      running = std::max(running, groupUpper[g]);
+      groupSuffixUpper[g] = running;
+    }
+    globalMax = groupSuffixUpper[0];
+    groupHeadersParsed = groupCount;
+  }
+
+  void buildSparse(MemPool& pool_, DocsEnumMeta& docsEnum_, float boost_) {
+    pool = &pool_;
+    docsEnum = &docsEnum_;
+    simScorer = nullptr;
+    boost = boost_;
+    useFrontierBound = false;
+    sparse = true;
+    lazyGroupHeaders = false;
+    globalMax = 0.0f;
+    count = docsEnum_.numImpactBlocks();
+    groupCount = docsEnum_.numImpactGroups();
+    groupHeadersParsed = 0;
+    groupCursor = {};
+
+    if (docsEnum_.hasTermImpacts() && !forceEagerForTests) {
+      docsEnum_.visitTermImpactFrontier([&](int32_t tf, int32_t norm) {
+        unused(norm);
+        globalMax = std::max(globalMax, boost * decodeF16((uint16_t)tf));
+      });
+      if (groupCount == 0) return;
+      groupLastDocs = pool->make_arr<int32_t>((size_t)groupCount);
+      groupBaseLastDocs = pool->make_arr<int32_t>((size_t)groupCount);
+      groupBodyOffs = pool->make_arr<int64_t>((size_t)groupCount);
+      groupUpper = pool->make_arr<float>((size_t)groupCount);
+      groupSuffixUpper = nullptr;
+      groupMaxTfs = pool->make_arr<int32_t>((size_t)groupCount);
+      groupMinNorms = pool->make_arr<int32_t>((size_t)groupCount);
+      chunks = pool->make_arr<Chunk*>((size_t)groupCount);
+      for (int32_t g = 0; g < groupCount; g++) chunks[g] = nullptr;
+      lazyGroupHeaders = true;
+      return;
+    }
+
+    static thread_local DocsEnumMeta::GroupImpacts groups;
+    docsEnum_.readGroupImpacts(groups);
+    if (groups.lastDocs.empty()) return;
+
+    groupCount = (int32_t)groups.lastDocs.size();
+    groupLastDocs = pool->make_arr<int32_t>((size_t)groupCount);
+    groupBaseLastDocs = pool->make_arr<int32_t>((size_t)groupCount);
+    groupBodyOffs = pool->make_arr<int64_t>((size_t)groupCount);
+    groupUpper = pool->make_arr<float>((size_t)groupCount);
+    groupSuffixUpper = pool->make_arr<float>((size_t)groupCount);
+    groupMaxTfs = pool->make_arr<int32_t>((size_t)groupCount);
+    groupMinNorms = pool->make_arr<int32_t>((size_t)groupCount);
+    chunks = pool->make_arr<Chunk*>((size_t)groupCount);
+    for (int32_t g = 0; g < groupCount; g++) {
+      groupLastDocs[g] = groups.lastDocs[(size_t)g];
+      groupBaseLastDocs[g] = groups.baseLastDocs[(size_t)g];
+      groupBodyOffs[g] = groups.bodyOffsets[(size_t)g];
+      groupMaxTfs[g] = groups.spanMaxTfs[(size_t)g];
+      groupMinNorms[g] = groups.spanMinNorms[(size_t)g];
+      groupUpper[g] = scoreImpact(groups.spanMaxTfs[(size_t)g],
+                                  groups.spanMinNorms[(size_t)g]);
       chunks[g] = nullptr;
     }
     float running = 0.0f;
