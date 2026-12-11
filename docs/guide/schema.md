@@ -18,6 +18,7 @@ Choose a type based on how you want to search and use the values:
 | `double` | 64-bit floating-point number for greater precision than `float`. |
 | `date` | Timestamp with `ms` (default) or `ns` storage precision. Ingest accepts ISO-8601 text or numeric epoch values in the field's unit. See [Dates](dates.md). |
 | `vector` | Dense vector of floating-point values, such as an embedding. Set a similarity metric to enable nearest-neighbor search. See [Vector search](vector-search.md). |
+| `sparse_vector` | Learned sparse weights (SPLADE, BGE-M3, BM42) indexed as f16-quantized postings for dot-product `sparse` queries. Accepts string-keyed maps or integer-indexed parallel arrays. See [Sparse vector](query-reference.md#sparse-vector). |
 | `geo_point` | Geographic location supplied as `[longitude, latitude]`, an object, a string, or a geohash, for distance and bounding-box queries. See [Geo search](geo-search.md). |
 | `id` | Unique document identifier, reserved for the built-in `id` field. Used to identify documents for replacement and deletion. |
 
@@ -268,9 +269,9 @@ publication advances the schema generation.
 
 | Key | Meaning |
 |---|---|
-| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `date`, `vector`, `geo_point`, `id` |
-| `index` | `match`, `range`, or `none`; absent = the type's default (`text`/`string` index for match, numerics don't) |
-| `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for non-`text` types |
+| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `date`, `vector`, `sparse_vector`, `geo_point`, `id` |
+| `index` | `match`, `range`, or `none`; absent = the type's default (`text`, `string`, and `sparse_vector` index for match, numerics don't). `sparse_vector` requires `match` |
+| `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for types other than `text` and `sparse_vector` |
 | `multi` | `false`, `true`, `"set"`, or `"array"`; see [Multi-valued modes](#multi-valued-modes) |
 | `stored` | keep canonical source text for TEXT/STRING/ID retrieval, before analysis/normalization; default on for `text` only; ignored for numerics |
 | `stored_resource` | stored-field group for TEXT/STRING/ID; empty or absent inherits, falling back to `_stored_`; see [Stored resources](#stored-resources) |
