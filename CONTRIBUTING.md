@@ -28,8 +28,13 @@ against a fresh, empty collection is ideal; the
 3. Add or extend tests for behavior you change. Tests use the helpers in
    `test/test/` (`CollectionHelper.h`, `TestUtils.h`, `LocalReq.h`) rather
    than mocks, and stay short.
-4. Follow the conventions in [AGENTS.md](AGENTS.md). That file is written for
-   both people and coding agents working in this tree; the rules are the same.
+4. Keep prose and source ASCII. Put data members first in C++ classes, use
+   plain member names without prefixes or suffixes, and use C-style casts
+   for numeric conversions.
+   For engine objects with destructors, use
+   [luxir::arenaCreate](src/luxir/util/proto.h). It registers cleanup after
+   construction succeeds. If construction throws, arena reset can then
+   safely skip the unfinished object.
 5. Open a pull request against `main` with one logical change per PR.
 
 Commit messages are concise and describe what changed, for example
