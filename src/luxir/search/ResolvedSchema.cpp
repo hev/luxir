@@ -54,7 +54,8 @@ std::string ReaderManager::resolvedSchema() {
     if (auto* vector = dynamic_cast<const VectorFieldType*>(type)) {
       const auto& config = vector->ann();
       auto& ann = rep["ann"];
-      ann["codec"] = config.codec == VectorAnnConfig::PQ ? "pq" : "rabitq";
+      ann["codec"] = config.codec == VectorAnnConfig::PQ ? "pq"
+        : config.codec == VectorAnnConfig::RABITQ_FASTSCAN ? "rabitq_fastscan" : "rabitq";
       ann["nlist"] = config.nlist;
       if (config.codec == VectorAnnConfig::PQ) {
         ann["pq"]["m"] = config.pqM;

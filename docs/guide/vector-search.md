@@ -689,15 +689,25 @@ POST /collections/books/_schema
 
 | Field | Meaning |
 |---|---|
-| `codec` | `pq` (default) or opt-in `rabitq`. |
+| `codec` | `pq` (default) or opt-in `rabitq` or `rabitq_fastscan`. |
 | `nlist` | IVF lists per segment overlay. Absent or `0`: `sqrt(segment vectors)`, capped at 4096. |
 | `rabitq.bits` | Bits per dimension, `1` to `9`. Default `1`. |
 | `rabitq.query_bits` | Bits the query is quantized to while scanning, `0` to `8`; `0` scans with the float query. Default `4`. |
 | `pq.m` | PQ sub-quantizers. Positive values require positive effective (inherited) `dims` and must divide the stored dimension (`truncate_dims` when set). Absent or `0`: automatic from the stored dimension, including inferred dims; the largest divisor leaving at least 4 dimensions each, capped at `max(32, stored dims / 8)` for IP/cosine or `32` for L2. If none does, use the largest divisor under the same cap. |
 | `pq.bits` | Bits per PQ code, `1` to `8`. Default `8`. |
 
-`rabitq` settings require an explicit `"codec":"rabitq"`, for example
+`rabitq` settings require an explicit `"codec":"rabitq"` or
+`"codec":"rabitq_fastscan"`, for example
 `"ann":{"codec":"rabitq","rabitq":{"bits":1,"query_bits":4}}`.
+`rabitq_fastscan` stores the same codes block-packed 32 vectors at a time for
+SIMD list scans. It is not faster in general: in our measurements it helped
+only with `bits` `1` and long IVF lists (thousands of vectors, so a small
+`nlist`), by at least 1.25 times, was about even or slower at the default `nlist`,
+and was slower with `bits` `4`. Measure on your data. `query_bits` `0` uses the
+default of `4` because its scan always quantizes the query.
+Under L2, FAISS clamps FastScan's distance estimates at zero, so vectors very
+close to the query can tie before rescoring; raise the candidate pool if exact
+ordering among near-duplicates matters.
 Omitting the codec selects PQ, including for `ann:{}`, `nlist` alone, or
 `pq` settings alone; a `rabitq` object does not infer the codec. A field
 without `ann` inherits its parent's, and an `ann` object replaces the

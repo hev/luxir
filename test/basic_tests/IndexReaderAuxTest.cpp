@@ -151,7 +151,8 @@ TEST_F(IndexReaderAuxTest, opensVectorAuxAfterBuild) {
 
 TEST_F(IndexReaderAuxTest, vectorHeaderMustMatchCopiedMetadata) {
   IvfTestGuard guard;
-  for (const auto& ann : {pqAnn(2, 1, 1), rabitqAnn(2), rabitqAnn(2, 4)}) {
+  for (const auto& ann : {pqAnn(2, 1, 1), rabitqAnn(2), rabitqAnn(2, 4), rabitqFastScanAnn(2),
+                          rabitqFastScanAnn(2, 4)}) {
     CollectionHelper h("main");
     h.clear();
     enableL2OnVecSuffix(h.collection(), ann, 4);

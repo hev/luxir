@@ -174,11 +174,12 @@ std::vector<float> rabitqDistances(const VectorAuxReader& aux, const std::vector
 
 using ScoredId = std::pair<std::string, float>;
 std::vector<ScoredId> boundedKnn(CollectionHelper& h, const std::vector<float>& q, bool groups,
-                                bool exact = false, std::optional<float> similarity = {}, int32_t parallel = 1) {
+                                bool exact = false, std::optional<float> similarity = {}, int32_t parallel = 1,
+                                int32_t refine = 1) {
   auto req = localReq(h.getSearchEngine());
   auto& cur = req->collection("main").topDocs("q").limit(1).fields({"id"})
       .getScores().documentFormat(api::DocFormat::ROWS);
-  cur.rawQuery() = qb::knn(cur.mr(), "emb_v", q, 1, ALL_LISTS, exact, 1, 0, similarity);
+  cur.rawQuery() = qb::knn(cur.mr(), "emb_v", q, 1, ALL_LISTS, exact, refine, 0, similarity);
   api::Collapse collapse;
   std::array<std::string_view, 1> fields{"id"};
   if (groups) {
@@ -281,6 +282,94 @@ TEST_F(VectorAnnCodecTest, codecChangeLeavesMixedSegmentsQueryable) {
   EXPECT_GE(recallVsExact(h, /*refine=*/300), 0.9);
 }
 
+// FastScan overlays are built from the schema, reload from their aux file as
+// mmapped block lists, and recall like the other codecs under every metric.
+TEST_F(VectorAnnCodecTest, fastScanBuildsFromSchemaReloadsAndRecalls) {
+  IvfTestGuard guard;
+  for (int32_t bits : {1, 4}) {
+    for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
+      SCOPED_TRACE("bits " + std::to_string(bits) + " metric " + std::to_string((int)metric));
+      CollectionHelper h("main");
+      h.clear();
+      installAnn(h.collection(), metric, rabitqFastScanAnn(0, bits));
+      indexSegment(h, 0, 2000);
+
+      std::shared_ptr<IndexReader> reader;
+      auto aux = overlays(h, reader);
+      ASSERT_EQ(aux.size(), 1u);
+      ASSERT_NE(aux[0], nullptr);
+      EXPECT_EQ(aux[0]->getEngine(), VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN);
+      EXPECT_TRUE(aux[0]->isFastScan());
+      EXPECT_TRUE(aux[0]->isRaBitQ());
+      EXPECT_EQ(aux[0]->getRaBitQBits(), bits);
+      auto* ivf = dynamic_cast<faiss::IndexIVFRaBitQFastScan*>(aux[0]->getFaissIndex());
+      ASSERT_NE(ivf, nullptr);
+      EXPECT_EQ(ivf->ntotal, 2000);
+      EXPECT_NE(dynamic_cast<MmapBlockInvertedLists*>(ivf->invlists), nullptr);
+      ASSERT_NE(aux[0]->getRotation(), nullptr);
+      EXPECT_TRUE(aux[0]->getRotation()->is_orthonormal);
+      EXPECT_GE(recallVsExact(h), 0.9);
+    }
+  }
+}
+
+// FastScan and plain RaBitQ segments of one field mix in one query, each
+// served by its own overlay, and share the interned rotation; a merge
+// rebuilds under the field's current codec.
+TEST_F(VectorAnnCodecTest, fastScanAndRaBitQSegmentsMix) {
+  IvfTestGuard guard;
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
+    SCOPED_TRACE((int)metric);
+    CollectionHelper h("main");
+    h.clear();
+    installAnn(h.collection(), metric, rabitqAnn());
+    indexSegment(h, 0, 1200);
+    installAnn(h.collection(), metric, rabitqFastScanAnn());
+    indexSegment(h, 1200, 1200);
+    installAnn(h.collection(), metric, pqAnn(0, 0, 4));
+    indexSegment(h, 2400, 1200);
+
+    {
+      std::shared_ptr<IndexReader> reader;
+      auto aux = overlays(h, reader);
+      ASSERT_EQ(aux.size(), 3u);
+      ASSERT_TRUE(aux[0] != nullptr && aux[1] != nullptr && aux[2] != nullptr);
+      EXPECT_EQ(aux[0]->getEngine(), VectorAuxMeta::ENGINE_IVFRABITQ);
+      EXPECT_EQ(aux[1]->getEngine(), VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN);
+      EXPECT_EQ(aux[2]->getEngine(), VectorAuxMeta::ENGINE_IVFPQ);
+      aux[0]->getFaissIndex();
+      aux[1]->getFaissIndex();
+      EXPECT_EQ(aux[0]->getRotation(), aux[1]->getRotation());
+      EXPECT_GE(recallVsExact(h, /*refine=*/300), 0.9);
+    }
+
+    installAnn(h.collection(), metric, rabitqFastScanAnn());
+    VectorIndexBuilder::ivfMergeBuildCountForTests.store(0);
+    h.getIndexWriter()->mergeSegments();
+    EXPECT_EQ(VectorIndexBuilder::ivfMergeBuildCountForTests.load(), 1);
+    std::shared_ptr<IndexReader> reader;
+    auto aux = overlays(h, reader);
+    ASSERT_EQ(aux.size(), 1u);
+    ASSERT_NE(aux[0], nullptr);
+    EXPECT_EQ(aux[0]->getEngine(), VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN);
+    EXPECT_EQ(aux[0]->getFaissIndex()->ntotal, 3600);
+    EXPECT_GE(recallVsExact(h), 0.9);
+  }
+}
+
+// The public schema spells the engine "rabitq_fastscan", takes the rabitq
+// settings, and resolves back to the same name.
+TEST_F(VectorAnnCodecTest, fastScanCodecResolvesFromSchema) {
+  IvfTestGuard guard;
+  CollectionHelper h("main");
+  installAnn(h.collection(), api::VectorMetric::L2, rabitqFastScanAnn(0, 2, 3));
+  auto* type = dynamic_cast<VectorFieldType*>(h.collection().getSchema()->getFieldTypePtr("emb_v"));
+  ASSERT_NE(type, nullptr);
+  EXPECT_EQ(type->ann().codec, VectorAnnConfig::RABITQ_FASTSCAN);
+  EXPECT_EQ(type->ann().rabitqBits, 2);
+  EXPECT_EQ(type->ann().rabitqQueryBits, 3);
+}
+
 TEST_F(VectorAnnCodecTest, negativeEstimatesRemainOrderedAcrossSegments) {
   IvfTestGuard guard;
   CollectionHelper h("main");
@@ -333,6 +422,47 @@ TEST_F(VectorAnnCodecTest, groupedNegativeDistanceFloor) {
       auto v = unrotate(scale, 2 * scale);
       EXPECT_NEAR(selected[0].second, 1.0f / (1.0f + faiss::fvec_L2sqr(q.data(), v.data(), DIMS)), 0.00001f);
     }
+  }
+}
+
+// Grouped and parallel scans over a FastScan overlay return the same ranked
+// document as the exact path on a corpus with a clear winner, with and
+// without a similarity floor.
+TEST_F(VectorAnnCodecTest, fastScanGroupedAndParallelScans) {
+  IvfTestGuard guard;
+  CollectionHelper h("main");
+  installAnn(h.collection(), api::VectorMetric::L2, rabitqFastScanAnn(1, 1, 0));
+  symmetricSegment(h, 0, std::vector<float>{1.1f});
+  symmetricSegment(h, 40, std::vector<float>{1});
+  auto q = unrotate(1.5f, 1.5f);
+  std::shared_ptr<IndexReader> reader;
+  auto aux = overlays(h, reader);
+  ASSERT_EQ(aux.size(), 2u);
+  // FAISS FastScan clamps L2 estimates at zero (IVFRaBitQ's 1-bit scanner
+  // keeps them negative), so both segments' best estimates tie here and only
+  // exact rescoring of a deeper pool can order them.
+  for (const auto* a : aux) {
+    ASSERT_NE(a, nullptr);
+    EXPECT_TRUE(a->isFastScan());
+    const auto* index = a->getFaissIndex();
+    std::vector<float> rotated(DIMS);
+    a->getRotation()->apply_noalloc(1, q.data(), rotated.data());
+    float distance = -1;
+    faiss::idx_t id = -1;
+    index->search(1, rotated.data(), 1, &distance, &id);
+    EXPECT_EQ(distance, 0.0f);
+  }
+  constexpr int32_t REFINE = 40;  // every vector of a segment is rescored
+  for (bool groups : {false, true}) for (int32_t parallel : {1, -1}) {
+    auto exact = boundedKnn(h, q, groups, true);
+    ASSERT_EQ(exact.size(), 1u);
+    EXPECT_EQ(exact[0].first, "d40");
+    auto approx = boundedKnn(h, q, groups, false, {}, parallel, REFINE);
+    ASSERT_EQ(approx.size(), 1u);
+    EXPECT_EQ(approx[0].first, exact[0].first);
+    EXPECT_NEAR(approx[0].second, exact[0].second, 0.00001f);
+    EXPECT_EQ(boundedKnn(h, q, groups, false, 0.75f, parallel, REFINE), approx);
+    EXPECT_TRUE(boundedKnn(h, q, groups, false, 0.65f, parallel, REFINE).empty());
   }
 }
 

@@ -10,6 +10,8 @@
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/IndexIVFRaBitQ.h>
+#include <faiss/IndexIVFRaBitQFastScan.h>
+#include <faiss/invlists/BlockInvertedLists.h>
 #include <faiss/IndexPreTransform.h>
 #include <faiss/MetricType.h>
 #include <faiss/VectorTransform.h>
@@ -279,6 +281,10 @@ int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 1'000'000;
 std::atomic<int64_t> VectorIndexBuilder::ivfBuildCountForTests{0};
 std::atomic<int64_t> VectorIndexBuilder::ivfMergeBuildCountForTests{0};
 size_t VectorIndexBuilder::ivfTrainingSampleBytes = 64 * 1024 * 1024;
+// FastScan packs codes into blocks of this many vectors; the 32-lane SIMD
+// scanner (FAISS bbs = 32) is the supported layout.
+constexpr int FASTSCAN_BLOCK_VECTORS = 32;
+
 size_t VectorIndexBuilder::ivfAddChunkBytes = 16 * 1024 * 1024;
 int64_t VectorIndexBuilder::ivfBuildMinRowsPerTask = 0;
 
@@ -388,8 +394,9 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   const VectorAnnConfig& ann = ft.ann();
   int32_t dims = ft.storedDims();
   faiss::MetricType metric = toFaissMetric(ft.metric_);
-  bool rabitq = ann.codec == VectorAnnConfig::RABITQ;
-  const char* codecName = rabitq ? "IVF+RaBitQ" : "IVF+PQ";
+  bool fastScan = ann.codec == VectorAnnConfig::RABITQ_FASTSCAN;
+  bool rabitq = ann.codec == VectorAnnConfig::RABITQ || fastScan;
+  const char* codecName = fastScan ? "IVF+RaBitQ-FastScan" : rabitq ? "IVF+RaBitQ" : "IVF+PQ";
   int64_t ntotal = 0;
 
   forEachVectorSegment(segments_, fieldName, dims,
@@ -472,11 +479,23 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   if (rabitq) {
     rotation = std::make_unique<faiss::RandomRotationMatrix>(dims, dims);
     rotation->init(RABITQ_ROTATION_SEED);
-    auto rq = std::make_unique<faiss::IndexIVFRaBitQ>(
-        quantizer.get(), (size_t)dims, (size_t)nlist, metric,
-        /*own_invlists=*/true, (uint8_t)std::clamp(ann.rabitqBits, 1, 9));
-    rq->qb = (uint8_t)std::clamp(ann.rabitqQueryBits, 0, 8);
-    index = std::move(rq);
+    if (fastScan) {
+      // The block-packed scan quantizes the query to build its lookup
+      // tables, so it has no float-query mode: query_bits 0 means the
+      // default depth here.
+      auto fs = std::make_unique<faiss::IndexIVFRaBitQFastScan>(
+          quantizer.get(), (size_t)dims, (size_t)nlist, metric, FASTSCAN_BLOCK_VECTORS,
+          /*own_invlists=*/true, (uint8_t)std::clamp(ann.rabitqBits, 1, 9));
+      fs->qb = (uint8_t)(ann.rabitqQueryBits > 0
+          ? std::clamp(ann.rabitqQueryBits, 1, 8) : VectorAnnConfig::DEFAULT_RABITQ_QUERY_BITS);
+      index = std::move(fs);
+    } else {
+      auto rq = std::make_unique<faiss::IndexIVFRaBitQ>(
+          quantizer.get(), (size_t)dims, (size_t)nlist, metric,
+          /*own_invlists=*/true, (uint8_t)std::clamp(ann.rabitqBits, 1, 9));
+      rq->qb = (uint8_t)std::clamp(ann.rabitqQueryBits, 0, 8);
+      index = std::move(rq);
+    }
   } else {
     auto pq = std::make_unique<PartitionedIVFPQ>(
         quantizer.get(), (size_t)dims, (size_t)nlist, (size_t)pqM,
@@ -517,7 +536,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
   int64_t chunkRows = std::max((int64_t)(ivfAddChunkBytes / bytesPerVec),
                                4 * width * minRows);
-  size_t codeBytes = index->code_size + index->coarse_code_size();
+  size_t codeBytes = fastScan ? 0 : index->code_size + index->coarse_code_size();
   std::vector<uint8_t> codes;
   std::vector<float> scratch, rotated;
   bool normalize = shouldNormalizeForFaiss(ft);
@@ -525,7 +544,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   forEachVectorSegment(segments_, fieldName, dims,
       [&](const VectorIndexBuilder::SegInput&, VectorReader& vr) {
     int64_t capacity = std::min(chunkRows, vr.numVectors());
-    codes.resize((size_t)capacity * codeBytes);
+    if (!fastScan) codes.resize((size_t)capacity * codeBytes);
     if (normalize) scratch.resize((size_t)capacity * dims);
     if (rotation) rotated.resize((size_t)capacity * dims);
     for (int64_t off = 0; off < vr.numVectors(); off += chunkRows) {
@@ -545,6 +564,9 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
           rotation->apply_noalloc(count, x, dest);
           x = dest;
         }
+        // FastScan: the rotated rows are complete; add() below assigns lists
+        // and packs blocks for the whole chunk.
+        if (fastScan) return;
         std::vector<faiss::idx_t> listNos((size_t)count);
         std::vector<float> distances((size_t)count);
         flat->faiss::IndexFlat::search(count, x, 1, distances.data(), listNos.data());
@@ -553,7 +575,12 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
         index->encode_vectors(count, x, listNos.data(),
                               codes.data() + (size_t)begin * codeBytes, /*include_listnos=*/true);
       });
-      index->add_sa_codes(n, codes.data(), nullptr);
+      if (fastScan) {
+        // Input order is preserved within each list; ids are the running rank.
+        index->add(n, rotated.data());
+      } else {
+        index->add_sa_codes(n, codes.data(), nullptr);
+      }
     }
     return true;
   });
@@ -608,21 +635,57 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
       faiss::InvertedLists::ScopedIds ids(&lists, i);
       os.write(ids.get(), sz * sizeof(faiss::idx_t));
     }
-    for (size_t i = 0; i < lists.nlist; i++) {
-      size_t sz = lists.list_size(i);
-      if (sz == 0) continue;
-      faiss::InvertedLists::ScopedCodes codes(&lists, i);
-      os.write(codes.get(), sz * lists.code_size);
+    if (fastScan) {
+      // Whole blocks per list (FAISS pads the tail block with zeros), laid
+      // out as VectorAuxBlockListsFooter documents; the blocks start
+      // 64-aligned so the SIMD loads never straddle cache lines at list 0.
+      auto* fs = static_cast<faiss::IndexIVFRaBitQFastScan*>(index.get());
+      const auto* blockLists = dynamic_cast<const faiss::BlockInvertedLists*>(index->invlists);
+      if (blockLists == nullptr || blockLists->block_size != fs->get_block_stride()
+          || (int)blockLists->n_per_block != fs->bbs) {
+        throw std::runtime_error(fmt::format(
+          "VectorIndexBuilder: {} field {} did not produce block-packed lists",
+          codecName, fieldName));
+      }
+      size_t blockBytes = blockLists->block_size;
+      size_t bbs = blockLists->n_per_block;
+      os.align(64);
+      int64_t numBlocks = 0;
+      for (size_t i = 0; i < lists.nlist; i++) {
+        size_t sz = lists.list_size(i);
+        if (sz == 0) continue;
+        size_t nb = (sz + bbs - 1) / bbs;
+        os.write(blockLists->get_codes(i), nb * blockBytes);
+        numBlocks += (int64_t)nb;
+      }
+      os.align(8);
+      VectorAuxBlockListsFooter footer;
+      footer.faissHeaderBytes = faissHeaderBytes;
+      footer.nlist = (int64_t)lists.nlist;
+      footer.blockBytes = (int64_t)blockBytes;
+      footer.ntotal = ntotal;
+      footer.numBlocks = numBlocks;
+      footer.bbs = (int32_t)bbs;
+      footer.version = VectorAuxBlockListsFooter::VERSION;
+      footer.magic = VectorAuxBlockListsFooter::MAGIC;
+      os.write(&footer, sizeof(footer));
+    } else {
+      for (size_t i = 0; i < lists.nlist; i++) {
+        size_t sz = lists.list_size(i);
+        if (sz == 0) continue;
+        faiss::InvertedLists::ScopedCodes codes(&lists, i);
+        os.write(codes.get(), sz * lists.code_size);
+      }
+      os.align(8);
+      VectorAuxListsFooter footer;
+      footer.faissHeaderBytes = faissHeaderBytes;
+      footer.nlist = (int64_t)lists.nlist;
+      footer.codeSize = (int64_t)lists.code_size;
+      footer.ntotal = ntotal;
+      footer.version = VectorAuxListsFooter::VERSION;
+      footer.magic = VectorAuxListsFooter::MAGIC;
+      os.write(&footer, sizeof(footer));
     }
-    os.align(8);
-    VectorAuxListsFooter footer;
-    footer.faissHeaderBytes = faissHeaderBytes;
-    footer.nlist = (int64_t)lists.nlist;
-    footer.codeSize = (int64_t)lists.code_size;
-    footer.ntotal = ntotal;
-    footer.version = VectorAuxListsFooter::VERSION;
-    footer.magic = VectorAuxListsFooter::MAGIC;
-    os.write(&footer, sizeof(footer));
     os.close();
     dir_.finishFile(*file);
     descriptor = file->descriptor();
@@ -639,7 +702,8 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
     meta.dims = dims;
     meta.metric = (int32_t)ft.metric_;
     meta.cosineNormalizeColumnOnRescore = shouldNormalizeForFaiss(ft) ? 1 : 0;
-    meta.engine = rabitq ? VectorAuxMeta::ENGINE_IVFRABITQ : VectorAuxMeta::ENGINE_IVFPQ;
+    meta.engine = fastScan ? VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN
+      : rabitq ? VectorAuxMeta::ENGINE_IVFRABITQ : VectorAuxMeta::ENGINE_IVFPQ;
     meta.nlist = nlist;
     meta.pqM = pqM;
     meta.pqBits = pqBits;

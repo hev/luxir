@@ -6,6 +6,7 @@
 #include <faiss/Index.h>
 #include <faiss/IndexIVF.h>
 #include <faiss/IndexIVFRaBitQ.h>
+#include <faiss/IndexIVFRaBitQFastScan.h>
 #include <faiss/IndexPreTransform.h>
 #include <faiss/VectorTransform.h>
 #include <faiss/impl/io.h>
@@ -47,11 +48,11 @@ struct VectorAuxMeta {
   int32_t dims = 0;
   int32_t metric = 0;       // raw luxir::api::VectorMetric value
   int32_t cosineNormalizeColumnOnRescore = 0;  // bool: raw cosine column, renorm at rescore
-  int32_t engine = 0;       // ENGINE_IVFPQ or ENGINE_IVFRABITQ: the overlay's codec
+  int32_t engine = 0;       // ENGINE_IVF*: the overlay's codec
   int32_t nlist = 0;
   int32_t pqM = 0;          // ENGINE_IVFPQ only
   int32_t pqBits = 0;       // ENGINE_IVFPQ only
-  int32_t rabitqBits = 0;   // ENGINE_IVFRABITQ only: bits per dimension
+  int32_t rabitqBits = 0;   // RaBitQ engines only: bits per dimension
 
   // IVF + product quantization; the FAISS header is a bare IndexIVFPQ.
   static constexpr int32_t ENGINE_IVFPQ = 1;
@@ -59,6 +60,11 @@ struct VectorAuxMeta {
   // IndexIVFRaBitQ).  The IVF index lives in the rotated space, so queries
   // are rotated before coarse assignment and list scans.
   static constexpr int32_t ENGINE_IVFRABITQ = 2;
+  // IVF + RaBitQ with FastScan lists: the FAISS header is
+  // IndexPreTransform(RandomRotationMatrix, IndexIVFRaBitQFastScan).  Same
+  // rotated space as ENGINE_IVFRABITQ, but the list payloads are padded
+  // 32-vector blocks (see VectorAuxBlockListsFooter) scanned with SIMD lookups.
+  static constexpr int32_t ENGINE_IVFRABITQ_FASTSCAN = 3;
 
   std::string toBytes() const {
     return std::string((const char*)this, sizeof(VectorAuxMeta));
@@ -73,7 +79,8 @@ struct VectorAuxMeta {
     }
     VectorAuxMeta meta;
     std::memcpy(&meta, bytes.data(), sizeof(VectorAuxMeta));
-    if (meta.engine != ENGINE_IVFPQ && meta.engine != ENGINE_IVFRABITQ) {
+    if (meta.engine != ENGINE_IVFPQ && meta.engine != ENGINE_IVFRABITQ
+        && meta.engine != ENGINE_IVFRABITQ_FASTSCAN) {
       // (int32_t) copies: can't bind a reference to a packed field.
       throw std::runtime_error(std::format(
         "VectorAuxMeta: aux '{}' has unsupported vector engine {}",
@@ -221,6 +228,93 @@ struct VectorAuxListsFooter {
 static_assert(sizeof(VectorAuxListsFooter) == 4 * sizeof(int64_t) + 2 * sizeof(int32_t),
               "VectorAuxListsFooter layout is an on-disk contract");
 
+/// Trailing footer of a FastScan vector aux file (ENGINE_IVFRABITQ_FASTSCAN).
+/// Same header-then-payload shape as VectorAuxListsFooter, but the code
+/// payload is FAISS's BlockInvertedLists layout: every list is padded to whole
+/// blocks of `bbs` vectors, each block `blockBytes` long (packed codes plus the
+/// per-vector factor region), exactly what the SIMD scanner reads.
+///
+///   [0, H)    FAISS index blob (faiss::write_index with lists swapped empty)
+///   [H8, S)   per-list vector counts, int64[nlist]          (H8 = H padded to 8)
+///   [S, I)    ids, int64[ntotal], concatenated in list order (8-aligned)
+///   [I64, C)  blocks, uint8[numBlocks * blockBytes]: list 0's
+///             ceil(size/bbs) blocks, then list 1's, ... (I64 = I padded to 64)
+///   [.., end) this footer (8-aligned)
+///
+/// The two footers end in the same (version, magic) pair, so the tail tells
+/// which layout a file uses.  Native endianness, like VectorAuxMeta.
+LUXIR_UNALIGNED_START
+struct VectorAuxBlockListsFooter {
+  int64_t faissHeaderBytes = 0;
+  int64_t nlist = 0;
+  int64_t blockBytes = 0;   // bytes per block of `bbs` vectors
+  int64_t ntotal = 0;
+  int64_t numBlocks = 0;    // sum over lists of ceil(size / bbs)
+  int32_t bbs = 0;
+  int32_t version = 0;
+  int32_t magic = 0;
+
+  static constexpr int32_t MAGIC = 0x4C425853;  // "SXBL"
+  static constexpr int32_t VERSION = 1;
+
+  static constexpr size_t align8(size_t n) noexcept { return (n + 7) & ~(size_t)7; }
+  static constexpr size_t align64(size_t n) noexcept { return (n + 63) & ~(size_t)63; }
+
+  size_t sizesOffset() const noexcept { return align8((size_t)faissHeaderBytes); }
+  size_t idsOffset() const noexcept { return sizesOffset() + (size_t)nlist * 8; }
+  size_t blocksOffset() const noexcept { return align64(idsOffset() + (size_t)ntotal * 8); }
+  size_t expectedFileBytes() const noexcept {
+    return align8(blocksOffset() + (uint64_t)numBlocks * (uint64_t)blockBytes)
+         + sizeof(VectorAuxBlockListsFooter);
+  }
+
+  /// True iff the file tail carries this footer's magic.
+  static bool matches(const char* base, size_t fileBytes) noexcept {
+    if (fileBytes < sizeof(int32_t)) return false;
+    int32_t m;
+    std::memcpy(&m, base + fileBytes - sizeof(m), sizeof(m));
+    return m == MAGIC;
+  }
+
+  /// Decode + validate the footer at the tail of a fileBytes-long file.  Every
+  /// section is bounded against the file size before any offset arithmetic, so
+  /// a corrupt footer cannot wrap the unsigned sums.
+  static VectorAuxBlockListsFooter fromFileTail(const char* base, size_t fileBytes,
+                                                std::string_view auxName) {
+    if (fileBytes < sizeof(VectorAuxBlockListsFooter)) {
+      throw std::runtime_error(std::format(
+        "VectorAuxReader: aux '{}' file is {} bytes, smaller than the block lists footer",
+        auxName, fileBytes));
+    }
+    VectorAuxBlockListsFooter f;
+    std::memcpy(&f, base + fileBytes - sizeof(VectorAuxBlockListsFooter), sizeof(f));
+    if (f.magic != MAGIC || f.version != VERSION) {
+      throw std::runtime_error(std::format(
+        "VectorAuxReader: aux '{}' has an unsupported block lists layout (magic {:#x}, version {})",
+        auxName, (uint32_t)f.magic, (int32_t)f.version));
+    }
+    if (f.faissHeaderBytes <= 0 || f.nlist <= 0 || f.blockBytes <= 0 || f.ntotal < 0
+        || f.numBlocks < 0 || f.bbs <= 0
+        || (uint64_t)f.faissHeaderBytes > fileBytes
+        || (uint64_t)f.nlist > fileBytes / 8
+        || (uint64_t)f.ntotal > fileBytes / 8
+        || (uint64_t)f.blockBytes > fileBytes
+        || (uint64_t)f.numBlocks > fileBytes / (uint64_t)f.blockBytes
+        // Every vector sits in some block, and each list adds at most one
+        // partial block.
+        || (uint64_t)f.ntotal > (uint64_t)f.numBlocks * (uint64_t)f.bbs
+        || f.expectedFileBytes() != fileBytes) {
+      throw std::runtime_error(std::format(
+        "VectorAuxReader: aux '{}' block lists footer does not match file size {}",
+        auxName, fileBytes));
+    }
+    return f;
+  }
+} LUXIR_UNALIGNED_END;
+
+static_assert(sizeof(VectorAuxBlockListsFooter) == 5 * sizeof(int64_t) + 3 * sizeof(int32_t),
+              "VectorAuxBlockListsFooter layout is an on-disk contract");
+
 /// Read-only faiss::InvertedLists serving codes + ids directly out of the aux
 /// file's memory view (mmap for FSDirectory, owned buffer for RAMDir): FAISS
 /// list scans read zero-copy through Directory instead of from a deserialized
@@ -250,6 +344,50 @@ public:
   }
   const uint8_t* get_codes(size_t listNo) const override {
     return codes + offsets[listNo] * code_size;
+  }
+  const faiss::idx_t* get_ids(size_t listNo) const override {
+    return ids + offsets[listNo];
+  }
+};
+
+/// Read-only block-packed faiss::InvertedLists for FastScan indexes, served
+/// zero-copy from the aux file's memory view like MmapInvertedLists.  The
+/// FastScan scanner indexes list_size() vectors and reads
+/// ceil(list_size / bbs) blocks from get_codes(); the blocks live back to back
+/// in the file in list order, so only the prefix sums are held in RAM (two
+/// size_t per list).  code_size is INVALID_CODE_SIZE, as in FAISS's
+/// BlockInvertedLists: a list's code bytes are not list_size * code_size.
+class MmapBlockInvertedLists final : public faiss::ReadOnlyInvertedLists {
+  const faiss::idx_t* ids;
+  const uint8_t* blocks;
+  size_t blockBytes;
+  size_t bbs;
+  std::vector<size_t> offsets;       // prefix sums of list sizes, nlist+1
+  std::vector<size_t> blockOffsets;  // prefix sums of per-list block counts, nlist+1
+
+public:
+  MmapBlockInvertedLists(size_t nlist, size_t bbs, size_t blockBytes, const int64_t* listSizes,
+                         const faiss::idx_t* ids, const uint8_t* blocks)
+    : faiss::ReadOnlyInvertedLists(nlist, faiss::InvertedLists::INVALID_CODE_SIZE),
+      ids(ids), blocks(blocks), blockBytes(blockBytes), bbs(bbs) {
+    offsets.resize(nlist + 1);
+    blockOffsets.resize(nlist + 1);
+    offsets[0] = blockOffsets[0] = 0;
+    for (size_t i = 0; i < nlist; i++) {
+      size_t n = (size_t)listSizes[i];
+      offsets[i + 1] = offsets[i] + n;
+      blockOffsets[i + 1] = blockOffsets[i] + (n + bbs - 1) / bbs;
+    }
+  }
+
+  size_t totalSize() const noexcept { return offsets.back(); }
+  size_t totalBlocks() const noexcept { return blockOffsets.back(); }
+
+  size_t list_size(size_t listNo) const override {
+    return offsets[listNo + 1] - offsets[listNo];
+  }
+  const uint8_t* get_codes(size_t listNo) const override {
+    return blocks + blockOffsets[listNo] * blockBytes;
   }
   const faiss::idx_t* get_ids(size_t listNo) const override {
     return ids + offsets[listNo];
@@ -291,7 +429,7 @@ class VectorAuxReader : public AuxReader {
   mutable OnceFlag loadOnce;
   // Declared before faissIndex so the index is destroyed first; the index
   // never owns the lists (replace_invlists own=false).
-  mutable std::unique_ptr<MmapInvertedLists> mmapLists;
+  mutable std::unique_ptr<faiss::InvertedLists> mmapLists;
   mutable std::unique_ptr<faiss::Index> faissIndex;
   // ENGINE_IVFRABITQ: the random rotation the IVF index was built behind
   // (shared across overlays by internVectorRotation); null otherwise.
@@ -329,7 +467,13 @@ public:
     return meta.cosineNormalizeColumnOnRescore != 0;
   }
   int32_t getEngine() const noexcept { return meta.engine; }
-  bool isRaBitQ() const noexcept { return meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ; }
+  bool isFastScan() const noexcept {
+    return meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN;
+  }
+  /// Either RaBitQ engine: the index lives behind a random rotation.
+  bool isRaBitQ() const noexcept {
+    return meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ || isFastScan();
+  }
   int32_t getNList() const noexcept { return meta.nlist; }
   int32_t getPqM() const noexcept { return meta.pqM; }
   int32_t getPqBits() const noexcept { return meta.pqBits; }
@@ -352,8 +496,20 @@ public:
       InputStream is = file->getInputStream();
       const char* base = is.ptr();
       size_t fileBytes = (size_t)is.left();
-      VectorAuxListsFooter footer =
-        VectorAuxListsFooter::fromFileTail(base, fileBytes, name);
+      // Footer fields common to both list layouts, so the header checks below
+      // are shared.  codeSize is the flat per-vector code size for standard
+      // lists; FastScan lists have no per-vector code bytes (blocks hold the
+      // codes), so its header is checked against ntotal and nlist only.
+      VectorAuxListsFooter footer;
+      VectorAuxBlockListsFooter blockFooter;
+      if (isFastScan()) {
+        blockFooter = VectorAuxBlockListsFooter::fromFileTail(base, fileBytes, name);
+        footer.faissHeaderBytes = blockFooter.faissHeaderBytes;
+        footer.nlist = blockFooter.nlist;
+        footer.ntotal = blockFooter.ntotal;
+      } else {
+        footer = VectorAuxListsFooter::fromFileTail(base, fileBytes, name);
+      }
 
       BufferIOReader io(base, (size_t)footer.faissHeaderBytes);
       std::unique_ptr<faiss::Index> idx(faiss::read_index(&io));
@@ -372,16 +528,36 @@ public:
       faiss::Index* innerIndex = idx.get();
       if (isRaBitQ()) {
         pt = dynamic_cast<faiss::IndexPreTransform*>(idx.get());
-        auto* rq = pt == nullptr ? nullptr : dynamic_cast<faiss::IndexIVFRaBitQ*>(pt->index);
-        if (pt == nullptr || pt->chain.size() != 1
-            || rq == nullptr) {
-          throw std::runtime_error(std::format(
-            "VectorAuxReader: aux '{}' header is not a rotated IVF+RaBitQ index", name));
+        const faiss::RaBitQuantizer* quantizer = nullptr;
+        if (pt != nullptr && pt->chain.size() == 1) {
+          if (isFastScan()) {
+            auto* fs = dynamic_cast<faiss::IndexIVFRaBitQFastScan*>(pt->index);
+            if (fs != nullptr) {
+              quantizer = &fs->rabitq;
+              if (fs->bbs != blockFooter.bbs) {
+                throw std::runtime_error(std::format(
+                  "VectorAuxReader: aux '{}' block size mismatch: index has {}, footer says {}",
+                  name, fs->bbs, (int32_t)blockFooter.bbs));
+              }
+              if ((int64_t)fs->get_block_stride() != blockFooter.blockBytes) {
+                throw std::runtime_error(std::format(
+                  "VectorAuxReader: aux '{}' block stride mismatch: index has {}, footer says {}",
+                  name, fs->get_block_stride(), (int64_t)blockFooter.blockBytes));
+              }
+            }
+          } else if (auto* rq = dynamic_cast<faiss::IndexIVFRaBitQ*>(pt->index)) {
+            quantizer = &rq->rabitq;
+          }
         }
-        if (rq->rabitq.nb_bits != (size_t)meta.rabitqBits) {
+        if (quantizer == nullptr) {
+          throw std::runtime_error(std::format(
+            "VectorAuxReader: aux '{}' header is not a rotated IVF+RaBitQ{} index", name,
+            isFastScan() ? " FastScan" : ""));
+        }
+        if (quantizer->nb_bits != (size_t)meta.rabitqBits) {
           throw std::runtime_error(std::format(
             "VectorAuxReader: RaBitQ bits mismatch for aux '{}': index has {}, opaque_meta says {}",
-            name, rq->rabitq.nb_bits, (int32_t)meta.rabitqBits));
+            name, quantizer->nb_bits, (int32_t)meta.rabitqBits));
         }
         lt = dynamic_cast<faiss::LinearTransform*>(pt->chain[0]);
         if (lt == nullptr || !lt->is_orthonormal || lt->d_in != meta.dims
@@ -403,7 +579,7 @@ public:
           name, ivf->nlist, (int32_t)meta.nlist));
       }
       if ((int64_t)ivf->nlist != footer.nlist
-          || (int64_t)ivf->code_size != footer.codeSize
+          || (!isFastScan() && (int64_t)ivf->code_size != footer.codeSize)
           || ivf->ntotal != footer.ntotal) {
         throw std::runtime_error(std::format(
           "VectorAuxReader: aux '{}' lists footer (nlist={} codeSize={} ntotal={}) "
@@ -423,16 +599,43 @@ public:
         idx = std::move(inner);
       }
 
-      const int64_t* sizes = (const int64_t*)(base + footer.sizesOffset());
-      const faiss::idx_t* listIds = (const faiss::idx_t*)(base + footer.idsOffset());
-      const uint8_t* listCodes = (const uint8_t*)(base + footer.codesOffset());
-      assert(((uintptr_t)sizes % 8) == 0 && ((uintptr_t)listIds % 8) == 0);
-      auto lists = std::make_unique<MmapInvertedLists>(
-        (size_t)footer.nlist, (size_t)footer.codeSize, sizes, listIds, listCodes);
-      if ((int64_t)lists->totalSize() != footer.ntotal) {
-        throw std::runtime_error(std::format(
-          "VectorAuxReader: aux '{}' list sizes sum to {}, expected ntotal {}",
-          name, lists->totalSize(), (int64_t)footer.ntotal));
+      std::unique_ptr<faiss::InvertedLists> lists;
+      if (isFastScan()) {
+        const int64_t* sizes = (const int64_t*)(base + blockFooter.sizesOffset());
+        const faiss::idx_t* listIds = (const faiss::idx_t*)(base + blockFooter.idsOffset());
+        const uint8_t* blocks = (const uint8_t*)(base + blockFooter.blocksOffset());
+        assert(((uintptr_t)sizes % 8) == 0 && ((uintptr_t)listIds % 8) == 0);
+        for (int64_t i = 0; i < blockFooter.nlist; i++) {
+          if (sizes[i] < 0 || sizes[i] > blockFooter.ntotal) {
+            throw std::runtime_error(std::format(
+              "VectorAuxReader: aux '{}' has invalid size {} for list {}",
+              name, sizes[i], i));
+          }
+        }
+        auto blockLists = std::make_unique<MmapBlockInvertedLists>(
+          (size_t)blockFooter.nlist, (size_t)blockFooter.bbs, (size_t)blockFooter.blockBytes,
+          sizes, listIds, blocks);
+        if ((int64_t)blockLists->totalSize() != blockFooter.ntotal
+            || (int64_t)blockLists->totalBlocks() != blockFooter.numBlocks) {
+          throw std::runtime_error(std::format(
+            "VectorAuxReader: aux '{}' list sizes give {} vectors in {} blocks, "
+            "expected {} in {}", name, blockLists->totalSize(), blockLists->totalBlocks(),
+            (int64_t)blockFooter.ntotal, (int64_t)blockFooter.numBlocks));
+        }
+        lists = std::move(blockLists);
+      } else {
+        const int64_t* sizes = (const int64_t*)(base + footer.sizesOffset());
+        const faiss::idx_t* listIds = (const faiss::idx_t*)(base + footer.idsOffset());
+        const uint8_t* listCodes = (const uint8_t*)(base + footer.codesOffset());
+        assert(((uintptr_t)sizes % 8) == 0 && ((uintptr_t)listIds % 8) == 0);
+        auto mmapped = std::make_unique<MmapInvertedLists>(
+          (size_t)footer.nlist, (size_t)footer.codeSize, sizes, listIds, listCodes);
+        if ((int64_t)mmapped->totalSize() != footer.ntotal) {
+          throw std::runtime_error(std::format(
+            "VectorAuxReader: aux '{}' list sizes sum to {}, expected ntotal {}",
+            name, mmapped->totalSize(), (int64_t)footer.ntotal));
+        }
+        lists = std::move(mmapped);
       }
       // Drops the empty ArrayInvertedLists the header deserialized with; the
       // index does not own the mmap lists (this reader does, alongside the

@@ -313,17 +313,22 @@ static VectorAnnConfig resolveAnnConfig(const api::VectorAnnDef* def, int32_t di
   using Codec = api::VectorAnnDef_::Codec;
   if (def->codec) {
     Codec codec = *def->codec;
-    if (codec != Codec::RABITQ && codec != Codec::PQ) {
-      fail("unknown codec " + std::to_string((int)codec) + "; valid: rabitq, pq");
+    switch (codec) {
+      case Codec::RABITQ: cfg.codec = VectorAnnConfig::RABITQ; break;
+      case Codec::PQ: cfg.codec = VectorAnnConfig::PQ; break;
+      case Codec::RABITQ_FASTSCAN: cfg.codec = VectorAnnConfig::RABITQ_FASTSCAN; break;
+      default:
+        fail("unknown codec " + std::to_string((int)codec)
+             + "; valid: rabitq, rabitq_fastscan, pq");
     }
-    cfg.codec = codec == Codec::PQ ? VectorAnnConfig::PQ : VectorAnnConfig::RABITQ;
   }
   if (def->nlist) {
     if (*def->nlist < 0 || *def->nlist > 65536) fail("nlist must be in [0, 65536]");
     cfg.nlist = *def->nlist;
   }
-  if (def->rabitq && cfg.codec != VectorAnnConfig::RABITQ) {
-    fail("rabitq settings require explicit codec \"rabitq\"");
+  if (def->rabitq && cfg.codec != VectorAnnConfig::RABITQ
+      && cfg.codec != VectorAnnConfig::RABITQ_FASTSCAN) {
+    fail("rabitq settings require explicit codec \"rabitq\" or \"rabitq_fastscan\"");
   }
   if (def->pq && cfg.codec != VectorAnnConfig::PQ) fail("pq settings require codec pq");
   if (def->rabitq) {

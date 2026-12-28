@@ -121,15 +121,87 @@ the final cut, similarity filtering, and returning results. Exact column
 witnesses bypass the bounded approximate heap, so an inflated estimate cannot
 evict an exact candidate. Public L2 scoring remains `1 / (1 + squared_distance)`.
 
-FAISS also ships `IndexIVFRaBitQFastScan`, which block-packs codes 32 vectors
-at a time for SIMD lookups and measured about 1.5 to 2 times faster list scans
-in a standalone FAISS test. It is not used yet: its lists are
-`BlockInvertedLists` (padded 32-vector blocks with per-block factor regions),
-which needs a second mmapped list layout; its `search_preassigned` rejects
-the per-call stats sink the parallel scan uses; and the vendored FAISS 1.14.3
-install omits `faiss/utils/popcount.h`, which its header includes, so it does
-not compile against the installed headers without patching the port. The
-codec is recorded per overlay, so FastScan can arrive as another engine id.
+**IVF+RaBitQ FastScan** (opt-in, `ENGINE_IVFRABITQ_FASTSCAN`, schema codec
+`rabitq_fastscan`) uses FAISS `IndexIVFRaBitQFastScan`, which block-packs
+codes 32 vectors at a time for SIMD lookups. It takes the same `rabitq`
+settings as `rabitq`, is built behind the same interned
+`RandomRotationMatrix`, and scans the same rotated, centroid-relative codes;
+only the list payload layout and the list scanner differ. The codec is
+recorded per overlay (`VectorAuxMeta.engine = 3`), so FastScan, RaBitQ, and
+PQ segments of one field mix in a query and in a merge, and existing overlays
+and their ids are unchanged. A query-bits setting of `0` has no FastScan
+meaning (the scanner quantizes the query to build lookup tables) and
+selects the default depth.
+
+**When it helps.** FastScan is not faster in general, which is why it is not a
+default. Measured through `VectorKnnBM` (Ryzen 9 9955HX, AVX-512, 200k
+1024-dim embeddings, 4 segments, serial queries, recall@10 identical at every
+point, on a host shared with other load, so read the ranges as approximate):
+
+| bits | lists per segment | FastScan speed relative to `rabitq` |
+|---|---|---|
+| 1 | 16 (about 3,100 vectors each) | 1.25 to 2.04 times faster |
+| 1 | 64 (about 780) | 0.82 to 1.56 (inconclusive) |
+| 1 | default, 223 (about 224) | 0.79 to 1.26 (about even or slower) |
+| 4 | any of the above | 0.53 to 0.92 (slower) |
+
+So it is worth trying only for 1-bit codes with long lists (a small `nlist`).
+A likely reason, not yet profiled, is that FastScan builds lookup tables per
+probed list, which long lists amortize, while `IndexIVFRaBitQ`'s 1-bit popcount
+scanner is already vectorized.
+
+Its lists are FAISS `BlockInvertedLists`: each list is padded to whole blocks
+of 32 vectors, each block holding the packed codes followed by a region of
+per-vector correction factors. They are served zero-copy by a second mmapped
+list layout beside the standard one. The aux file keeps the FAISS header
+blob (written with empty lists), then:
+
+```
+[0, H)    FAISS header blob
+[H8, S)   per-list vector counts, int64[nlist]
+[S, I)    ids, int64[ntotal], in list order (8-aligned)
+[I64, C)  blocks: list 0's ceil(size/32) blocks, then list 1's, ... (64-aligned)
+[.., end) VectorAuxBlockListsFooter (header bytes, nlist, block bytes, ntotal,
+          block count, bbs, version, magic "SXBL")
+```
+
+`MmapBlockInvertedLists` holds only the prefix sums of list sizes and block
+counts; the codes and ids stay in the file's memory view. The footer's magic
+sits at the same tail offset as the standard footer's, and each layout
+rejects the other's file. Open validates the footer against the file size, the
+header's nlist, ntotal, block size and bits, and the sum of list sizes.
+
+Three things blocked FAISS 1.14.3's FastScan, now handled in the vendored
+port (`deps/ports/faiss`):
+
+- The install omitted `faiss/utils/popcount.h`, which `IndexIVFRaBitQFastScan.h`
+  reaches through `rabitq_simd.h`. `install-popcount-header.diff` adds it to the
+  installed header list.
+- `search_preassigned` rejected a stats sink, and the FastScan implementations
+  added to the global `indexIVF_stats` without synchronization, which the
+  parallel scan's concurrent chunk tasks would race on. `fastscan-ivf-stats.diff`
+  carries the sink in `FastScanDistancePostProcessing`; null still means the
+  global, as for every other IVF index. Luxir passes a local sink, as it does
+  for `IndexIVFRaBitQ`. FastScan's separate `IVFFastScan_stats` timing counters
+  remain unsynchronized in FAISS; nothing reads them.
+- Its lists needed the second layout above.
+
+One scoring difference comes from FAISS. FastScan clamps L2 estimates at zero,
+while `IndexIVFRaBitQ`'s 1-bit scanner keeps a negative estimate. Candidates
+whose estimates fall below zero (vectors very close to the query) therefore tie
+in the approximate ranking. The exact rescore orders whatever reaches the
+candidate pool, but when more vectors tie at zero than the pool holds, the true
+nearest can be cut. A larger candidate pool avoids it. IP and cosine are not
+clamped.
+
+The scanner feeds only a FAISS heap, so a grouped scan of a FastScan overlay
+takes the flat top-K of the selected lists, with K covering the heap size
+times the per-group allowance (never more than the live vectors in the lists),
+and replays it best-first through the group heap, whose admission applies the
+per-group cap. The pool is reported truncated when the heap is full or K cut
+the lists short, so deepening works as for other engines. Filters, deletes,
+and the similarity threshold go through the same selector as RaBitQ. Terminal
+rescoring from column vectors is unchanged.
 
 **IVF+PQ** (default, `ENGINE_IVFPQ`) uses FAISS `IndexIVFPQ` with `pq.m`
 sub-quantizers of `pq.bits` bits each, unrotated. PQ's automatic `m` is the

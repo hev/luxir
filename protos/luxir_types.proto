@@ -2233,8 +2233,11 @@ message VectorAnnDef {
   enum Codec {
     RABITQ = 0;  // IVF + RaBitQ (randomly rotated, centroid-relative bit codes)
     PQ = 1;      // IVF + product quantization
+    // IVF + RaBitQ with lists block-packed 32 vectors at a time for SIMD
+    // list scans. Takes the rabitq settings; opt-in like rabitq.
+    RABITQ_FASTSCAN = 2;
   }
-  optional Codec codec = 1;  // absent: pq; rabitq is opt-in
+  optional Codec codec = 1;  // absent: pq; rabitq and rabitq_fastscan are opt-in
 
   // IVF coarse lists per segment overlay. Absent or 0: sqrt(segment vectors),
   // capped at 4096. Clamped to the segment's vector count.
@@ -2250,7 +2253,7 @@ message VectorAnnDef {
     // overlays.
     optional int32 query_bits = 2;
   }
-  RaBitQ rabitq = 3;  // requires explicit codec rabitq
+  RaBitQ rabitq = 3;  // requires explicit codec rabitq or rabitq_fastscan
 
   message Pq {
     // Sub-quantizers. Positive m requires positive effective (inherited)

@@ -49,6 +49,14 @@ inline api::VectorAnnDef rabitqAnn(int32_t nlist = 0, int32_t bits = 1, int32_t 
   return ann;
 }
 
+// RaBitQ codes block-packed 32 vectors at a time (ENGINE_IVFRABITQ_FASTSCAN).
+inline api::VectorAnnDef rabitqFastScanAnn(int32_t nlist = 0, int32_t bits = 1,
+                                           int32_t queryBits = 4) {
+  api::VectorAnnDef ann = rabitqAnn(nlist, bits, queryBits);
+  ann.codec = api::VectorAnnDef::Codec::RABITQ_FASTSCAN;
+  return ann;
+}
+
 } // namespace test
 
 class SchemaBuilder {

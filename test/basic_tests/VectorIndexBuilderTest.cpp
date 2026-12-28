@@ -27,6 +27,7 @@
 
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
+#include <faiss/invlists/BlockInvertedLists.h>
 #include <faiss/MetricType.h>
 #include <faiss/index_io.h>
 #include <faiss/impl/io.h>
@@ -242,7 +243,8 @@ TEST_F(VectorIndexBuilderTest, truncatedFieldBuildsOverlayOnPrefix) {
   IvfTestGuard guard;
   struct Case { api::VectorAnnDef ann; bool normalizeOnWrite; };
   for (const auto& c : {Case{pqAnn(2, 2, 1), true}, Case{pqAnn(2, 2, 1), false},
-                        Case{rabitqAnn(2), true}}) {
+                        Case{rabitqAnn(2), true}, Case{rabitqFastScanAnn(2), true},
+                        Case{rabitqFastScanAnn(2), false}}) {
     SCOPED_TRACE((int)*c.ann.codec);
     SCOPED_TRACE(c.normalizeOnWrite);
     CollectionHelper h("main");
@@ -268,7 +270,9 @@ TEST_F(VectorIndexBuilderTest, truncatedFieldBuildsOverlayOnPrefix) {
     auto meta = readVectorAuxMeta(onlyVectorOverlay(info));
     EXPECT_EQ(meta.dims, 2);
     EXPECT_EQ(meta.engine, *c.ann.codec == api::VectorAnnDef::Codec::PQ
-        ? VectorAuxMeta::ENGINE_IVFPQ : VectorAuxMeta::ENGINE_IVFRABITQ);
+        ? VectorAuxMeta::ENGINE_IVFPQ
+        : *c.ann.codec == api::VectorAnnDef::Codec::RABITQ_FASTSCAN
+        ? VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN : VectorAuxMeta::ENGINE_IVFRABITQ);
     EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, (int32_t)!c.normalizeOnWrite);
 
     auto ids = runKnnIds(h.getSearchEngine(), "embedding_v", {3.0f, 5.0f, 100.0f, -100.0f}, 1,
@@ -406,6 +410,96 @@ TEST_F(VectorIndexBuilderTest, ivfListsServeIdenticallyFromFsDirectoryMmap) {
     EXPECT_NE(ramIds[0], -1);
   }
   std::filesystem::remove_all(tmp);
+}
+
+// FastScan overlays keep their block-packed lists in the aux file and serve
+// them from the file's memory view: the reader must install the mmap block
+// lists (never FAISS's own BlockInvertedLists, which would copy every list
+// into RAM), and search identically whether the view is RAMDir's buffer or
+// FSDirectory's real mmap.
+TEST_F(VectorIndexBuilderTest, fastScanListsServeFromMmapBlocks) {
+  IvfTestGuard guard;
+  for (int32_t bits : {1, 4}) {
+    SCOPED_TRACE(bits);
+    CollectionHelper h("main");
+    h.clear();
+    enableL2OnVecSuffix(h.collection(), rabitqFastScanAnn(2, bits), 4);
+    // 100 vectors over 2 lists: both lists end in a partial block.
+    for (int i = 0; i < 100; i++) {
+      h.index(flatdoc("id", "doc" + std::to_string(i), "embedding_v",
+                      std::vector<float>{(float)(i % 10), (float)(i / 10), 1.0f, 0.5f}));
+    }
+    h.commit({"*"});
+
+    auto& shardDir = h.getIndexWriter()->dir;
+    auto info = readIndexInfo(shardDir);
+    expectValidInventory(shardDir, *info);
+    const auto& aux = onlyVectorOverlay(info);
+    EXPECT_EQ(readVectorAuxMeta(aux).engine, VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN);
+    ASSERT_EQ(aux.files.size(), 1);
+
+    auto ramAux = VectorAuxReader::open(shardDir, aux, /*missingFileOK=*/false);
+    ASSERT_NE(ramAux, nullptr);
+    EXPECT_TRUE(ramAux->isFastScan());
+    auto* ramIvf = dynamic_cast<faiss::IndexIVFRaBitQFastScan*>(ramAux->getFaissIndex());
+    ASSERT_NE(ramIvf, nullptr);
+    EXPECT_EQ(ramIvf->ntotal, 100);
+    EXPECT_EQ(ramIvf->bbs, 32);
+    EXPECT_EQ(ramIvf->rabitq.nb_bits, (size_t)bits);
+    auto* lists = dynamic_cast<MmapBlockInvertedLists*>(ramIvf->invlists);
+    ASSERT_NE(lists, nullptr);
+    EXPECT_EQ(dynamic_cast<faiss::BlockInvertedLists*>(ramIvf->invlists), nullptr);
+    EXPECT_EQ(lists->totalSize(), 100u);
+    size_t blocks = 0;
+    for (size_t i = 0; i < lists->nlist; i++) blocks += (lists->list_size(i) + 31) / 32;
+    EXPECT_EQ(lists->totalBlocks(), blocks);
+    // Ids of every list are the segment-local ranks, each exactly once.
+    std::vector<int> seen(100, 0);
+    for (size_t i = 0; i < lists->nlist; i++) {
+      const faiss::idx_t* ids = lists->get_ids(i);
+      for (size_t j = 0; j < lists->list_size(i); j++) seen.at((size_t)ids[j])++;
+    }
+    EXPECT_EQ(std::count(seen.begin(), seen.end(), 1), 100);
+
+    std::string tmpl = (std::filesystem::temp_directory_path() / "luxir_vec_aux_XXXXXX").string();
+    ASSERT_NE(mkdtemp(tmpl.data()), nullptr);
+    std::filesystem::path tmp(tmpl);
+    {
+      FSDirectory fsDir(tmp);
+      auto src = shardDir.openFile(aux.files[0].name);
+      ASSERT_NE(src, nullptr);
+      auto bytes = src->read();
+      auto dst = fsDir.createFile(aux.files[0].name);
+      OutputStream os;
+      os.setFile(&*dst);
+      os.write(bytes.data(), bytes.size());
+      os.close();
+      fsDir.finishFile(*dst);
+
+      auto fsAux = VectorAuxReader::open(fsDir, aux, /*missingFileOK=*/false);
+      ASSERT_NE(fsAux, nullptr);
+      auto* fsIvf = dynamic_cast<faiss::IndexIVFRaBitQFastScan*>(fsAux->getFaissIndex());
+      ASSERT_NE(fsIvf, nullptr);
+      ASSERT_NE(dynamic_cast<MmapBlockInvertedLists*>(fsIvf->invlists), nullptr);
+      ASSERT_NE(fsAux->getRotation(), nullptr);
+
+      constexpr int K = 10;
+      std::vector<float> query{3.0f, 4.0f, 1.0f, 0.5f}, rotated(4);
+      rotateVector(*fsAux->getRotation(), query.data(), rotated.data());
+      std::vector<float> ramDist(K), fsDist(K);
+      std::vector<faiss::idx_t> ramIds(K), fsIds(K);
+      faiss::IVFRaBitQSearchParameters params;
+      params.nprobe = fsIvf->nlist;
+      params.qb = 4;
+      ramIvf->search(1, rotated.data(), K, ramDist.data(), ramIds.data(), &params);
+      fsIvf->search(1, rotated.data(), K, fsDist.data(), fsIds.data(), &params);
+      EXPECT_EQ(ramIds, fsIds);
+      EXPECT_EQ(ramDist, fsDist);
+      EXPECT_NE(ramIds[0], -1);
+
+    }
+    std::filesystem::remove_all(tmp);
+  }
 }
 
 // Empty selectors -> no aux index is built even on a populated index.

@@ -41,7 +41,11 @@ enum BenchCodec : int32_t {
   RABITQ2 = 3,
   PQ_D8 = 4,    // IVF+PQ, dims/8 sub-quantizers: one code byte per 8 dims,
                 // about the bytes of 1-bit RaBitQ
+  RABITQ1_FS = 5,  // RABITQ1 with block-packed FastScan lists
+  RABITQ4_FS = 6,  // RABITQ4 with block-packed FastScan lists
 };
+
+bool benchFastScan(int32_t codec) { return codec == RABITQ1_FS || codec == RABITQ4_FS; }
 
 const char* benchCodecName(int32_t codec) {
   switch (codec) {
@@ -50,12 +54,14 @@ const char* benchCodecName(int32_t codec) {
     case RABITQ4: return "rabitq4";
     case RABITQ2: return "rabitq2";
     case PQ_D8: return "pq_d8";
+    case RABITQ1_FS: return "rabitq1_fastscan";
+    case RABITQ4_FS: return "rabitq4_fastscan";
     default: return "?";
   }
 }
 
 int32_t benchRaBitQBits(int32_t codec) {
-  return codec == RABITQ4 ? 4 : codec == RABITQ2 ? 2 : 1;
+  return codec == RABITQ4 || codec == RABITQ4_FS ? 4 : codec == RABITQ2 ? 2 : 1;
 }
 
 void setBenchAnn(api::FieldDef& f, int32_t dims, int32_t codec) {
@@ -65,7 +71,11 @@ void setBenchAnn(api::FieldDef& f, int32_t dims, int32_t codec) {
                   luxir::unit_tests ? 1 : 8);
   } else {
     f.ann = rabitqAnn(luxir::unit_tests ? 4 : 0, benchRaBitQBits(codec));
+    if (benchFastScan(codec)) f.ann->codec = api::VectorAnnDef::Codec::RABITQ_FASTSCAN;
   }
+  // LUXIR_BENCH_NLIST overrides the IVF list count per segment, to compare
+  // scanners at different list lengths.
+  if (const char* nlist = std::getenv("LUXIR_BENCH_NLIST")) f.ann->nlist = std::atoi(nlist);
 }
 
 void installVectorBenchSchema(Collection& col, int32_t dims,
@@ -97,7 +107,8 @@ bool overlayMatchesCodec(const VectorAuxReader& vaux, int32_t codec) {
     return vaux.getEngine() == VectorAuxMeta::ENGINE_IVFPQ
       && (codec == PQ_D8) == (vaux.getPqM() == vaux.getDims() / 8);
   }
-  return vaux.isRaBitQ() && vaux.getRaBitQBits() == benchRaBitQBits(codec);
+  return vaux.isRaBitQ() && vaux.isFastScan() == benchFastScan(codec)
+    && vaux.getRaBitQBits() == benchRaBitQBits(codec);
 }
 
 float nextFloat(SplitMix64& rng) {
@@ -955,8 +966,10 @@ static void datasetSweep(benchmark::Benchmark* b, int64_t codec) {
 TUNING_BENCHMARK(BM_VectorAnnDataset)->ArgNames({"codec", "nprobe", "cand"})
     ->Apply([](benchmark::Benchmark* b) {
       datasetSweep(b, RABITQ1);
+      datasetSweep(b, RABITQ1_FS);
       datasetSweep(b, RABITQ2);
       datasetSweep(b, RABITQ4);
+      datasetSweep(b, RABITQ4_FS);
       datasetSweep(b, PQ);
       datasetSweep(b, PQ_D8);
     })->UseRealTime()->MinTime(2.0);
@@ -1008,6 +1021,7 @@ static void recallSweep(benchmark::Benchmark* b, int64_t codec) {
 LUXIR_BENCHMARK(BM_VectorKnnRecall)->ArgNames({"nprobe", "cand", "k", "codec"})
     ->Apply([](benchmark::Benchmark* b) {
       recallSweep(b, RABITQ1);
+      recallSweep(b, RABITQ1_FS);
       recallSweep(b, PQ);
     });
 
@@ -1016,10 +1030,12 @@ LUXIR_BENCHMARK(BM_VectorKnnRecall)->ArgNames({"nprobe", "cand", "k", "codec"})
 // rescore buckets).
 LUXIR_BENCHMARK(BM_VectorKnnRecallParallel)->ArgNames({"nprobe", "cand", "k", "codec"})
     ->Args({0, 0, 10, RABITQ1})->Args({16, 0, 10, RABITQ1})->Args({1 << 20, 0, 10, RABITQ1})
-    ->Args({0, 0, 1000, RABITQ1});
+    ->Args({0, 0, 1000, RABITQ1})
+    ->Args({0, 0, 10, RABITQ1_FS})->Args({16, 0, 10, RABITQ1_FS})->Args({1 << 20, 0, 10, RABITQ1_FS})
+    ->Args({0, 0, 1000, RABITQ1_FS});
 
 LUXIR_BENCHMARK(BM_VectorKnnRecallThreads)->ArgNames({"nprobe", "cand", "k", "codec"})
-    ->Args({0, 0, 10, RABITQ1})->ThreadRange(1, 32);
+    ->Args({0, 0, 10, RABITQ1})->Args({0, 0, 10, RABITQ1_FS})->ThreadRange(1, 32);
 LUXIR_BENCHMARK(BM_VectorKnnRecallThreadsParallel)->ArgNames({"nprobe", "cand", "k", "codec"})
     ->Args({0, 0, 10, RABITQ1})->ThreadRange(1, 32);
 
@@ -1035,3 +1051,5 @@ LUXIR_BENCHMARK_CAPTURE(BM_VectorKnnRecallBody, flat_parallel, true, true)
     ->ArgNames({"nprobe", "cand", "k", "codec"})->Args({4, 160, 10, PQ});
 LUXIR_BENCHMARK_CAPTURE(BM_VectorKnnRecallBody, rabitq_groups, false, false, true)
     ->ArgNames({"nprobe", "cand", "k", "codec"})->Args({4, 160, 10, RABITQ1});
+LUXIR_BENCHMARK_CAPTURE(BM_VectorKnnRecallBody, rabitq_fastscan_groups, false, false, true)
+    ->ArgNames({"nprobe", "cand", "k", "codec"})->Args({4, 160, 10, RABITQ1_FS});

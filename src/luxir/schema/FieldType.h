@@ -369,6 +369,7 @@ struct VectorAnnConfig {
   enum Codec {
     RABITQ = 0,
     PQ = 1,
+    RABITQ_FASTSCAN = 2,  // RaBitQ codes block-packed for SIMD list scans
   };
   static constexpr int32_t DEFAULT_RABITQ_BITS = 1;
   static constexpr int32_t DEFAULT_RABITQ_QUERY_BITS = 4;

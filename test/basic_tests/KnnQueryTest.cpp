@@ -1053,6 +1053,71 @@ TEST_F(KnnQueryTest, topDocsFilterConstrainsKnnSearch) {
   req->done();
 }
 
+// A filter and deletes reach FastScan's block-packed scan through the same
+// selector as IVFRaBitQ, with both engines serving segments of one query.
+TEST_F(KnnQueryTest, fastScanFilteredAndMixedWithRaBitQMatchesExact) {
+  KnnPolicyGuard guard(/*minTraining=*/16, /*refineRatio=*/8);
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
+    SCOPED_TRACE((int)metric);
+    CollectionHelper h("main");
+    h.clear();
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    auto vec = [&] {
+      std::vector<float> v(8);
+      for (auto& x : v) x = uniform(rng);
+      return v;
+    };
+    int next = 0;
+    for (const auto& ann : {rabitqAnn(2), rabitqFastScanAnn(2), rabitqFastScanAnn(2, 4)}) {
+      installMultiVecSchema(h.collection(), metric, ann, 8);
+      for (int i = 0; i < 100; i++, next++) {
+        h.index(flatdoc("id", "d" + std::to_string(next), "color_s", next % 3 == 0 ? "red" : "blue",
+                        "emb_vs", std::vector<std::vector<float>>{vec()}));
+      }
+      h.commit({"*"});
+    }
+    {
+      auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+      std::vector<int32_t> engines;
+      for (const auto& seg : reader->segments()) {
+        auto aux = seg.getAuxReader("vec.emb_vs");
+        ASSERT_NE(aux, nullptr);
+        engines.push_back(dynamic_cast<const VectorAuxReader&>(*aux).getEngine());
+      }
+      EXPECT_EQ(engines, (std::vector<int32_t>{VectorAuxMeta::ENGINE_IVFRABITQ,
+          VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN, VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN}));
+    }
+
+    auto query = vec();
+    auto run = [&](bool exact) {
+      auto* req = LocalReq::create(luxirNode->getSearchEngine());
+      auto& cur = req->collection("main").topDocs("q");
+      configKnn(cur, "emb_vs", query, 10, /*nprobe=*/1 << 16, /*refineCandidates=*/300, exact);
+      addMatchFilter(cur, "color_s", "red");
+      req->execute();
+      auto ids = resultIds(*req);
+      req->done();
+      return ids;
+    };
+    auto check = [&](const std::set<std::string>& deleted) {
+      auto exact = run(true);
+      ASSERT_EQ(exact.size(), 10u);
+      EXPECT_EQ(run(false), exact);
+      for (const auto& id : exact) {
+        EXPECT_EQ(std::stoi(id.substr(1)) % 3, 0) << id;
+        EXPECT_FALSE(deleted.contains(id)) << id;
+      }
+    };
+    check({});
+    auto before = run(true);
+    ASSERT_GE(before.size(), 3u);
+    std::vector<std::string> dels(before.begin(), before.begin() + 3);
+    h.deleteByIds(dels, UpdateMessage::COMMIT);
+    check({dels.begin(), dels.end()});
+  }
+}
+
 TEST_F(KnnQueryTest, booleanOptionalKnnsCanFacet) {
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2);
@@ -1727,7 +1792,7 @@ TEST_F(KnnQueryTest, parallelMultiValuedIvfMatchesSerial) {
   KnnPolicyGuard guard(/*minTraining=*/16, /*refineRatio=*/8);
   ScanGrainGuard grains(/*scanGrainVectors=*/1, /*rescoreGrainCandidates=*/1);
   CollectionHelper h("main");
-  for (const auto& ann : {pqAnn(4, 2, 2), rabitqAnn(4)}) {
+  for (const auto& ann : {pqAnn(4, 2, 2), rabitqAnn(4), rabitqFastScanAnn(4)}) {
     h.clear();
     installMultiVecSchema(h.collection(), api::VectorMetric::L2, ann, 4);
 
@@ -2506,7 +2571,7 @@ TEST_F(KnnQueryTest, ivfPqMultiValuedDeletesClearAllRanks) {
 TEST_F(KnnQueryTest, ivfDeepenExcludesPooledAndDeleted) {
   KnnPolicyGuard guard(/*minTraining=*/16, /*refineRatio=*/8);
   CollectionHelper h("main");
-  for (const auto& ann : {pqAnn(4, 2, 2), rabitqAnn(4)}) {
+  for (const auto& ann : {pqAnn(4, 2, 2), rabitqAnn(4), rabitqFastScanAnn(4)}) {
     h.clear();
     installMultiVecSchema(h.collection(), api::VectorMetric::L2, ann, 4);
 
@@ -3089,7 +3154,7 @@ TEST_F(KnnQueryTest, ivfScanGrainSpawnCounts) {
 
 TEST_F(KnnQueryTest, identityIncludesQueryBitsButNotBuildSettings) {
   std::array<float, 4> vector{0.3f, -0.7f, 0.2f, 1.1f};
-  for (auto codec : {VectorAnnConfig::PQ, VectorAnnConfig::RABITQ}) {
+  for (auto codec : {VectorAnnConfig::PQ, VectorAnnConfig::RABITQ, VectorAnnConfig::RABITQ_FASTSCAN}) {
     VectorAnnConfig ann;
     ann.codec = codec;
     VectorFieldType first("v", 4, FieldType::COLUMN_STORED, VectorFieldType::METRIC_IP, false, false, ann);

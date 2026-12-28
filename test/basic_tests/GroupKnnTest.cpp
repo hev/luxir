@@ -210,7 +210,7 @@ TEST_F(GroupKnnTest, reportsExhaustionAndCapsAndRejectsMissingScope) {
 
 TEST_F(GroupKnnTest, actualIvfAndFlatSegmentsStillFindDistinctGroups) {
   CollectionHelper helper;
-  for (const auto& ann : {pqAnn(4, 2, 2), rabitqAnn(4)}) {
+  for (const auto& ann : {pqAnn(4, 2, 2), rabitqAnn(4), rabitqFastScanAnn(4)}) {
     helper.clear();
     schema(helper, api::VectorMetric::L2, ann);
     for (int segment = 0; segment < 2; segment++) {

@@ -5,6 +5,7 @@
 
 #include <faiss/Index.h>
 #include <faiss/IndexIVF.h>
+#include <faiss/IndexIVFRaBitQFastScan.h>
 #include <faiss/impl/ResultHandler.h>
 #include <faiss/MetricType.h>
 #include <faiss/impl/IDSelector.h>
@@ -891,10 +892,11 @@ public:
               "KnnQuery: segment FAISS ntotal={} != segment vector count={} for field '{}'",
               idx->ntotal, segCount, query.getField()));
           }
-          // Both codecs are IVF; each segment is served by its own overlay's
+          // Every codec is IVF; each segment is served by its own overlay's
           // meta, so segments built with different codecs mix freely.
           bool isIvf = vaux->getEngine() == VectorAuxMeta::ENGINE_IVFPQ
-            || vaux->getEngine() == VectorAuxMeta::ENGINE_IVFRABITQ;
+            || vaux->getEngine() == VectorAuxMeta::ENGINE_IVFRABITQ
+            || vaux->getEngine() == VectorAuxMeta::ENGINE_IVFRABITQ_FASTSCAN;
           approximateEngine = approximateEngine || !vaux->scoresAreExact();
           const float* indexQuery = vaux->getRotation() != nullptr
             ? rotatedQuery(vaux->getRotation())
@@ -1342,6 +1344,8 @@ public:
 
       faiss::Index& index;
       faiss::IndexIVF* ivf;
+      // FastScan overlay: block-packed lists with a heap-only scanner.
+      bool fastScan = false;
       int32_t segOrd;
       const SegV2D& v2d;
       LiveDocs* liveDocs;
@@ -1496,6 +1500,7 @@ public:
         if (isIvf && ivf == nullptr) {
           throw std::runtime_error("KnnQuery: vector aux marked IVF but FAISS index is not IndexIVF");
         }
+        fastScan = dynamic_cast<faiss::IndexIVFRaBitQFastScan*>(ivf) != nullptr;
         assert((liveDocs != nullptr) == (this->rankLive != nullptr));
       }
 
@@ -1539,6 +1544,50 @@ public:
         return liveSize;
       }
 
+      /// FastScan lists are block-packed and its scanner only feeds a FAISS
+      /// heap, so grouped scans take the flat top-K of the selected lists and
+      /// replay it best-first through the group heap, whose admission applies
+      /// the per-group cap.  K covers candidates x perKey (every group's
+      /// allowance) and never exceeds the live vectors in the lists, so the
+      /// replay sees every vector when the lists are small.  A heap left full
+      /// with vectors beyond K unseen reports the pool as truncated.
+      VectorSearchResult searchSelectedListsFastScanGroups(
+          const VectorSearchRequest& request, const ScanContext& scan,
+          std::span<const faiss::idx_t> listIds, std::span<const float> centroidDists,
+          int64_t rangeLiveVectors) const {
+        VectorSearchResult result;
+        result.scoresAreExact = exactScores;
+        result.breadthExhausted = true;
+        const int64_t perKey = exactScores ? 1 : std::max<int64_t>(request.perKey, 1);
+        const int64_t k = std::max<int64_t>(
+            1, std::min(rangeLiveVectors, request.candidates * perKey));
+        std::vector<faiss::idx_t> ids((size_t)k, (faiss::idx_t)-1);
+        std::vector<float> dists((size_t)k, 0.0f);
+        faiss::IndexIVFStats stats;
+        ivf->search_preassigned(1, scan.query, k, listIds.data(), centroidDists.data(),
+                                dists.data(), ids.data(), false, &scan.params, &stats);
+        if (statsForTests) {
+          statsForTests->lists += (int64_t)listIds.size();
+          statsForTests->vectors += (int64_t)stats.ndis;
+          statsForTests->bytes += (int64_t)stats.ndis * (int64_t)ivf->code_size;
+        }
+        BoundedHits<true, VectorEngineHit, betterHit> heap(request.candidates, groupPlan, groupV2d,
+            (size_t)perKey);
+        GroupResultHandler handler(heap, metric, segOrd);
+        int64_t returned = 0;
+        for (int64_t i = 0; i < k; i++) {
+          if (ids[(size_t)i] < 0) continue;
+          returned++;
+          handler.add_result(dists[(size_t)i], ids[(size_t)i]);
+        }
+        heap.truncated |= heap.size() == (size_t)request.candidates
+            || (returned == k && k < rangeLiveVectors);
+        result.hits = heap.take();
+        std::sort(result.hits.begin(), result.hits.end(), betterHit);
+        result.poolExhausted = !heap.truncated;
+        return result;
+      }
+
       /// Scan a contiguous run of pre-selected IVF lists.  const and
       /// thread-safe: the composite engine runs several disjoint list-ranges
       /// of one segment as concurrent tasks, so all scratch is local and the
@@ -1562,6 +1611,10 @@ public:
 
         auto scan = prepareScan(request, listIds.size());
         if constexpr (Groups) {
+          if (fastScan) {
+            return searchSelectedListsFastScanGroups(request, scan, listIds, centroidDists,
+                                                     rangeLiveVectors);
+          }
           std::unique_ptr<faiss::InvertedListScanner> scanner(
               ivf->get_InvertedListScanner(false, scan.params.sel, &scan.params));
           scanner->set_query(scan.query);
@@ -1597,7 +1650,9 @@ public:
 
         // Local stats sink, discarded: with a null stats argument FAISS does
         // plain non-atomic '+=' on the global faiss::indexIVF_stats, and
-        // concurrent chunk tasks of one query would race on it.
+        // concurrent chunk tasks of one query would race on it.  FastScan
+        // honors the sink through the vendored port's stats patch
+        // (deps/ports/faiss/fastscan-ivf-stats.diff).
         faiss::IndexIVFStats stats;
         ivf->search_preassigned(1, scan.query, request.candidates,
                                 listIds.data(), centroidDists.data(),
