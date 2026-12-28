@@ -121,6 +121,51 @@ the final cut, similarity filtering, and returning results. Exact column
 witnesses bypass the bounded approximate heap, so an inflated estimate cannot
 evict an exact candidate. Public L2 scoring remains `1 / (1 + squared_distance)`.
 
+### Refine pruning
+
+RaBitQ's error bound lets the terminal rescore skip column reads. FAISS stores
+a per-vector error factor `f_error` only for multi-bit codes; a 1-bit code
+holds `||or - c||^2` and `dp_multiplier`, which determine it (derivation in
+`RaBitQBound.h`, same formula as FAISS's `compute_factors_from_intermediates`),
+so no overlay format change is needed. After FAISS's scan, the document-mode
+engine walks the scanned lists' ids to find each hit's code, computes
+`f_error * ||q - c||` (`c` the hit's list centroid) and widens it for float
+rounding; the exact L2 distance then lies at least `estimate - bound`
+(and not below 0), and the exact inner product at most `estimate + bound`.
+The engine converts that to `VectorEngineHit::scoreBound`, an upper bound on
+the exact score in the same units the rescore produces.
+
+Before rescoring, the rows of the `k` best estimated documents across all
+segments are read, which gives a floor: the k-th best exact score among them.
+Then each segment's bucket, in column order as before, never reads a candidate
+whose `scoreBound` is strictly below the floor, and raises its own floor as it
+finds better documents. Pools under `2k` are not pruned: too few reads could
+be saved to repay the seeds. A floor never comes from another bucket, so serial and
+parallel execution prune the same candidates. Read-ahead skips pruned rows
+too. A pruned vector scores below `k` distinct documents already held, so the
+returned documents and scores are identical to fixed-pool rescoring, up to
+the bound's probability: it is a confidence bound, not a certainty, and the
+query's own quantization (`query_bits`) is outside it. FAISS's factor is about
+1.9 sigma; 1-bit factors are doubled (`kOneBitMargin`) because a skipped read
+cannot be recovered. `KnnQuery::Stats::rescoredCandidates` and
+`prunedCandidates` count the vectors read and skipped.
+
+Measured on 200k Cohere wiki embeddings (1024 dims, cosine, k=10, default
+`nprobe` and candidates), 1-bit codes skip about 12% of rescore reads, 30% with
+500 candidates; 2-bit codes skip 64% and 86%, 4-bit codes 75% and 90%. The
+skipped share
+depends on how far apart the candidates' exact scores are relative to the
+bound, so it shrinks toward zero as k approaches the pool size.
+
+Limits: plain inner product with 1-bit codes recovers no `||or - c||^2` (the
+stored factor is `||or - c||^2 - ||or||^2`; cosine's unit vectors recover it)
+and is not pruned. Multi-bit codes use the 1-bit `f_error` for the full
+estimate, which is conservative. Group-unit KNN rescoring restores each
+document's full per-document maximum, so it is not pruned. PQ hits carry no
+bound, so mixed-codec pools prune only their RaBitQ candidates. Computing the
+bounds and seeding the floor costs tens of microseconds per query, which shows
+on small in-memory corpora where nothing can be skipped.
+
 FAISS also ships `IndexIVFRaBitQFastScan`, which block-packs codes 32 vectors
 at a time for SIMD lookups and measured about 1.5 to 2 times faster list scans
 in a standalone FAISS test. It is not used yet: its lists are
@@ -347,7 +392,8 @@ requests only the projected shortfall rather than re-requesting the whole
 pool. The shared per-segment liveness cache itself is never modified by
 queries. Once widening finishes, the final candidate pool is rescanned from
 the full-precision column, sorted by exact score, and collapsed to one hit per
-document.
+document; RaBitQ candidates whose error bound rules out the top k are skipped
+([refine pruning](#refine-pruning)).
 
 ## Parallel Execution
 

@@ -5,6 +5,7 @@
 
 #include <faiss/Index.h>
 #include <faiss/IndexIVF.h>
+#include <faiss/IndexIVFRaBitQ.h>
 #include <faiss/impl/ResultHandler.h>
 #include <faiss/MetricType.h>
 #include <faiss/impl/IDSelector.h>
@@ -16,17 +17,21 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <queue>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include "Query.h"
@@ -36,6 +41,7 @@
 #include "luxir/reader/RowReadAhead.h"
 #include "luxir/reader/VectorAuxReader.h"
 #include "luxir/reader/VectorReader.h"
+#include "luxir/query/RaBitQBound.h"
 #include "luxir/query/VectorEngine.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/Collapse.h"
@@ -148,8 +154,16 @@ public:
 
   struct Stats {
     std::atomic<int64_t> lists{0}, vectors{0}, bytes{0}, rounds{0};
+    // Terminal rescore of approximate-segment candidates (document mode):
+    // column vectors read versus candidates skipped because their RaBitQ
+    // score bound fell below the k-th exact score.
+    std::atomic<int64_t> rescoredCandidates{0}, prunedCandidates{0};
   };
   static inline Stats* statsForTests = nullptr;
+  // Terminal rescore skips the column read of a RaBitQ candidate whose score
+  // bound is strictly below the current k-th exact score.  Off restores
+  // fixed-pool rescoring; a benchmark and test seam, not a tuning knob.
+  static inline bool refinePruning = true;
   // Test/benchmark seam only. Zero selects the measured default; positive
   // values are clamped to R/k so k groups remain reachable in R documents.
   static inline int32_t membersPerGroupForTests = 0;
@@ -1359,6 +1373,10 @@ public:
       bool exactScores;
       bool isIvf;
       int32_t nlist;
+      // Non-null for an IVF+RaBitQ overlay whose document-mode hits carry a
+      // score bound.  Plain inner product with 1-bit codes cannot recover
+      // the error factor (see codeFError), so it keeps FAISS's own heap.
+      const faiss::IndexIVFRaBitQ* rabitq = nullptr;
       // Owned by prepareUnit(): canonical for PQ, rotated for RaBitQ.
       const PreparedQuery preparedQuery;
 
@@ -1465,6 +1483,68 @@ public:
         }
       };
 
+      /// Sets each hit's score bound from its code's error factor (see
+      /// RaBitQBound.h).  distances[i] is FAISS's estimate for hits[i].  FAISS
+      /// returns ids, not code positions, so the scanned lists' ids are walked
+      /// once to find the codes of the final hits.
+      void addScoreBounds(std::span<VectorEngineHit> hits, std::span<const float> distances,
+                          std::span<const faiss::idx_t> listIds, const float* query) const {
+        assert(hits.size() == distances.size());
+        boost::unordered_flat_map<faiss::idx_t, uint32_t> hitByRank(hits.size());
+        for (size_t i = 0; i < hits.size(); i++) hitByRank.emplace((faiss::idx_t)hits[i].valueRank, (uint32_t)i);
+        std::vector<float> centroid((size_t)index.d);
+        size_t remaining = hits.size();
+        for (size_t list = 0; list < listIds.size() && remaining > 0; list++) {
+          faiss::idx_t listNo = listIds[list];
+          if (listNo < 0) continue;
+          size_t count = ivf->invlists->list_size((size_t)listNo);
+          faiss::InvertedLists::ScopedIds ids(ivf->invlists, (size_t)listNo);
+          std::optional<faiss::InvertedLists::ScopedCodes> codes;
+          float queryNorm = 0.0f;  // ||query - centroid||
+          for (size_t pos = 0; pos < count; pos++) {
+            faiss::idx_t rank = ids.get()[pos];
+            auto found = hitByRank.find(rank);
+            if (found == hitByRank.end()) continue;
+            if (!codes) {
+              codes.emplace(ivf->invlists, (size_t)listNo);
+              ivf->quantizer->reconstruct(listNo, centroid.data());
+              queryNorm = std::sqrt(faiss::fvec_L2sqr(query, centroid.data(), (size_t)index.d));
+            }
+            size_t i = found->second;
+            remaining--;
+            float fError = codeFError(codes->get() + pos * ivf->code_size);
+            if (!std::isfinite(fError)) continue;
+            float err = rabitq_bound::withRoundingSlack(fError * queryNorm, distances[i]);
+            // Exact L2 is nonnegative; exact IP lies within err of the estimate.
+            float bound = metric == (int32_t)api::VectorMetric::L2
+                ? std::max(0.0f, distances[i] - err) : distances[i] + err;
+            hits[i].scoreBound = scoreFromDist(bound, metric);
+          }
+        }
+      }
+
+      /// Error factor of one RaBitQ code (distance units per ||q - c||), or
+      /// infinity when the code cannot bound its estimate.
+      float codeFError(const uint8_t* code) const {
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        size_t d = (size_t)index.d;
+        const uint8_t* factors = code + (d + 7) / 8;
+        float orMinusC, dpMultiplier;
+        std::memcpy(&orMinusC, factors, sizeof(float));
+        std::memcpy(&dpMultiplier, factors + sizeof(float), sizeof(float));
+        if (rabitq->rabitq.nb_bits > 1) {
+          // Multi-bit codes store the factor (FAISS's SignBitFactorsWithError).
+          float fError;
+          std::memcpy(&fError, factors + 2 * sizeof(float), sizeof(float));
+          return fError >= 0.0f ? fError : inf;
+        }
+        bool innerProduct = metric != (int32_t)api::VectorMetric::L2;
+        // Inner product stores ||or - c||^2 - ||or||^2; cosine vectors are
+        // unit, so ||or||^2 = 1 recovers ||or - c||^2.
+        return rabitq_bound::oneBitFError(innerProduct ? orMinusC + 1.0f : orMinusC,
+                                          dpMultiplier, d, innerProduct);
+      }
+
     public:
       SegmentFaissVectorEngine(faiss::Index& index,
                                int32_t segOrd,
@@ -1495,6 +1575,14 @@ public:
         assert(preparedQuery.query != nullptr);
         if (isIvf && ivf == nullptr) {
           throw std::runtime_error("KnnQuery: vector aux marked IVF but FAISS index is not IndexIVF");
+        }
+        if constexpr (!Groups) {
+          if (refinePruning) {
+            const auto* rq = dynamic_cast<const faiss::IndexIVFRaBitQ*>(ivf);
+            if (rq != nullptr && !(metric == (int32_t)api::VectorMetric::IP && rq->rabitq.nb_bits == 1)) {
+              rabitq = rq;
+            }
+          }
         }
         assert((liveDocs != nullptr) == (this->rankLive != nullptr));
       }
@@ -1620,6 +1708,15 @@ public:
             .segOrd = segOrd,
             .valueRank = (int64_t)fid,
           });
+        }
+
+        if (rabitq != nullptr) {
+          std::vector<float> hitDists;
+          hitDists.reserve(result.hits.size());
+          for (int64_t i = 0; i < request.candidates; i++) {
+            if (ids[(size_t)i] >= 0) hitDists.push_back(dists[(size_t)i]);
+          }
+          addScoreBounds(result.hits, hitDists, listIds, scan.query);
         }
 
         // Drained if FAISS could not fill the heap (fewer selector-passing
@@ -2611,6 +2708,73 @@ private:
     }
   };
 
+  /// Lower bound on the k-th best exact doc score, from the exact scores of
+  /// the kDocs best-estimated documents across all segments.  A candidate whose
+  /// scoreBound is strictly below it cannot reach the top kDocs, so its column
+  /// row is never read.  False, with nothing to prune, when no candidate
+  /// carries a bound or the pool is under 2 * kDocs, where too few reads could
+  /// be saved to repay scoring kDocs seeds up front.  seedScore is
+  /// parallel to candidates: the exact score where a row was read, else NaN.
+  static bool seedPruneFloor(std::span<const VectorEngineHit> candidates,
+                             IndexReader& reader,
+                             IndexReader::FieldSegments segInfos,
+                             std::span<const SegV2D> v2dPerSeg,
+                             std::span<const char> segApprox,
+                             const float* queryPtr,
+                             int32_t dims,
+                             int32_t metric,
+                             bool normalizeColumnOnCosineRescore,
+                             int64_t kDocs,
+                             std::vector<float>& seedScore,
+                             float& floor) {
+    size_t n = candidates.size();
+    if ((int64_t)n / 2 < kDocs || std::none_of(candidates.begin(), candidates.end(),
+        [](const VectorEngineHit& c) { return c.scoreBound < std::numeric_limits<float>::infinity(); })) {
+      return false;
+    }
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), size_t{0});
+    // Multi-valued docs can repeat among the best, so look past kDocs.
+    size_t want = std::min(n, (size_t)kDocs * 4);
+    std::partial_sort(order.begin(), order.begin() + (std::ptrdiff_t)want, order.end(),
+        [&](size_t a, size_t b) {
+          return candidates[a].score != candidates[b].score
+              ? candidates[a].score > candidates[b].score : a < b;
+        });
+    seedScore.assign(n, std::numeric_limits<float>::quiet_NaN());
+    std::vector<std::optional<VectorReader>> readers(segInfos.size());
+    boost::unordered_flat_set<uint64_t> seedDocs;
+    float lowestSeed = std::numeric_limits<float>::max();
+    int64_t seeds = 0, read = 0;
+    for (size_t j = 0; j < want && seeds < kDocs; j++) {
+      const VectorEngineHit& c = candidates[order[j]];
+      size_t segOrd = (size_t)c.segOrd;
+      // The bucket loop reports bad segment ordinals; just do not seed from them.
+      if (c.segOrd < 0 || segOrd >= segInfos.size() || segInfos.at(segOrd) == nullptr) return false;
+      int32_t docId = v2dPerSeg[segOrd].resolve(c.valueRank);
+      if (!seedDocs.insert((uint64_t)segOrd << 32 | (uint32_t)docId).second) continue;
+      float score = c.score;
+      if (segApprox.empty() || segApprox[segOrd]) {
+        auto& vr = readers[segOrd];
+        if (!vr) vr.emplace(reader.segments()[segOrd].postingsReader(), *segInfos.at(segOrd));
+        score = exactScore(queryPtr, vr->vectorAtRank(c.valueRank), dims, metric,
+                           normalizeColumnOnCosineRescore, c.score);
+        seedScore[order[j]] = score;
+        read++;
+      }
+      lowestSeed = std::min(lowestSeed, score);
+      seeds++;
+    }
+    if (statsForTests) {
+      statsForTests->vectors += read;
+      statsForTests->bytes += read * dims * (int64_t)sizeof(float);
+      statsForTests->rescoredCandidates += read;
+    }
+    if (seeds == kDocs) floor = lowestSeed;
+    // Seeded rows are reused by the buckets even when too few docs set a floor.
+    return true;
+  }
+
   /// Terminal refine: collapse the pooled candidates to the top kDocs docs,
   /// exact-rescoring approximate segments' vectors from the column.
   /// Candidates are sorted by (segOrd, valueRank) first so the column is read
@@ -2656,6 +2820,14 @@ private:
       [kDocs, groupPlan]() { return new RescoreAccumulator<Groups>(kDocs, groupPlan); },
       [](RescoreAccumulator<Groups>* acc) { delete acc; });
 
+    [[maybe_unused]] bool prune = false;
+    [[maybe_unused]] float floor = std::numeric_limits<float>::lowest();
+    [[maybe_unused]] std::vector<float> seedScore;  // exact score of a seeded candidate, else NaN
+    if constexpr (!Groups) if (refinePruning) {
+      prune = seedPruneFloor(candidates, reader, segInfos, v2dPerSeg, segApprox, queryPtr, dims,
+                             metric, normalizeColumnOnCosineRescore, kDocs, seedScore, floor);
+    }
+
     auto rescoreBucket = [&](size_t bucketBegin, size_t bucketEnd, RowReadAhead::Gate& gate) {
       int32_t segOrd = candidates[bucketBegin].segOrd;
       if (segOrd < 0 || (size_t)segOrd >= segInfos.size()) {
@@ -2673,6 +2845,14 @@ private:
         vr.emplace(reader.segments()[(size_t)segOrd].postingsReader(), *info);
       }
 
+      // Bound pruning (document mode): see seedPruneFloor.  The floor rises
+      // with this bucket's own k-th best only, never another bucket's, so what
+      // is pruned (and so the result, should a bound ever fail) does not
+      // depend on how buckets are scheduled.
+      [[maybe_unused]] float kth = floor;
+      [[maybe_unused]] std::priority_queue<float, std::vector<float>, std::greater<float>> best;
+      int64_t pruned = 0;
+
       [[no_unique_address]] std::conditional_t<Groups,
           std::optional<VectorReader::Iterator>, NoGroupState> fullDocs;
       if constexpr (Groups) if (vr && vr->isMultiValued()) fullDocs.emplace(vr->strColReader());
@@ -2688,6 +2868,12 @@ private:
           std::optional<VectorReader::Iterator>, NoGroupState> aheadDocs;
       auto rankAt = [&](int64_t k) { return candidates[bucketBegin + (size_t)k].valueRank; };
       auto queue = [&](int64_t k) {
+        if constexpr (!Groups) {
+          // A candidate the loop will prune needs no row.  The floor only
+          // rises, so a skip now is a prune then.
+          if (prune && std::isnan(seedScore[bucketBegin + (size_t)k])
+              && candidates[bucketBegin + (size_t)k].scoreBound < kth) return;
+        }
         int64_t rank = rankAt(k);
         if constexpr (Groups) if (aheadDocs) {
           int32_t doc = v2d.resolve(rank);
@@ -2739,18 +2925,34 @@ private:
             }).second;
           } else {
             bestScore = bestInRun((int64_t)i, (int64_t)runEnd, [&](int64_t c) {
-              return exactScore(queryPtr, vr->vectorAtRank(candidates[(size_t)c].valueRank),
-                  dims, metric, normalizeColumnOnCosineRescore, candidates[(size_t)c].score);
+              const VectorEngineHit& cand = candidates[(size_t)c];
+              if (prune && !std::isnan(seedScore[(size_t)c])) return seedScore[(size_t)c];
+              if (prune && cand.scoreBound < kth) {
+                pruned++;
+                return std::numeric_limits<float>::lowest();
+              }
+              rescored++;
+              return exactScore(queryPtr, vr->vectorAtRank(cand.valueRank),
+                  dims, metric, normalizeColumnOnCosineRescore, cand.score);
             }).second;
           }
         }
-        acc->heap.offer(DocHit{segOrd, docId, bestScore});
+        // Every vector of the run was pruned: the doc cannot reach the top kDocs.
+        if (bestScore > std::numeric_limits<float>::lowest()) {
+          acc->heap.offer(DocHit{segOrd, docId, bestScore});
+          if constexpr (!Groups) if (prune) {
+            best.push(bestScore);
+            if ((int64_t)best.size() > kDocs) best.pop();
+            if ((int64_t)best.size() == kDocs) kth = std::max(kth, best.top());
+          }
+        }
         i = runEnd;
       }
       if (statsForTests) {
-        int64_t count = Groups ? rescored : keepEngineScores ? 0 : (int64_t)(bucketEnd - bucketBegin);
-        statsForTests->vectors += count;
-        statsForTests->bytes += count * dims * (int64_t)sizeof(float);
+        statsForTests->vectors += rescored;
+        statsForTests->bytes += rescored * dims * (int64_t)sizeof(float);
+        statsForTests->rescoredCandidates += rescored;
+        statsForTests->prunedCandidates += pruned;
       }
       merger.release(acc.release());
     };

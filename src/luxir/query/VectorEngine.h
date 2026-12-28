@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -68,12 +69,19 @@ struct VectorSearchRequest {
 /// rescore before the final cut and similarity filtering. valueRank is
 /// segment-relative: the vector's ordinal within segOrd's vector column,
 /// not a shard-level FAISS id.
+///
+/// scoreBound is an upper bound, in the same units as an exact score, on the
+/// score the host's rescore would compute for this vector.  Engines whose
+/// codes carry an error bound (RaBitQ) set it; the host may then skip reading
+/// the column vector when scoreBound is strictly below its current k-th exact
+/// score.  Infinity (the default) promises nothing.
 struct VectorEngineHit {
   float score = 0.0f;
   int32_t segOrd = -1;
   int64_t valueRank = -1;
+  float scoreBound = std::numeric_limits<float>::infinity();
 };
-static_assert(sizeof(VectorEngineHit) == 16);
+static_assert(sizeof(VectorEngineHit) == 24);
 
 /// The exhaustion flags drive the host's deepen policy, tried in this order:
 ///   !poolExhausted                      -> grow candidates (depth) and retry.
