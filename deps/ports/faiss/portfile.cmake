@@ -8,6 +8,8 @@ vcpkg_from_github(
         msvc-template.diff
         undef-small.diff
         dispatch-features.diff
+        install-popcount-header.diff
+        fastscan-ivf-stats.diff
 )
 
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS

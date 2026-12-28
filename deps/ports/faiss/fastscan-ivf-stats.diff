@@ -1,0 +1,119 @@
+--- a/faiss/IndexIVFFastScan.cpp
++++ b/faiss/IndexIVFFastScan.cpp
+@@ -378,9 +378,9 @@
+ 
+     FAISS_THROW_IF_NOT_MSG(
+             !store_pairs, "store_pairs not supported for this index");
+-    FAISS_THROW_IF_NOT_MSG(!stats, "stats not supported for this index");
+     FAISS_THROW_IF_NOT(k > 0);
+     FastScanDistancePostProcessing empty_context{};
++    empty_context.stats = stats;
+ 
+     const CoarseQuantized cq = {cur_nprobe, centroid_dis, assign};
+     search_dispatch_implem(
+@@ -702,9 +702,9 @@
+                 }
+             }
+         }
+-        indexIVF_stats.nq += n;
+-        indexIVF_stats.ndis += ndis;
+-        indexIVF_stats.nlist += nlist_visited;
++        (context.stats ? *context.stats : indexIVF_stats).nq += n;
++        (context.stats ? *context.stats : indexIVF_stats).ndis += ndis;
++        (context.stats ? *context.stats : indexIVF_stats).nlist += nlist_visited;
+     } else {
+         FAISS_THROW_FMT("implem %d does not exist", implem);
+     }
+@@ -849,9 +849,9 @@
+         }
+     }
+ 
+-    indexIVF_stats.nq += n;
+-    indexIVF_stats.ndis += ndis;
+-    indexIVF_stats.nlist += nlist_visited;
++    (context.stats ? *context.stats : indexIVF_stats).nq += n;
++    (context.stats ? *context.stats : indexIVF_stats).ndis += ndis;
++    (context.stats ? *context.stats : indexIVF_stats).nlist += nlist_visited;
+ }
+ 
+ template <class C>
+@@ -920,9 +920,9 @@
+         }
+         heap_reorder<C>(k, heap_dis, heap_ids);
+     }
+-    indexIVF_stats.nq += n;
+-    indexIVF_stats.ndis += ndis;
+-    indexIVF_stats.nlist += nlist_visited;
++    (context.stats ? *context.stats : indexIVF_stats).nq += n;
++    (context.stats ? *context.stats : indexIVF_stats).ndis += ndis;
++    (context.stats ? *context.stats : indexIVF_stats).nlist += nlist_visited;
+ }
+ 
+ template <class C>
+@@ -1006,9 +1006,9 @@
+             }
+         }
+     }
+-    indexIVF_stats.nq += n;
+-    indexIVF_stats.ndis += ndis;
+-    indexIVF_stats.nlist += nlist_visited;
++    (context.stats ? *context.stats : indexIVF_stats).nq += n;
++    (context.stats ? *context.stats : indexIVF_stats).ndis += ndis;
++    (context.stats ? *context.stats : indexIVF_stats).nlist += nlist_visited;
+ }
+ 
+ void IndexIVFFastScan::search_implem_10(
+@@ -1566,9 +1566,9 @@
+         }
+     }
+ 
+-    indexIVF_stats.nq += n;
+-    indexIVF_stats.ndis += ndis;
+-    indexIVF_stats.nlist += nlist_visited;
++    (context.stats ? *context.stats : indexIVF_stats).nq += n;
++    (context.stats ? *context.stats : indexIVF_stats).ndis += ndis;
++    (context.stats ? *context.stats : indexIVF_stats).nlist += nlist_visited;
+ }
+ 
+ void IndexIVFFastScan::reconstruct_from_offset(
+--- a/faiss/IndexIVFRaBitQFastScan.cpp
++++ b/faiss/IndexIVFRaBitQFastScan.cpp
+@@ -418,7 +418,6 @@
+     FAISS_THROW_IF_NOT(k > 0);
+     FAISS_THROW_IF_NOT_MSG(
+             !store_pairs, "store_pairs not supported for RaBitQFastScan");
+-    FAISS_THROW_IF_NOT_MSG(!stats, "stats not supported for this index");
+ 
+     size_t cur_nprobe = this->nprobe;
+     uint8_t used_qb = qb;
+@@ -439,6 +438,7 @@
+     context.nprobe = cur_nprobe;
+     context.qb = used_qb;
+     context.centered = used_centered;
++    context.stats = stats;
+ 
+     const CoarseQuantized cq = {cur_nprobe, centroid_dis, assign};
+     search_dispatch_implem(n, x, k, distances, labels, cq, context, params);
+--- a/faiss/impl/fast_scan/FastScanDistancePostProcessing.h
++++ b/faiss/impl/fast_scan/FastScanDistancePostProcessing.h
+@@ -15,6 +15,8 @@
+ struct QueryFactorsData;
+ }
+ 
++struct IndexIVFStats;
++
+ /**
+  * Simple context object that holds processors for FastScan operations.
+  * */
+@@ -43,6 +45,11 @@
+     /// Only used when qb > 0 (i.e., when params are overridden).
+     bool centered = false;
+ 
++    /// Per-call search statistics sink; nullptr accumulates into the global
++    /// indexIVF_stats like other IVF indexes. Lets concurrent searches
++    /// count into their own sinks.
++    IndexIVFStats* stats = nullptr;
++
+     /// Default constructor - no processing
+     FastScanDistancePostProcessing() = default;
+ 

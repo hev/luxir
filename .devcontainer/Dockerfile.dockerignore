@@ -8,3 +8,6 @@
 !deps/triplets/**
 !deps/ports/
 !deps/ports/**
+!test/
+test/**
+!test/blas_lapack_test.cpp
