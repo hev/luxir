@@ -14,6 +14,9 @@
 #include <string>
 #include <vector>
 
+#include <faiss/VectorTransform.h>
+#include <faiss/utils/distances.h>
+
 #include "luxir/index/VectorIndexBuilder.h"
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/query/KnnQuery.h"
@@ -3105,5 +3108,365 @@ TEST_F(KnnQueryTest, identityIncludesQueryBitsButNotBuildSettings) {
     EXPECT_NE(a.hash(), b.hash());
     EXPECT_TRUE(a.equals(c));
     EXPECT_EQ(a.hash(), c.hash());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RaBitQ confidence-interval refine pruning.  Terminal rescore skips the
+// column read of a candidate whose per-code score bound is strictly below the
+// k-th exact score, so pruned and fixed-pool rescoring must return the same
+// documents with the same exact scores.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr int32_t PRUNE_DIMS = 128;
+constexpr int32_t PRUNE_CLUSTERS = 24;
+
+// Anisotropic clustered embeddings (decaying per-coordinate spread, as real
+// model outputs have) under a fixed random rotation, so the data is not
+// aligned with the axes the way a synthetic mixture is.
+class PruneCorpus {
+  faiss::RandomRotationMatrix rotation{PRUNE_DIMS, PRUNE_DIMS};
+  std::vector<std::vector<float>> centers;
+
+public:
+  PruneCorpus() {
+    rotation.init(4242);
+    std::mt19937 rng(99);
+    std::normal_distribution<float> gauss;
+    for (int32_t c = 0; c < PRUNE_CLUSTERS; c++) {
+      std::vector<float> center(PRUNE_DIMS);
+      for (int32_t j = 0; j < PRUNE_DIMS; j++) center[(size_t)j] = gauss(rng) * spread(j) * 3.0f;
+      centers.push_back(std::move(center));
+    }
+  }
+
+  static float spread(int32_t j) { return 1.0f / (1.0f + (float)j / 16.0f); }
+
+  std::vector<float> vector(int64_t seed, int32_t cluster) const {
+    std::mt19937 rng((uint32_t)seed * 2654435761u + 17u);
+    std::normal_distribution<float> gauss;
+    std::vector<float> v(PRUNE_DIMS), out(PRUNE_DIMS);
+    for (int32_t j = 0; j < PRUNE_DIMS; j++) {
+      v[(size_t)j] = centers[(size_t)cluster][(size_t)j] + gauss(rng) * spread(j) * 0.6f;
+    }
+    rotation.apply_noalloc(1, v.data(), out.data());
+    return out;
+  }
+};
+
+struct PruneRun {
+  std::vector<std::vector<std::string>> ids;
+  std::vector<std::vector<float>> scores;
+  int64_t rescored = 0;
+  int64_t pruned = 0;
+};
+
+} // namespace
+
+class RefinePruningTest : public KnnQueryTest {
+protected:
+  static constexpr int32_t DOCS = 3000;
+  static constexpr int32_t K = 10;
+  static constexpr int32_t REFINE = 300;
+
+  PruneCorpus corpus;
+
+  void indexCorpus(CollectionHelper& h, int32_t first, int32_t count) {
+    std::vector<Doc> docs;
+    for (int32_t i = first; i < first + count; i++) {
+      docs.push_back(flatdoc("id", "d" + std::to_string(i), "grp_s", i % 2 ? "odd" : "even",
+                             "embedding_v", corpus.vector(i, i % PRUNE_CLUSTERS)));
+    }
+    h.indexAll(docs);
+    h.commit({"*"});
+  }
+
+  std::vector<std::vector<float>> queries(int32_t n) const {
+    std::vector<std::vector<float>> out;
+    for (int32_t q = 0; q < n; q++) out.push_back(corpus.vector(1'000'000 + q, (q * 5) % PRUNE_CLUSTERS));
+    return out;
+  }
+
+  PruneRun run(const std::vector<std::vector<float>>& qs, bool pruning, bool filtered, int32_t k = K,
+               bool parallel = false, std::optional<float> similarity = {}) {
+    SearchOverridesGuard pruneGuard(KnnQuery::refinePruning);
+    KnnQuery::refinePruning = pruning;
+    KnnQuery::Stats stats;
+    SearchOverridesGuard statsGuard(KnnQuery::statsForTests);
+    KnnQuery::statsForTests = &stats;
+    PruneRun result;
+    for (const auto& q : qs) {
+      auto* req = LocalReq::create(luxirNode->getSearchEngine());
+      auto& cur = req->collection("main").topDocs("q");
+      configKnn(cur, "embedding_v", q, k, /*nprobe=*/0, REFINE);
+      if (similarity) {
+        cur.rawQuery() = qb::knn(cur.mr(), "embedding_v", q, k, /*nprobe=*/0, /*exact=*/false,
+                                 REFINE, /*minScanFraction=*/0.0f, similarity);
+      }
+      if (filtered) addMatchFilter(cur, "grp_s", "odd");
+      req->execute(parallel);
+      result.ids.push_back(resultIds(*req));
+      result.scores.push_back(resultScores(*req));
+      req->done();
+    }
+    result.rescored = stats.rescoredCandidates.load();
+    result.pruned = stats.prunedCandidates.load();
+    return result;
+  }
+
+  // Pruned == unpruned, document for document and score for score; returns
+  // the pruned run's share of candidates whose column read was skipped.
+  double expectParity(const std::vector<std::vector<float>>& qs, bool filtered, int32_t k = K) {
+    PruneRun base = run(qs, /*pruning=*/false, filtered, k);
+    PruneRun fast = run(qs, /*pruning=*/true, filtered, k);
+    EXPECT_EQ(base.pruned, 0);
+    EXPECT_EQ(base.ids.size(), fast.ids.size());
+    for (size_t q = 0; q < base.ids.size(); q++) {
+      EXPECT_EQ(base.ids[q].size(), (size_t)k) << "query " << q;
+      EXPECT_EQ(base.ids[q], fast.ids[q]) << "query " << q;
+      EXPECT_EQ(base.scores[q], fast.scores[q]) << "query " << q;
+    }
+    EXPECT_EQ(base.rescored, fast.rescored + fast.pruned)
+        << "pruning must only move candidates from rescored to pruned";
+    return fast.rescored + fast.pruned == 0 ? 0.0 : (double)fast.pruned / (double)(fast.rescored + fast.pruned);
+  }
+};
+
+TEST_F(RefinePruningTest, matchesFixedPoolRescoreAndSkipsColumnReads) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  struct Case { api::VectorMetric metric; int32_t bits; bool expectPruning; };
+  for (const Case& c : {Case{api::VectorMetric::L2, 1, true}, Case{api::VectorMetric::COSINE, 1, true},
+                        Case{api::VectorMetric::L2, 4, true}, Case{api::VectorMetric::IP, 4, true},
+                        // 1-bit codes do not carry the factor plain inner product needs.
+                        Case{api::VectorMetric::IP, 1, false}}) {
+    SCOPED_TRACE(testing::Message() << "metric=" << (int)c.metric << " bits=" << c.bits);
+    CollectionHelper h("main");
+    h.clear();
+    installVecSchema(h.collection(), c.metric, rabitqAnn(32, c.bits), PRUNE_DIMS);
+    indexCorpus(h, 0, DOCS);
+    {
+      auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+      ASSERT_NE(reader->segments()[0].getAuxReader("vec.embedding_v"), nullptr);
+    }
+    double fraction = expectParity(queries(24), /*filtered=*/false);
+    std::cout << "[ prune ] metric=" << (int)c.metric << " bits=" << c.bits
+              << " pruned fraction=" << fraction << std::endl;
+    if (c.expectPruning) EXPECT_GE(fraction, 0.25);
+    else EXPECT_EQ(fraction, 0.0);
+  }
+}
+
+TEST_F(RefinePruningTest, filteredAndParallelQueriesMatchFixedPoolRescore) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  ScanGrainGuard grains(/*scanGrainVectors=*/64, /*rescoreGrainCandidates=*/16);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(32), PRUNE_DIMS);
+  indexCorpus(h, 0, DOCS / 2);
+  indexCorpus(h, DOCS / 2, DOCS / 2);  // two segments: per-segment buckets and floors
+  auto qs = queries(16);
+  EXPECT_GT(expectParity(qs, /*filtered=*/true), 0.0);
+
+  PruneRun serial = run(qs, true, false);
+  PruneRun parallel = run(qs, true, false, K, /*parallel=*/true);
+  EXPECT_EQ(serial.ids, parallel.ids);
+  EXPECT_EQ(serial.scores, parallel.scores);
+}
+
+// A query equal to a stored vector has exact distance 0, where RaBitQ's
+// estimate can go negative; the bound must clamp at the exact distance's
+// floor and never prune the exact match.
+TEST_F(RefinePruningTest, negativeEstimatesNeverPruneExactMatch) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(32), PRUNE_DIMS);
+  indexCorpus(h, 0, DOCS);
+  std::vector<std::vector<float>> qs;
+  for (int32_t i = 0; i < 32; i++) qs.push_back(corpus.vector(i * 37, (i * 37) % PRUNE_CLUSTERS));
+  PruneRun fast = run(qs, true, false);
+  PruneRun base = run(qs, false, false);
+  for (size_t q = 0; q < qs.size(); q++) {
+    ASSERT_FALSE(fast.ids[q].empty());
+    EXPECT_EQ(fast.ids[q][0], "d" + std::to_string(q * 37)) << "query " << q;
+    EXPECT_NEAR(fast.scores[q][0], 1.0f, 1e-5f);
+    EXPECT_EQ(base.ids[q], fast.ids[q]);
+    EXPECT_EQ(base.scores[q], fast.scores[q]);
+  }
+}
+
+// PQ and RaBitQ segments of one field in one query: PQ hits carry no bound
+// and are always rescored; RaBitQ hits are pruned against the shared floor.
+TEST_F(RefinePruningTest, mixedCodecSegmentsMatchFixedPoolRescore) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(32, 16, 8), PRUNE_DIMS);
+  indexCorpus(h, 0, DOCS / 2);
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(32), PRUNE_DIMS);
+  indexCorpus(h, DOCS / 2, DOCS / 2);
+  {
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(reader->segments().size(), 2u);
+  }
+  EXPECT_GT(expectParity(queries(16), /*filtered=*/false), 0.0);
+}
+
+// A similarity threshold drops hits after the top k is chosen; pruning must
+// not change which ones survive it.
+TEST_F(RefinePruningTest, similarityThresholdMatchesFixedPoolRescore) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(32), PRUNE_DIMS);
+  indexCorpus(h, 0, DOCS);
+  for (const auto& q : queries(16)) {
+    // Cut between the 5th and 6th neighbors (score = 1 / (1 + distance^2)).
+    PruneRun all = run({q}, false, false);
+    ASSERT_EQ(all.scores[0].size(), (size_t)K);
+    float cut = std::sqrt(1.0f / ((all.scores[0][4] + all.scores[0][5]) / 2.0f) - 1.0f);
+    PruneRun base = run({q}, false, false, K, false, cut);
+    PruneRun fast = run({q}, true, false, K, false, cut);
+    EXPECT_EQ(base.ids[0].size(), 5u);
+    EXPECT_EQ(base.ids, fast.ids);
+    EXPECT_EQ(base.scores, fast.scores);
+    EXPECT_GT(fast.pruned, 0);
+  }
+}
+
+// A segment with no overlay is scored from the column (exact witnesses) next to
+// a RaBitQ segment; its hits must neither be pruned nor lost.
+TEST_F(RefinePruningTest, exactColumnSegmentsMatchFixedPoolRescore) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(32), PRUNE_DIMS);
+  indexCorpus(h, 0, DOCS / 2);
+  std::vector<Doc> docs;
+  for (int32_t i = DOCS / 2; i < DOCS; i++) {
+    docs.push_back(flatdoc("id", "d" + std::to_string(i), "grp_s", "odd",
+                           "embedding_v", corpus.vector(i, i % PRUNE_CLUSTERS)));
+  }
+  h.indexAll(docs);
+  h.commit();  // no overlay for this segment
+  {
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(reader->segments().size(), 2u);
+    ASSERT_EQ(reader->segments()[1].getAuxReader("vec.embedding_v"), nullptr);
+  }
+  EXPECT_GT(expectParity(queries(16), /*filtered=*/false), 0.0);
+}
+
+// Several candidates of one document: the floor must count distinct docs, and a
+// doc keeps its best vector even when its other vectors are pruned.
+TEST_F(RefinePruningTest, multiValuedDocsMatchFixedPoolRescore) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(32), PRUNE_DIMS);
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < DOCS / 3; i++) {
+    // Near-duplicate vectors per doc, so one doc fills several top estimates.
+    std::vector<float> first = corpus.vector(i, i % PRUNE_CLUSTERS);
+    std::vector<float> second = first, third = corpus.vector(DOCS + i, i % PRUNE_CLUSTERS);
+    second[0] += 0.001f;
+    docs.push_back(flatdoc("id", "d" + std::to_string(i), "embedding_vs",
+                           std::vector<std::vector<float>>{first, second, third}));
+  }
+  h.indexAll(docs);
+  h.commit({"*"});
+
+  int64_t pruned = 0;
+  for (const auto& q : queries(16)) {
+    std::vector<std::string> ids[2];
+    std::vector<float> scores[2];
+    for (bool pruning : {false, true}) {
+      SearchOverridesGuard pruneGuard(KnnQuery::refinePruning);
+      KnnQuery::refinePruning = pruning;
+      KnnQuery::Stats stats;
+      SearchOverridesGuard statsGuard(KnnQuery::statsForTests);
+      KnnQuery::statsForTests = &stats;
+      auto* req = makeKnnReq(*luxirNode, "embedding_vs", q, K, /*nprobe=*/0, REFINE);
+      req->execute();
+      ids[pruning] = resultIds(*req);
+      scores[pruning] = resultScores(*req);
+      req->done();
+      pruned += stats.prunedCandidates.load();
+    }
+    EXPECT_EQ(ids[0].size(), (size_t)K);
+    EXPECT_EQ(ids[0], ids[1]);
+    EXPECT_EQ(scores[0], scores[1]);
+  }
+  EXPECT_GT(pruned, 0);
+}
+
+namespace {
+
+// Forwards to the production engine and keeps every hit it returns.
+class RecordingEngine final : public VectorEngine {
+  VectorEngine& inner;
+  std::vector<VectorEngineHit>& sink;
+
+public:
+  RecordingEngine(VectorEngine& inner, std::vector<VectorEngineHit>& sink) noexcept
+    : inner(inner), sink(sink) {}
+
+  VectorSearchResult search(const VectorSearchRequest& request) override {
+    VectorSearchResult result = inner.search(request);
+    sink.insert(sink.end(), result.hits.begin(), result.hits.end());
+    return result;
+  }
+};
+
+} // namespace
+
+// The score bound is the contract the pruning rests on: a candidate's exact
+// score should lie at or below the bound its code produced.  The bound is a
+// confidence bound, so a few 1-bit candidates may exceed it (4 of 36000 on
+// this fixed data); 0.1% catches a wrong or missing factor, which exceeds it
+// by orders of magnitude more.
+TEST_F(RefinePruningTest, scoreBoundCoversExactScore) {
+  IvfTestGuard guard(/*minTraining=*/64);
+  struct Case { api::VectorMetric metric; int32_t bits; };
+  for (const Case& c : {Case{api::VectorMetric::L2, 1}, Case{api::VectorMetric::COSINE, 1},
+                        Case{api::VectorMetric::L2, 4}, Case{api::VectorMetric::IP, 4}}) {
+    SCOPED_TRACE(testing::Message() << "metric=" << (int)c.metric << " bits=" << c.bits);
+    CollectionHelper h("main");
+    h.clear();
+    installVecSchema(h.collection(), c.metric, rabitqAnn(32, c.bits), PRUNE_DIMS);
+    indexCorpus(h, 0, DOCS);
+    std::vector<VectorEngineHit> hits;
+    EngineWrapperGuard wrapper([&hits](VectorEngine& inner, int64_t) {
+      return std::make_unique<RecordingEngine>(inner, hits);
+    });
+    int64_t bounded = 0, violations = 0;
+    double worstExcess = 0;
+    for (const auto& q : queries(60)) {
+      hits.clear();
+      auto* req = makeKnnReq(*luxirNode, "embedding_v", q, K, /*nprobe=*/0, REFINE);
+      req->execute();
+      req->done();
+      std::vector<float> query = q;
+      if (c.metric == api::VectorMetric::COSINE) {
+        float norm = std::sqrt(faiss::fvec_norm_L2sqr(query.data(), query.size()));
+        for (auto& x : query) x /= norm;
+      }
+      for (const auto& hit : hits) {
+        if (!std::isfinite(hit.scoreBound)) continue;
+        bounded++;
+        std::vector<float> v = corpus.vector(hit.valueRank, (int32_t)(hit.valueRank % PRUNE_CLUSTERS));
+        if (c.metric == api::VectorMetric::COSINE) {
+          float norm = std::sqrt(faiss::fvec_norm_L2sqr(v.data(), v.size()));
+          for (auto& x : v) x /= norm;
+        }
+        float exact = c.metric == api::VectorMetric::L2
+          ? 1.0f / (1.0f + faiss::fvec_L2sqr(query.data(), v.data(), v.size()))
+          : faiss::fvec_inner_product(query.data(), v.data(), v.size());
+        if (exact > hit.scoreBound) {
+          violations++;
+          worstExcess = std::max(worstExcess, (double)(exact - hit.scoreBound));
+        }
+      }
+    }
+    std::cout << "[ bound ] metric=" << (int)c.metric << " bits=" << c.bits << " bounded=" << bounded
+              << " violations=" << violations << " worstExcess=" << worstExcess << std::endl;
+    EXPECT_GT(bounded, 0);
+    EXPECT_LE(violations * 1000, bounded);
   }
 }

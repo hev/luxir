@@ -104,6 +104,13 @@ float nextFloat(SplitMix64& rng) {
   return ((float)((int32_t)rng.rint((int64_t)2001) - 1000)) / 1000.0f;
 }
 
+// LUXIR_BENCH_REFINE_PRUNING=0 measures fixed-pool rescoring, the baseline for
+// the RaBitQ refine-pruning comparison (same binary, same corpus).
+bool benchRefinePruning() {
+  const char* pruning = std::getenv("LUXIR_BENCH_REFINE_PRUNING");
+  return pruning == nullptr ? KnnQuery::refinePruning : std::string_view(pruning) != "0";
+}
+
 // Forces eligibility so the benchmark measures the aux path. Real runs keep
 // the production training floors; unit-test mode shrinks them for tiny corpora.
 struct IvfBenchGuard {
@@ -484,6 +491,11 @@ void BM_VectorKnnRecallBody(benchmark::State& state, bool parallelExec,
       ? LuxirTest::scaleTestDimension(240, 2)
       : 50'000;
   int32_t dims = luxir::unit_tests ? 16 : 64;
+  // LUXIR_BENCH_VECTOR_DIMS widens the corpus: RaBitQ's error bound, and so
+  // the refine pruning it enables, tightens with dimensionality.
+  if (const char* env = std::getenv("LUXIR_BENCH_VECTOR_DIMS"); env != nullptr && !luxir::unit_tests) {
+    dims = std::max(1, std::atoi(env));
+  }
   int32_t nClusters = luxir::unit_tests ? 8 : 100;
   int32_t nQueries = luxir::unit_tests
       ? (int32_t)LuxirTest::scaleTestDimension(4, 2)
@@ -544,6 +556,8 @@ void BM_VectorKnnRecallBody(benchmark::State& state, bool parallelExec,
   // multiple of nQueries (~+-0.01 wobble observed).
   KnnQuery::Stats stats;
   std::optional<SearchOverridesGuard<KnnQuery::Stats*>> statsGuard;
+  SearchOverridesGuard pruningGuard(KnnQuery::refinePruning);
+  KnnQuery::refinePruning = benchRefinePruning();
   if (state.threads() == 1) {
     statsGuard.emplace(KnnQuery::statsForTests);
     KnnQuery::statsForTests = &stats;
@@ -602,6 +616,8 @@ void BM_VectorKnnRecallBody(benchmark::State& state, bool parallelExec,
   state.counters["vectors"] = (double)stats.vectors.load() / nQueries;
   state.counters["bytes_read"] = (double)stats.bytes.load() / nQueries;
   state.counters["rounds"] = (double)stats.rounds.load() / nQueries;
+  state.counters["rescored"] = (double)stats.rescoredCandidates.load() / nQueries;
+  state.counters["pruned"] = (double)stats.prunedCandidates.load() / nQueries;
   state.counters["exact"] = exact;
   state.counters["groups"] = groups;
   state.counters["reused"] = Counter(reuseIndex ? 1.0 : 0.0, Counter::kAvgThreads);
@@ -788,7 +804,9 @@ void BM_VectorIvfIncrementalBuild(benchmark::State& state) {
 // segments under LUXIR_VECTOR_METRIC (l2, ip, cosine; default cosine).  Per
 // codec it reports the aux build time (train + encode + write over every
 // segment), overlay bytes per vector, recall@10 against the exact path, and
-// serial single-query latency.  Instances are grouped by codec so the built
+// serial single-query latency.  LUXIR_VECTOR_K (default 10) sets k;
+// LUXIR_BENCH_REFINE_PRUNING=0 turns RaBitQ refine pruning off, and with it on
+// diffQueries counts the queries whose results differ from that.  Instances are grouped by codec so the built
 // index is reused across (nprobe, cand) points.
 struct VectorDataset {
   int32_t dims = 0;
@@ -844,7 +862,10 @@ void BM_VectorAnnDataset(benchmark::State& state) {
   int32_t codec = (int32_t)state.range(0);
   int32_t nprobe = (int32_t)state.range(1);
   int32_t cand = (int32_t)state.range(2);
-  constexpr int32_t k = 10;
+  const char* kEnv = getenv("LUXIR_VECTOR_K");
+  const int32_t k = kEnv ? std::atoi(kEnv) : 10;
+  SearchOverridesGuard pruningGuard(KnnQuery::refinePruning);
+  KnnQuery::refinePruning = benchRefinePruning();
 
   CollectionHelper helper("main");
   static int32_t builtCodec = -1;
@@ -896,8 +917,29 @@ void BM_VectorAnnDataset(benchmark::State& state) {
 
   std::vector<std::vector<float>> queries;
   for (int32_t q = 0; q < ds->nQueries; q++) queries.push_back(ds->query(q));
+  KnnQuery::Stats stats;
+  std::optional<SearchOverridesGuard<KnnQuery::Stats*>> statsGuard(KnnQuery::statsForTests);
+  KnnQuery::statsForTests = &stats;
   double recallSum = 0;
+  int32_t diffQueries = 0;  // queries whose results differ from fixed-pool rescoring
   for (int32_t q = 0; q < ds->nQueries; q++) {
+    std::vector<std::string> unpruned;
+    if (KnnQuery::refinePruning) {
+      SearchOverridesGuard baselineGuard(KnnQuery::refinePruning);
+      SearchOverridesGuard baselineStats(KnnQuery::statsForTests);
+      KnnQuery::refinePruning = false;
+      KnnQuery::statsForTests = nullptr;
+      auto* base = makeKnnBenchReq(helper.getSearchEngine(), "bench_v", queries[(size_t)q], k,
+                                   nprobe, cand);
+      base->execute(false);
+      std::string error;
+      bool ok = responseIds(*base, unpruned, error);
+      base->done();
+      if (!ok) {
+        state.SkipWithError(error.c_str());
+        return;
+      }
+    }
     auto* req = makeKnnBenchReq(helper.getSearchEngine(), "bench_v", queries[(size_t)q], k,
                                 nprobe, cand);
     req->execute(false);
@@ -912,7 +954,9 @@ void BM_VectorAnnDataset(benchmark::State& state) {
     int32_t hits = 0;
     for (const auto& id : ids) hits += std::ranges::count(truth[(size_t)q], id) > 0 ? 1 : 0;
     recallSum += (double)hits / (double)truth[(size_t)q].size();
+    if (KnnQuery::refinePruning && ids != unpruned) diffQueries++;
   }
+  statsGuard.reset();
 
   int32_t queryOrd = 0;
   for (auto _ : state) {
@@ -933,6 +977,10 @@ void BM_VectorAnnDataset(benchmark::State& state) {
 
   state.SetLabel(benchCodecName(codec));
   state.counters["recall"] = recallSum / (double)ds->nQueries;
+  state.counters["k"] = (double)k;
+  state.counters["rescored"] = (double)stats.rescoredCandidates.load() / ds->nQueries;
+  state.counters["pruned"] = (double)stats.prunedCandidates.load() / ds->nQueries;
+  state.counters["diffQueries"] = (double)diffQueries;
   state.counters["buildSecs"] = buildSecs;
   state.counters["bytesPerVec"] = overlayBytes / (double)ds->nBase;
   state.counters["overlaySegs"] = (double)overlaySegments;
