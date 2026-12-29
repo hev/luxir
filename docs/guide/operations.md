@@ -127,15 +127,55 @@ Defaults:
 |---|---:|---|
 | HTTP/JSON | 9400 | `--server.http.port` or `-p` |
 | gRPC | 9401 | `--server.grpc.port` (defaults to HTTP port plus one) |
+| gRPC, Unix domain socket | off | `--server.grpc.unix-socket` |
 
 A configured nonzero port binds `0.0.0.0`; there is no listen-address option
-yet. Disable HTTP with `--no-http`. The gRPC server always starts.
+yet. The gRPC server always starts.
 
 Luxir does **not** provide TLS, authentication, authorization, per-tenant
 quotas, or a permission model. Do not expose either port directly to an
 untrusted network. Network policy is mandatory: place the
 process in a private network namespace, firewall both ports, or front them with
 an authenticated TLS proxy/service mesh.
+
+### gRPC only
+
+`--grpc-only` (the same as `--no-http`) does not start the HTTP/JSON server.
+gRPC serves indexing, search, collection and schema administration,
+statistics, cache control and the standard health service. A gRPC-only node
+does without the things only HTTP offers:
+
+- Prometheus `/metrics`, collection listing and tenant administration.
+- Serving as a replication source or peer. A follower can still run with
+  `--grpc-only`, since it connects out to its source over HTTP. With a Unix
+  socket and no gRPC port, set `--replication.follower-id` so that a restarted
+  follower keeps its name.
+
+### Unix domain socket
+
+For a client on the same host, or a sidecar container sharing a volume with
+Luxir (for example a Kubernetes `emptyDir`):
+
+```bash
+./luxir --grpc-only --server.grpc.unix-socket=/run/luxir/luxir.sock
+```
+
+The option takes a path or a `unix:///path` address, and clients connect to
+`unix:///run/luxir/luxir.sock`. With a socket configured, gRPC opens no TCP
+port unless `--server.grpc.port` is also given, in which case it listens on
+both. The socket does not affect the HTTP listener, so pass `--grpc-only` as
+well for a node with no network listener.
+
+- The parent directory must already exist and be writable.
+- A socket file left by a process that did not shut down cleanly is removed at
+  startup. Startup fails if the path holds anything else, or a socket that
+  still accepts connections. A graceful shutdown removes the socket.
+- The socket's mode is `0660`; change it with
+  `--server.grpc.unix-socket-mode`. A client needs write permission on the
+  socket, so it must run as the same user or group. In a Kubernetes Pod, set
+  `securityContext.fsGroup` so that containers running as different users
+  share the group of the files on the volume.
+- Linux limits socket paths to 107 bytes.
 
 ## Health and logging
 

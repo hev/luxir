@@ -66,6 +66,27 @@ void luxir::GRPCServer::run() {
   // existing all-interfaces behavior.
   std::string bindHost = requestedPort == 0 ? "127.0.0.1" : "0.0.0.0";
   std::string server_address = bindHost + ":" + std::to_string(requestedPort);
+  const auto& config = luxirNode.getConfig();
+  bool listenTcp = requestedPort >= 0;
+
+  auto failStart = [this] {
+    startLatch.count_down();
+    startLatchThreads.count_down(nthreads);
+  };
+
+  std::string socketPath;
+  mode_t socketMode = 0;
+  if (!config.server.grpc.unix_socket.empty()) {
+    try {
+      socketPath = unixSocketPath(config.server.grpc.unix_socket);
+      socketMode = unixSocketMode(config.server.grpc.unix_socket_mode);
+      prepareUnixSocket(socketPath);
+    } catch (const std::exception& e) {
+      LOG_ERROR("GRPCServer: {}", e.what());
+      failStart();
+      return;
+    }
+  }
 
   registerLuxirDescriptors();
   grpc::EnableDefaultHealthCheckService(true);
@@ -73,12 +94,16 @@ void luxir::GRPCServer::run() {
   grpc::ServerBuilder builder;
   // Listen on the given address without any authentication mechanism.
   // The actual port will be stored in serverPort
-  builder.AddListeningPort(server_address, grpc::InsecureServerCredentials(), &serverPort);
+  if (listenTcp) {
+    builder.AddListeningPort(server_address, grpc::InsecureServerCredentials(), &serverPort);
+  }
+  if (!socketPath.empty()) {
+    builder.AddListeningPort(unixSocketAddress(socketPath), grpc::InsecureServerCredentials());
+  }
 
   // gRPC's own default (4 MiB) is far below the HTTP buffered-body limit and
   // rejects ordinary update batches.  The send size stays at gRPC's default
   // (unlimited): search replies are streamed in bounded batches.
-  const auto& config = luxirNode.getConfig();
   int64_t maxReceive = config.server.grpc.max_receive_message_size > 0
                            ? config.server.grpc.max_receive_message_size
                            : config.ingest.max_request_body;
@@ -105,13 +130,35 @@ void luxir::GRPCServer::run() {
 
   this->server = builder.BuildAndStart();
   if (!server) {
-    LOG_ERROR("GRPCServer failed to listen on {}", server_address);
-    startLatch.count_down();
-    startLatchThreads.count_down(nthreads);
+    LOG_ERROR("GRPCServer failed to listen on {}{}{}", listenTcp ? server_address : "",
+              listenTcp && !socketPath.empty() ? " and " : "",
+              socketPath.empty() ? "" : unixSocketAddress(socketPath));
+    failStart();
     return;
   }
-  LOG_INFO("GRPCServer listening on {}:{} (max receive message size {} bytes)", bindHost, serverPort,
-           maxReceive);
+  if (!socketPath.empty()) {
+    try {
+      unixSocket = UnixSocketFile::claim(socketPath, socketMode);
+    } catch (const std::exception& e) {
+      LOG_ERROR("GRPCServer: {}", e.what());
+      server->Shutdown();
+      for (auto& threadInfo : threadInfos) {
+        threadInfo.cq->Shutdown();
+        void* tag;
+        bool ok;
+        while (threadInfo.cq->Next(&tag, &ok)) {}
+      }
+      server.reset();
+      failStart();
+      return;
+    }
+    LOG_INFO("GRPCServer listening on {} (mode {:04o}, max receive message size {} bytes)",
+             unixSocketAddress(socketPath), (unsigned)socketMode, maxReceive);
+  }
+  if (listenTcp) {
+    LOG_INFO("GRPCServer listening on {}:{} (max receive message size {} bytes)", bindHost, serverPort,
+             maxReceive);
+  }
 
   threads.reserve(nthreads);
   for (int i=0; i<nthreads; i++) {
@@ -1109,6 +1156,7 @@ void luxir::GRPCServer::shutdown() {
   server->Shutdown();
 
   GRPC_DEBUG("server->Shutdown() returned.");
+  if (unixSocket) unixSocket->remove();
 
   // calling Shutdown on the completion queue will cause cq->Next() to return false
   // rather than block.

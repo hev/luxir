@@ -5,6 +5,7 @@
 #include <CLI/CLI.hpp>
 #include "luxir/util/ProcessAllocator.h"
 #include "luxir/server/Collections.h"
+#include "luxir/server/UnixSocket.h"
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -137,6 +138,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
   // No default_val: leaving the bound field at its sentinel (<0) lets normalize()
   // derive the gRPC port as http.port + 1 unless the user sets one explicitly.
   app.add_option("--server.grpc.port", server.grpc.port, "gRPC listen port (default: HTTP port + 1)");
+  app.add_option("--server.grpc.unix-socket", server.grpc.unix_socket,
+                 "Serve gRPC on this Unix domain socket (path or unix:///path); no gRPC TCP "
+                 "port is opened unless --server.grpc.port is also given");
+  app.add_option("--server.grpc.unix-socket-mode", server.grpc.unix_socket_mode,
+                 "Octal permissions of the Unix domain socket")
+      ->default_val(server.grpc.unix_socket_mode);
   app.add_option("--server.grpc.threads", server.grpc.threads, "Number of server threads (0 = auto)")
       ->default_val(server.grpc.threads);
   app.add_option("--server.grpc.max-receive-message-size", server.grpc.max_receive_message_size,
@@ -145,7 +152,8 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->check(CLI::NonNegativeNumber)
       ->default_str("--indexing.max-request-body");
 
-  app.add_flag("--server.http.enabled,!--no-http", server.http.enabled, "Enable the HTTP/JSON server")
+  app.add_flag("--server.http.enabled,!--no-http,!--grpc-only", server.http.enabled,
+               "Enable the HTTP/JSON server (--grpc-only and --no-http disable it)")
       ->default_val(server.http.enabled);
   // -p is the HTTP port: the HTTP/JSON API is the surface developers hit first.
   app.add_option("--server.http.port,-p", server.http.port, "HTTP/JSON listen port")
@@ -295,8 +303,13 @@ void LuxirConfig::normalize() {
                  "can fill the whole shared budget", index.max_ram_mb, index.max_inverter_ram_mb);
   }
 
-  // Default the gRPC port to one past the HTTP port unless it was set explicitly.
-  if (server.grpc.port < 0) server.grpc.port = server.http.port + 1;
+  if (!server.grpc.unix_socket.empty()) {
+    server.grpc.unix_socket = unixSocketPath(server.grpc.unix_socket);
+    unixSocketMode(server.grpc.unix_socket_mode);
+  } else if (server.grpc.port < 0) {
+    // Default the gRPC port to one past the HTTP port unless it was set explicitly.
+    server.grpc.port = server.http.port + 1;
+  }
 
   if (store.backend == "ram" && store.data_dir != "luxir_data") {
     spdlog::warn("store.data-dir is ignored when store.backend=ram");

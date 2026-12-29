@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <thread>
 #include <latch>
+#include <optional>
 #include <oneapi/tbb/info.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/generic/async_generic_service.h>
 #include "LuxirNode.h"
+#include "UnixSocket.h"
 
 namespace luxir {
 
@@ -20,7 +22,9 @@ public:
   // gRPC performance guidelines suggest having numcpu threads and 2 threads per completion queue.
   // Default to half the available logical CPUs, respecting CPU affinity.
   // https://grpc.io/docs/guides/performance/
-  // port: The port to listen on. Use 0 for dynamic port allocation (useful for testing).
+  // port: The TCP port to listen on. Use 0 for dynamic port allocation (useful for
+  // testing), or <0 for no TCP listener when server.grpc.unix_socket is configured.
+  // The node config's unix_socket, if set, is listened on as well.
   // streamBufferBytes <= 0 means "use server.stream_buffer_bytes from the node
   // config" (per-connection response buffering cap; see ServerConfig).
   GRPCServer(LuxirNode& node, int nthreads = std::max(1, oneapi::tbb::info::default_concurrency() / 2),
@@ -44,7 +48,7 @@ public:
     return luxirNode;
   }
 
-  /// Get the port the server is listening on
+  /// Get the TCP port the server is listening on (0 without a TCP listener)
   int getPort() const {
     return serverPort;
   }
@@ -77,6 +81,7 @@ private:
   int nthreads;
   int serverPort = 0;
   int requestedPort = 0;
+  std::optional<UnixSocketFile> unixSocket;  // set once bound
   int64_t streamBufferBytes_;
 
 

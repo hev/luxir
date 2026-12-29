@@ -19,6 +19,9 @@ For how `SearchRequest`, `SearchOp`, and `Query` fit together, see
 The default gRPC port is one greater than the HTTP port: `9401` when HTTP uses
 `9400`. Override it with `--server.grpc.port`.
 
+gRPC can also listen on a Unix domain socket, with or without the HTTP server;
+see [Unix domain socket](operations.md#unix-domain-socket).
+
 ## Services
 
 | Service and method | Shape | Purpose |
