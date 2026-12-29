@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <format>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "MultiTermQuery.h"
@@ -38,6 +40,12 @@ public:
         && includeUpper == rhs.includeUpper;
   }
 
+  std::string describe() const override {
+    return std::format("range query {}{}, {}{} on field '{}'",
+                       includeLower ? '[' : '(', lower.value_or("*"),
+                       upper.value_or("*"), includeUpper ? ']' : ')', field);
+  }
+
   uint64_t hashImpl() const override {
     uint64_t value = mixHash(Query::hashImpl(), field);
     value = mixHash(value, lower.has_value());
@@ -53,6 +61,10 @@ public:
   bool lowerInclusive() const { return includeLower; }
   bool upperInclusive() const { return includeUpper; }
 
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    return proof::termRangeMatch(view, field, lower, includeLower, upper, includeUpper);
+  }
+
   FilterKeyScope appendFilterKey(FilterKeyBuilder& out,
                                  const FilterKeyContext& ctx) const override {
     out.appendKind(kind);
@@ -66,6 +78,7 @@ public:
   }
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
+  bool scansDictionary() const override { return true; }
 };
 
 } // namespace luxir

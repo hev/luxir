@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 #include <span>
@@ -11,14 +12,16 @@
 #include <memory>
 #include <memory_resource>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 #include <assert.h>
 
-#if defined(__BMI2__)
+#if defined(__BMI2__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
 #include "luxir/util/BranchlessSearch.h"
+#include "luxir/util/encoding.h"
 
 
 namespace screaming {
@@ -75,6 +78,46 @@ int64_t gallopLowerBound(int64_t lo, int64_t hi, const T& key,
   return first;
 }
 
+// Which of the count words from words on, at most 8, are not zero, as a mask.
+// Reads no other word, and costs the same wherever the array starts.
+inline uint32_t nonzeroWords(const uint64_t* words, int32_t count) {
+  assert(count > 0 && count <= 8);
+#if defined(__AVX512F__)
+  auto valid = (__mmask8)(0xffu >> (8 - count));
+  __m512i group = _mm512_maskz_loadu_epi64(valid, words);
+  return _mm512_test_epi64_mask(group, group);
+#else
+#if defined(__AVX2__)
+  if (count == 8) {
+    auto zeros = [&](int32_t at) {
+      __m256i half = _mm256_loadu_si256((const __m256i*)(words + at));
+      return (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(
+          _mm256_cmpeq_epi64(half, _mm256_setzero_si256())));
+    };
+    return 0xffu ^ (zeros(0) | zeros(4) << 4);
+  }
+#endif
+  uint32_t found = 0;
+  for (int32_t i = 0; i < count; i++) found |= (uint32_t)(words[i] != 0) << i;
+  return found;
+#endif
+}
+
+// The first of words [from, to) that is not zero, or to. A near one is found by
+// branches, which the CPU mostly predicts, a far one by groups.
+inline int32_t nextNonzeroWord(const uint64_t* words, int32_t from, int32_t to) {
+  for (int32_t near = std::min(from + 4, to); from < near; from++) {
+    if (words[from] != 0) return from;
+  }
+  for (; to - from >= 8; from += 8) {
+    uint32_t found = nonzeroWords(words + from, 8);
+    if (found != 0) return from + std::countr_zero(found);
+  }
+  if (from == to) return to;
+  uint32_t found = nonzeroWords(words + from, to - from);
+  return found != 0 ? from + std::countr_zero(found) : to;
+}
+
 // Design:
 //   - Need ability to efficiently find the rank of a value (i.e. the number of values that come before it)
 //     Motivation: bitsets are often used with parallel arrays (i.e. doc values, where each entry has a document id
@@ -128,14 +171,14 @@ public:
 
 
   void set(index_type val) {
-    assert(val >= 0 && val < fixedSize);
+    assert(val >= 0 && (uint64_t)val < fixedSize);
     index_type wordIdx = val >> wordShift;
     uint8_t bitIdx = val & wordMask;
     words[wordIdx] |= (word_type)1 << bitIdx;
   }
 
   bool get(index_type val) const {
-    assert(val >= 0 && val < fixedSize);
+    assert(val >= 0 && (uint64_t)val < fixedSize);
     index_type wordIdx = val >> wordShift;
     uint8_t bitIdx = val & wordMask;
     return words[wordIdx] & ((word_type)1 << bitIdx);
@@ -143,7 +186,7 @@ public:
 
   // returns 0 or 1
   int getInt(index_type val) const {
-    assert(val >= 0 && val < fixedSize);
+    assert(val >= 0 && (uint64_t)val < fixedSize);
     index_type wordIdx = val >> wordShift;
     uint8_t bitIdx = val & wordMask;
     return (words[wordIdx] >> bitIdx) & 0x01;
@@ -154,7 +197,7 @@ public:
   // Assumes that any unused high bits in the last word are cleared.
   // If that is not the case, this can return a value >= size.
   index_type nextSetBit(index_type val, index_type numWords = fixedNumWords) const {
-    assert(val >= 0 && val < fixedSize);
+    assert(val >= 0 && (uint64_t)val < fixedSize);
     index_type wordIdx = val >> wordShift;
     uint8_t bitIdx = val & wordMask;
     word_type word = words[wordIdx] >> bitIdx;
@@ -234,7 +277,7 @@ class FixedBitSet : public OpenBitSet<std::numeric_limits<int32_t>::max(), uint6
   const uint32_t nwords;
 public:
   FixedBitSet(uint64_t* ptr, int32_t nbits) : OpenBitSet(ptr), nbits(nbits), nwords(sizeInWords(nbits)) {
-    assert(nbits >= 0 && nbits <= OBS::fixedSize);
+    assert(nbits >= 0 && (uint64_t)nbits <= OBS::fixedSize);
     assert(ptr != nullptr || nbits == 0); // if nbits is 0, we can have a null pointer
   }
 
@@ -273,7 +316,7 @@ public:
 
   int32_t card() const {
     int32_t count = 0;
-    for (int32_t i = 0; i < nwords; i++) {
+    for (uint32_t i = 0; i < nwords; i++) {
       count += std::popcount(words[i]);
     }
     return count;
@@ -401,7 +444,7 @@ public:
     }
     
     // Check subsequent words
-    for (auto i = wordIdx + 1; i < nwords; i++) {
+    for (auto i = wordIdx + 1; (uint32_t)i < nwords; i++) {
       word = ~words[i];  // invert to find clear bits
       if (word != 0) {
         int32_t result = (i << OBS::wordShift) + std::countr_zero(word);
@@ -446,6 +489,7 @@ public:
   static constexpr uint32_t RANK_INDEX_SHIFT = 3; // for a dense (bitset) block, store a cumulative popcnt every 8 words
   static constexpr uint32_t RANK_INDEX_ENTRIES = Bits::fixedNumWords >> RANK_INDEX_SHIFT; // uint16 entries in a dense block's rank index
   static constexpr uint32_t RANK_INDEX_SIZE = RANK_INDEX_ENTRIES * sizeof(uint16_t);
+  static constexpr uint32_t RANK_INDEX_OFFSET = Bits::sizeInBytes;
   static constexpr uint32_t SPARSE_CONTAINER_SIZE = Bits::sizeInBytes;
   static constexpr uint32_t DENSE_CONTAINER_SIZE = Bits::sizeInBytes + RANK_INDEX_SIZE;
 
@@ -468,10 +512,10 @@ public:
   // Iterator::rank(), selectInBucket(), and the writer all locate it through here.
   // A pure reinterpret_cast, so it inlines to nothing - no cost to the rank() hot path.
   static const uint16_t* denseRankIndex(const Bits::word_type* words) {
-    return reinterpret_cast<const uint16_t*>(words + Bits::fixedNumWords);
+    return reinterpret_cast<const uint16_t*>((const char*)words + RANK_INDEX_OFFSET);
   }
   static uint16_t* denseRankIndex(Bits::word_type* words) {
-    return reinterpret_cast<uint16_t*>(words + Bits::fixedNumWords);
+    return reinterpret_cast<uint16_t*>((char*)words + RANK_INDEX_OFFSET);
   }
 
 
@@ -480,6 +524,27 @@ public:
     uint16_t size;      // cardinality of this bucket minus 1
     uint32_t offset;    // location of the data for this bucket
   } BucketDescriptor;
+
+  static bool validSize(uint64_t start, uint64_t bytes, uint32_t docs, uint32_t maxDoc) {
+    constexpr auto footer = sizeof(uint16_t);
+    constexpr auto descriptor = sizeof(BucketDescriptor);
+    auto minBuckets = luxir::ceilDiv(docs, (uint32_t)BUCKET_SIZE);
+    auto maxBuckets = std::min(docs, luxir::ceilDiv(maxDoc, (uint32_t)BUCKET_SIZE));
+    // A bucket takes at least one aligned block. Full dense buckets minimize
+    // the number of payload bytes per represented doc.
+    auto minPayload = luxir::ceilDiv((uint64_t)docs * DENSE_CONTAINER_SIZE, (uint64_t)BUCKET_SIZE);
+    auto minBytes = footer + minBuckets * descriptor
+        + std::max(minPayload, (uint64_t)minBuckets * BLOCK_ALIGN);
+    auto maxBytes = footer + maxBuckets * descriptor
+        + std::min((uint64_t)maxBuckets * DENSE_CONTAINER_SIZE, (uint64_t)docs * BLOCK_ALIGN);
+    if (maxBuckets == 1) {
+      auto payload = docs <= BUCKET_SPARSE_MAX
+          ? luxir::alignUp(docs * sizeof(uint16_t), BLOCK_ALIGN) : DENSE_CONTAINER_SIZE;
+      minBytes = maxBytes = footer + descriptor + payload;
+    }
+    return start % BLOCK_ALIGN == 0 && bytes >= minBytes && bytes <= maxBytes
+        && (bytes - footer) % BLOCK_ALIGN == 0;
+  }
 
   const char* start;
   const BucketDescriptor* descriptors;
@@ -516,11 +581,57 @@ public:
     assert((reinterpret_cast<uintptr_t>(start) & (BLOCK_ALIGN - 1)) == 0);
   }
 
+  bool set(std::span<const char> bytes) {
+    if (bytes.size() < sizeof(uint16_t)) return false;
+    const auto* end = bytes.data() + bytes.size();
+    uint16_t count;
+    memcpy(&count, end - sizeof(count), sizeof(count));
+    size_t footer = sizeof(count) + count * sizeof(BucketDescriptor);
+    if (footer > bytes.size()) return false;
+    auto payload = bytes.size() - footer;
+    if (count) {
+      BucketDescriptor last;
+      memcpy(&last, bytes.data() + payload + (count - 1) * sizeof(last), sizeof(last));
+      if (last.offset > payload || (size_t)blockBytes(last) != payload - last.offset) return false;
+    } else if (payload != 0) {
+      return false;
+    }
+    set(end);
+    return true;
+  }
+
+  // Pair with advanceBounded when a supplied view has no structural proof.
+  // Like set(), requires the last container to end at the directory.
+  bool setBounded(std::span<const char> bytes) {
+    if (bytes.size() < sizeof(uint16_t)) return false;
+    auto footer = bytes.size() - sizeof(uint16_t);
+    uint16_t count;
+    memcpy(&count, bytes.data() + footer, sizeof(count));
+    size_t directoryBytes = count * sizeof(BucketDescriptor);
+    if (directoryBytes > footer || count > (uint32_t)END / BUCKET_SIZE + 1 ||
+        (((uintptr_t)bytes.data() | footer) & (BLOCK_ALIGN - 1))) return false;
+    auto payload = footer - directoryBytes;
+    auto* directory = (const BucketDescriptor*)(bytes.data() + payload);
+    if (count) {
+      auto last = directory[count - 1];
+      if (last.offset > payload || (size_t)blockBytes(last) != payload - last.offset) return false;
+    } else if (payload != 0) {
+      return false;
+    }
+    start = bytes.data();
+    descriptors = directory;
+    nBuckets = count;
+    return true;
+  }
+
   bool empty() const {
     return nBuckets == 0;
   }
 
+  class Selector;
+  class RankCursor;
   class Iterator {
+    friend class Selector;
     const BitSet *set;  // could also try making a direct copy so there's no indirection?
     int32_t curr = -1;
     int32_t bucketIdx = -1;
@@ -560,8 +671,7 @@ public:
     // enum that takes 16 bits
     enum BucketType : std::uint8_t {
       SPARSE,
-      DENSE,
-      NEGATIVE
+      DENSE
     };
 
     BucketType bucketType;
@@ -584,32 +694,44 @@ public:
       return curr;
     }
 
-    int32_t next() {
+    int32_t next() { return nextImpl<false>(); }
+
+    [[gnu::noinline]] int32_t advance(int32_t target) { return advanceImpl<false>(target); }
+    [[gnu::noinline]] int32_t advanceBounded(int32_t target) { return advanceImpl<true>(target); }
+
+  private:
+    template<bool Bounded>
+    int32_t nextImpl() {
       switch (bucketType) {
         case SPARSE:
           if (bucket.sparse.index + 1 >= bucketSize) {  // this will trigger on first call
-            return nextBucket();
+            return nextBucket<Bounded>();
           }
           return sparseNext();
         case DENSE:
-          return denseNextMaybe();
+          return denseNextMaybe<Bounded>();
       }
       std::unreachable();
     }
 
-    int32_t advance(int32_t target) {
+    // Out of line: inlined into a caller's per-candidate loop, the bucket
+    // advance and gallop crowd out the loop's registers, and whether GCC
+    // inlines it there flips with unrelated code in the translation unit.
+    template<bool Bounded>
+    [[gnu::always_inline]] int32_t advanceImpl(int32_t target) {
       // If it would make it faster, we could also implement skipping-only iterators where we don't mix next() and advance()
       // We could also build a bucket index if the set will be used many times for skipping.
       // We could also try using interpolation to estimate where the value may lie.
       assert(target > curr);
       int32_t targetBase = target & BUCKET_MASK_UPPERBITS;
       if (targetBase != bucketBase) {
-        if (!advanceBucket(targetBase)) {
-          return END;
+        if (!advanceBucket<Bounded>(targetBase)) {
+          curr = END;
+          return curr;
         }
         if (bucketBase > targetBase) {
           // the current block we advanced to is larger than the target, so just return first doc of that block.
-          return next();
+          return nextImpl<Bounded>();
         }
       }
 
@@ -620,25 +742,34 @@ public:
           // small distance, so the target sits next to startPtr and gallop finds
           // it in O(log skip) touching only warm nearby lines (see gallopLowerBound).
           int lowerIdx = bucket.sparse.index + 1;
-          auto startPtr = bucket.sparse.values + lowerIdx;
-          auto endPtr = bucket.sparse.values + bucketSize;
+          const auto* startPtr = bucket.sparse.values + lowerIdx;
+          const auto* endPtr = bucket.sparse.values + bucketSize;
           uint16_t lowerBits = (uint16_t) target;
-          auto lowerBound = gallopLowerBound(startPtr, endPtr, lowerBits);
+          auto lowerBound = [&] {
+            if constexpr (Bounded) {
+              // The bounded walk also accepts in-range, unordered containers.
+              return startPtr + gallopLowerBound(0, endPtr - startPtr, lowerBits,
+                  [&](int64_t i) { return startPtr[i]; });
+            } else {
+              return gallopLowerBound(startPtr, endPtr, lowerBits);
+            }
+          }();
           if (lowerBound == endPtr) {
             // not found, so return the next val in the next bucket.
-            return nextBucket();
+            return nextBucket<Bounded>();
           }
           bucket.sparse.index = lowerIdx + (lowerBound - startPtr) - 1; // back up one so we can use sparseNext()
           return sparseNext();
         }
         case DENSE:
           curr = target - 1;
-          return denseNextMaybe();
+          return denseNextMaybe<Bounded>();
       }
       std::unreachable();
     }
 
 
+  public:
     // only valid if we are in a sparse bucket and there are more values to read in that bucket
     int32_t sparseNext() {
       uint16_t nextInBucket = bucket.sparse.values[++bucket.sparse.index];
@@ -656,9 +787,10 @@ public:
 
     // only valid if we are within a bitset bucket, but we don't know if there is another value in this bucket
     // and may have to advance to the next bucket to get it.
+    template<bool Bounded = false>
     int32_t denseNextMaybe() {
       int next = curr + 1;
-      if (next < bucketBase + Bits::fixedSize) {
+      if (next < (int64_t)bucketBase + (int64_t)Bits::fixedSize) {
         auto localIndex = uint16_t(next);
         // if localIndex==0 then we wrapped
         auto localFound = bucket.bits.obs.nextSetBit(localIndex);
@@ -668,7 +800,49 @@ public:
         }
       }
 
-      return nextBucket();
+      return nextBucket<Bounded>();
+    }
+
+    // OR the members in [min, max) into words, bit i for min + i, leaving out
+    // any before val(). Moves to the first member at or past max, unless val()
+    // is already there.
+    void fillWords(std::span<uint64_t> words, int32_t min, int32_t max) {
+      assert(min >= 0 && (int64_t)words.size() * 64 >= (int64_t)max - min);
+      if (min >= max) return;
+      if (curr < min) advance(min);
+      while (curr < max) {
+        if (bucketType == SPARSE) {
+          const uint16_t* values = bucket.sparse.values;
+          int32_t index = bucket.sparse.index;
+          int32_t doc = curr;
+          do {
+            int32_t bit = doc - min;
+            uint64_t* word = words.data() + (bit >> 6);
+            int32_t shift = bit & 63;
+            if (index + 63 < bucketSize && values[index + 63] - values[index] == 63 && max - doc >= 64) {
+              // 64 members in a row: clustered fields hold long runs.
+              *word |= ~0ULL << shift;
+              if (shift != 0) word[1] |= ~0ULL >> (64 - shift);
+              index += 63;
+            } else {
+              *word |= 1ULL << shift;
+            }
+            if (++index == bucketSize) break;
+            doc = bucketBase + values[index];
+          } while (doc < max);
+          if (index == bucketSize) {
+            nextBucket();
+          } else {
+            bucket.sparse.index = index;
+            curr = doc;
+          }
+        } else {
+          int32_t end = (int32_t)std::min<int64_t>(max, (int64_t)bucketBase + BUCKET_SIZE);
+          orDense(words.data(), min, end);
+          curr = end - 1;
+          denseNextMaybe();
+        }
+      }
     }
 
     // NOTE: if one is calling next() followed by rank(), it's more efficient to just increment the previous rank by 1.
@@ -710,6 +884,40 @@ public:
 
 
   protected:
+    // OR this dense bucket's members in [curr, end) into words, bit i for min + i.
+    [[gnu::noinline]] void orDense(uint64_t* words, int32_t min, int32_t end) const {
+      assert(curr >= min && curr >= bucketBase && end > curr);
+      const uint64_t* source = bucket.bits.obs.words;
+      int32_t origin = min - bucketBase;  // the bucket's bit for bit 0; may be negative
+      int32_t shift = origin & 63;
+      int32_t offset = origin >> 6;
+      // A word at either edge can reach outside the bucket.
+      auto edge = [&](int32_t w) {
+        int32_t at = offset + w;
+        uint64_t bits = at >= 0 ? source[at] >> shift : 0;
+        if (shift != 0 && at + 1 < (int32_t)Bits::fixedNumWords) bits |= source[at + 1] << (64 - shift);
+        return bits;
+      };
+      int32_t first = (curr - min) >> 6;
+      int32_t last = (end - 1 - min) >> 6;
+      uint64_t firstMask = ~0ULL << ((curr - min) & 63);
+      uint64_t lastMask = ~0ULL >> (63 - ((end - 1 - min) & 63));
+      if (first == last) {
+        words[first] |= edge(first) & firstMask & lastMask;
+        return;
+      }
+      words[first] |= edge(first) & firstMask;
+      if (shift == 0) {
+        for (int32_t w = first + 1; w < last; w++) words[w] |= source[offset + w];
+      } else {
+        for (int32_t w = first + 1; w < last; w++) {
+          words[w] |= (source[offset + w] >> shift) | (source[offset + w + 1] << (64 - shift));
+        }
+      }
+      words[last] |= edge(last) & lastMask;
+    }
+
+    template<bool Bounded = false>
     int32_t nextBucket() {
       if (bucketIdx+1 >= set->nBuckets) {
         curr = END;
@@ -717,24 +925,11 @@ public:
       }
       bucketRank += bucketSize; // bucketSize is the size of the current bucket, before we advance to the next.
 
-      bucketIdx++;
-      const BucketDescriptor& desc = set->descriptors[bucketIdx];
-      bucketBase = desc.upperBits << BUCKET_BITS;
-      bucketSize = desc.size + 1;
-      if (bucketSize <= BUCKET_SPARSE_MAX) {
-        bucketType = SPARSE;
-        bucket.setSparse((uint16_t*)(set->start + desc.offset));
-        return sparseNext();
-      } else {
-        bucketType = DENSE;
-        assert((reinterpret_cast<uintptr_t>(set->start + desc.offset)
-                & (BLOCK_ALIGN - 1)) == 0);
-        bucket.setDense((Bits::word_type*)(set->start + desc.offset));
-        curr = bucketBase - 1;
-        return denseNext();
-      }
+      bucketSetup<Bounded>(bucketIdx + 1);
+      return bucketType == SPARSE ? sparseNext() : denseNext();
     }
 
+    template<bool Bounded = false>
     bool advanceBucket(int32_t targetBase) {
       uint16_t upperBits = targetBase >> BUCKET_BITS;
       for (int i=bucketIdx+1; i<set->nBuckets; i++) {
@@ -742,19 +937,28 @@ public:
         auto desc = set->descriptors[i];
         bucketSize = desc.size + 1;
         if (desc.upperBits >= upperBits) {
-          bucketSetup(i);
+          bucketSetup<Bounded>(i);
           return true;
         }
       }
       return false;
     }
 
+    template<bool Bounded = false>
     void bucketSetup(int bucketIndex) {
       bucketIdx = bucketIndex;
       const BucketDescriptor& desc = set->descriptors[bucketIdx];
+      if constexpr (Bounded) {
+        auto payload = (uint64_t)((const char*)set->descriptors - set->start);
+        if ((uint32_t)desc.upperBits > (uint32_t)END / BUCKET_SIZE ||
+            (desc.offset & (BLOCK_ALIGN - 1)) ||
+            (uint64_t)desc.offset + blockBytes(desc) > payload) [[unlikely]] {
+          throw std::out_of_range("bitmap bucket exceeds its view");
+        }
+      }
       bucketBase = desc.upperBits << BUCKET_BITS;
       bucketSize = desc.size + 1;
-      if (bucketSize <= BUCKET_SPARSE_MAX) {
+      if ((uint32_t)bucketSize <= BUCKET_SPARSE_MAX) {
         bucketType = SPARSE;
         bucket.setSparse((uint16_t*)(set->start + desc.offset));
       } else {
@@ -767,6 +971,32 @@ public:
     }
 
   }; // end Iterator
+
+  // Count an intersection without expanding compressed buckets. Dense
+  // buckets AND words; sparse buckets probe only their stored members.
+  int32_t intersectionCardinality(const FixedBitSet& other) const {
+    int32_t count = 0;
+    for (int32_t i = 0; i < nBuckets; i++) {
+      const auto& desc = descriptors[i];
+      int32_t base = (int32_t)desc.upperBits << BUCKET_BITS;
+      if (base >= other.size()) break;
+      int32_t card = (int32_t)desc.size + 1;
+      if (card <= (int32_t)BUCKET_SPARSE_MAX) {
+        const auto* values = (const uint16_t*)(start + desc.offset);
+        for (int32_t j = 0; j < card; j++) {
+          int32_t doc = base + values[j];
+          if (doc >= other.size()) break;
+          count += other.get(doc) != 0;
+        }
+      } else {
+        const auto* words = (const uint64_t*)(start + desc.offset);
+        int32_t offset = base >> 6;
+        int32_t end = std::min((int32_t)Bits::fixedNumWords, (int32_t)FixedBitSet::sizeInWords(other.size()) - offset);
+        for (int32_t j = 0; j < end; j++) count += std::popcount(words[j] & other.words[offset + j]);
+      }
+    }
+    return count;
+  }
 
   // Total number of set bits in the whole set, by summing bucket cardinalities
   // (O(nBuckets); there is no stored count or fast path).  Test-only: production
@@ -801,7 +1031,6 @@ public:
   // each select() is a binary search over buckets plus an O(1)/few-word
   // within-bucket select.  Defined out-of-line below (needs a complete BitSet to
   // hold one by value).
-  class Selector;
 
 protected:
 
@@ -839,6 +1068,7 @@ protected:
     return bucketBase + (wordIdx << Bits::wordShift) + bitPos;
   }
 
+public:
   // Position (0-based) of the r-th set bit within a 64-bit word.  Requires
   // r < popcount(word).  PDEP deposits a single bit into the r-th set position;
   // the scalar fallback clears the r lowest set bits.
@@ -851,20 +1081,56 @@ protected:
 #endif
   }
 
+  // The low bits of `bits`, in order, moved to the set positions of mask.
+  static uint64_t depositBits(uint64_t bits, uint64_t mask) {
+#if defined(__BMI2__)
+    return _pdep_u64(bits, mask);
+#else
+    uint64_t out = 0;
+    for (; mask != 0; mask &= mask - 1, bits >>= 1) out |= (mask & -mask) & -(bits & 1);
+    return out;
+#endif
+  }
+
+  // The bits at the set positions of mask, moved to the lowest ones in order.
+  static uint64_t extractBits(uint64_t bits, uint64_t mask) {
+#if defined(__BMI2__)
+    return _pext_u64(bits, mask);
+#else
+    uint64_t out = 0;
+    for (int at = 0; mask != 0; mask &= mask - 1, at++) out |= (uint64_t)((bits & mask & -mask) != 0) << at;
+    return out;
+#endif
+  }
+
   // The number of bytes taken up by a block, including its alignment padding
   // (every block occupies a multiple of BLOCK_ALIGN bytes - see the invariant
   // comment above; the builder's flushBucket writes matching padding).
   // NOTE: this requires knowing if a rank index is being used for dense blocks!
   static constexpr int blockBytes(const BucketDescriptor& desc) {
     int sz = (int)desc.size + 1;
-    if (sz <= BUCKET_SPARSE_MAX) {
+    if ((uint32_t)sz <= BUCKET_SPARSE_MAX) {
       return (int)((sz * sizeof(uint16_t) + BLOCK_ALIGN - 1) & ~(size_t)(BLOCK_ALIGN - 1));
     } else {
       return DENSE_CONTAINER_SIZE;
     }
   }
 
+  // The same size from a cardinality, branch-free so a directory scan can vectorize it.
+  template<class UInt>
+  static constexpr UInt blockBytes(UInt cardinality) {
+    return cardinality <= BUCKET_SPARSE_MAX
+        ? (cardinality * (UInt)sizeof(uint16_t) + BLOCK_ALIGN - 1) & ~(UInt)(BLOCK_ALIGN - 1)
+        : DENSE_CONTAINER_SIZE;
+  }
+
 };
+
+static_assert(BitSet::blockBytes(BitSet::BucketDescriptor{0, 0, 0}) == (int)BitSet::blockBytes(1u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 4094, 0}) == (int)BitSet::blockBytes(4095u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 4095, 0}) == (int)BitSet::blockBytes(4096u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 4096, 0}) == (int)BitSet::blockBytes(4097u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 65535, 0}) == (int)BitSet::blockBytes(65536u));
 
 
 // Out-of-line so the by-value BitSet member has a complete type.  Still a nested
@@ -891,6 +1157,19 @@ public:
   // Test-only (see BitSet::cardinality); O(1) here since the prefix is prebuilt.
   int32_t cardinality() const { return bucketStartRank.back(); }
 
+  int32_t rankOf(int32_t doc) const {
+    if (!set.nBuckets) return -1;
+    auto key = (uint16_t)(doc >> BUCKET_BITS);
+    auto desc = std::lower_bound(set.descriptors, set.descriptors + set.nBuckets, key,
+        [](const BucketDescriptor& entry, uint16_t target) { return entry.upperBits < target; });
+    if (desc == set.descriptors + set.nBuckets || desc->upperBits != key) return -1;
+    int32_t bucket = (int32_t)(&*desc - set.descriptors);
+    Iterator it(set);
+    it.bucketSetup(bucket);
+    it.bucketRank = bucketStartRank[bucket];
+    return it.advance(doc) == doc ? it.rank() : -1;
+  }
+
   int32_t select(int32_t k) const {
     assert(k >= 0 && k < bucketStartRank.back());
     // largest bi with bucketStartRank[bi] <= k == (first bi with bucketStartRank[bi] > k) - 1
@@ -902,6 +1181,115 @@ public:
 
 
 
+
+// Maps bits held in rank order to the members they belong to, a word of a dense
+// bucket at a time. Holds a pointer to the set.
+class BitSet::RankCursor {
+  const BitSet* set;
+  const Bits::word_type* words = nullptr;  // null in a sparse bucket
+  const uint16_t* values = nullptr;
+  uint64_t rest = 0;     // dense: members of words[index] not yet passed
+  int32_t bucket = -1;
+  int32_t base = 0;
+  int32_t index = 0;     // dense: a word; sparse: the next value
+  int32_t size = 0;      // sparse: the bucket's cardinality
+
+  void enter(int32_t b) {
+    bucket = b;
+    const BucketDescriptor& desc = set->descriptors[b];
+    base = (int32_t)desc.upperBits << BUCKET_BITS;
+    size = (int32_t)desc.size + 1;
+    index = 0;
+    const char* data = set->start + desc.offset;
+    bool sparse = (uint32_t)size <= BUCKET_SPARSE_MAX;
+    values = sparse ? (const uint16_t*)data : nullptr;
+    words = sparse ? nullptr : (const Bits::word_type*)data;
+    rest = sparse ? 0 : words[0];
+  }
+
+public:
+  explicit RankCursor(const BitSet& set) : set(&set) {}
+
+  // Position on doc, which must be a member.
+  void seek(int32_t doc) {
+    int32_t b = bucket >= 0 && base <= doc ? bucket : 0;
+    while ((int32_t)set->descriptors[b].upperBits < doc >> BUCKET_BITS) b++;
+    if (b != bucket) enter(b);
+    assert(base == (int32_t)(doc & BUCKET_MASK_UPPERBITS));
+    if (words != nullptr) {
+      index = (doc - base) >> 6;
+      rest = words[index] & (~0ULL << (doc & 63));
+    } else {
+      index = (int32_t)(std::lower_bound(values, values + size, (uint16_t)doc) - values);
+    }
+  }
+
+  // Pass the next n members. False once a member at or past max is reached;
+  // seek before going on.
+  bool skip(int64_t n, int32_t max) {
+    while (n != 0) {
+      if (words == nullptr) {
+        int64_t step = std::min<int64_t>(n, size - index);
+        index += (int32_t)step;
+        n -= step;
+        if (index < size) return base + values[index] < max;
+        if (n != 0) enter(bucket + 1);
+        continue;
+      }
+      if (base + (index << 6) >= max) return false;
+      int32_t count = std::popcount(rest);
+      if (count > n) {
+        rest ^= depositBits((1ULL << n) - 1, rest);
+        return true;
+      }
+      n -= count;
+      rest = 0;
+      if (n == 0) return true;
+      if (++index == (int32_t)Bits::fixedNumWords) enter(bucket + 1);
+      else rest = words[index];
+    }
+    return true;
+  }
+
+  // Pass the next n <= 64 members, bit i of bits belonging to the i-th, and
+  // call f(start, found) with those whose bit is set and that are below max:
+  // bit j of found is member start + j, start a multiple of 64 below max.
+  // False once a member at or past max is reached; seek before going on.
+  template <class F>
+  [[gnu::always_inline]] bool place(uint64_t bits, uint32_t n, int32_t max, F&& f) {
+    while (n != 0) {
+      if (words == nullptr) {
+        for (; n != 0 && index < size; n--, index++, bits >>= 1) {
+          int32_t doc = base + values[index];
+          if (doc >= max) return false;
+          f(doc & ~63, (bits & 1) << (doc & 63));
+        }
+        if (n != 0) enter(bucket + 1);
+        continue;
+      }
+      if (rest == 0) {
+        if (++index == (int32_t)Bits::fixedNumWords) enter(bucket + 1);
+        else rest = words[index];
+        continue;
+      }
+      int32_t start = base + (index << 6);
+      if (start >= max) return false;
+      uint64_t members = rest;
+      uint32_t count = (uint32_t)std::popcount(members);
+      if (count > n) {
+        members = depositBits((1ULL << n) - 1, members);
+        count = n;
+      }
+      uint64_t found = depositBits(bits, members);
+      if (max - start < 64) found &= (1ULL << (max - start)) - 1;
+      f(start, found);
+      rest ^= members;
+      n -= count;
+      bits = count == 64 ? 0 : bits >> count;
+    }
+    return true;
+  }
+};
 
 template <class Derived>
 class Builder {
@@ -952,7 +1340,7 @@ public:
   }
 
   void add(int32_t val) {
-    auto bucket = val >> BitSet::BUCKET_BITS;
+    auto bucket = (uint32_t)(val >> BitSet::BUCKET_BITS);
     if (bucket != currBucket) {
       assert(bucket > currBucket);
       flushBucket();
@@ -978,12 +1366,11 @@ public:
   uint32_t flush() {
     flushBucket();
 
-    uint32_t descriptorStart = bucketStart; // offset of where we are writing descriptors
     uint32_t totalSize = bucketStart;
 
     // write bucket descriptors
     void* scratchBuf = startScratch;
-    for (int nDescriptors = 0; nDescriptors < numBuckets; nDescriptors += maxDescriptors) {
+    for (uint32_t nDescriptors = 0; nDescriptors < numBuckets; nDescriptors += maxDescriptors) {
       auto descriptorsInBuffer = std::min(maxDescriptors, numBuckets - nDescriptors);
       uint32_t writeSize = descriptorsInBuffer * sizeof(BucketDescriptor);
       write(scratchBuf, writeSize);
@@ -1074,9 +1461,9 @@ protected:
         // Don't count the last block... it would never be used in our current round-down scheme in the iterator.
         // This also prevents cumulativeRank from overflowing 16 bits.  The other way to prevent it is to
         // implement the all-bits-set optimization of skipping the block entirely.
-        for (int i=0; i<bits.fixedNumWords - wordsPerCount; i += wordsPerCount) {
+        for (uint32_t i=0; i<bits.fixedNumWords - wordsPerCount; i += wordsPerCount) {
           int rank = 0;
-          for (int j=i; j < i + wordsPerCount; j++) {
+          for (uint32_t j=i; j < i + wordsPerCount; j++) {
             rank += std::popcount(bits.words[j]);
           }
           cumulativeRank += rank;

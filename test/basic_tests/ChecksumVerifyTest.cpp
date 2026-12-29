@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
@@ -10,7 +11,9 @@
 #include "luxir/store/FileVerifier.h"
 #include "luxir/store/VerifiedDirectory.h"
 #include "luxir/store/CheckedDirFactory.h"
+#include "luxir/reader/Postings.h"
 #include "luxir/reader/VectorAuxReader.h"
+#include "luxir/store/Manifest.h"
 #include "luxir/util/Uuid.h"
 #include <filesystem>
 #include <fstream>
@@ -46,7 +49,7 @@ protected:
   }
   static std::filesystem::path dirOf(LuxirNode& node, const std::string& collection) {
     auto incarnation = node.getCollection(collection)->getShard()->getSnapshots().snapshot()->id.incarnation;
-    return std::filesystem::path(node.getConfig().store.data_dir) / "t" / "t0" / collection / incarnation;
+    return std::filesystem::path(node.getConfig().store.data_dir) / "t" / "t0" / "i" / incarnation;
   }
   // Flips one byte in the middle of the collection's largest file; same size.
   // Flipping it again restores the file.
@@ -131,7 +134,7 @@ TEST_F(ChecksumVerifyTest, readOnlyVerifiesMagicBeforeParsing) {
     LuxirNode reader(config);
     expectUnavailable(reader, "main", damaged);
   }
-  FSDirectory marked(dir, false);
+  FSDirectory marked(dir);
   std::array<std::string, 1> suspects{damaged.name};
   CorruptionMarker::write(marked, suspects, "damaged magic header");
   config.store.verify_on_open = "none";
@@ -155,7 +158,9 @@ TEST_F(ChecksumVerifyTest, verifiedReaderSurvivesUnlinkAndViewLifetime) {
     std::vector<std::string> names;
     for (const auto& descriptor : snapshot->files) {
       auto input = registry.dir.openFile(descriptor.name);
-      auto bytes = input->read();
+      OperationReadScope holdReads;
+      auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+      auto bytes = hold;
       auto file = dir.createFile(descriptor.name);
       OutputStream out(file.get()); out.write(bytes.data(), bytes.size()); out.close();
       dir.finishFile(*file);
@@ -164,18 +169,20 @@ TEST_F(ChecksumVerifyTest, verifiedReaderSurvivesUnlinkAndViewLifetime) {
     std::shared_ptr<IndexReader> reader;
     {
       FileVerification verification;
-      verification.open(dir, snapshot->files);
+      verification.open(dir, snapshot->files, true, {});
       verification.run();
       VerifiedDirectory source(dir, verification);
-      EXPECT_THROW(source.openFile(names.front(), true), std::runtime_error);
+      EXPECT_THROW(source.openFile(names.front(), {.expectSynced = true}), std::runtime_error);
       dir.sync(names);
       for (const auto& name : names) ASSERT_TRUE(dir.deleteFile(name));
       ReaderManager readers(dir);
+      snapshot = registry.resolve(snapshot->bytes, source);
       reader = readers.prepare(*snapshot, source);
     }
     EXPECT_EQ(1, reader->liveDocs());
-    for (const auto& segment : reader->segments()) for (const auto& aux : segment.auxReaders()) {
-      if (auto vector = std::dynamic_pointer_cast<VectorAuxReader>(aux)) {
+    // Live docs and overlays read on first use, after their files were unlinked.
+    for (const auto& segment : reader->segments()) for (const auto& overlay : segment.overlays()) {
+      if (auto vector = std::dynamic_pointer_cast<VectorAuxReader>(overlay->get())) {
         EXPECT_NE(nullptr, vector->getFaissIndex());
       }
     }
@@ -228,8 +235,8 @@ TEST_F(ChecksumVerifyTest, scrubFailsTheWriterAndTheFailureSurvivesRestart) {
     EXPECT_EQ(1u, count(dir, CorruptionMarker::kPrefix));
   }
   {
-    FSDirectory marked(dir, false);
-    EXPECT_EQ(std::vector<std::string>{damaged.name}, CorruptionMarker::read(marked));
+    FSDirectory marked(dir);
+    EXPECT_EQ(std::vector<std::string>{damaged.name}, CorruptionMarker::read(marked).suspects);
     // Default policy: only the recorded file is checked, and it still fails.
     LuxirNode node(config);
     expectUnavailable(node, "main", damaged);
@@ -242,6 +249,59 @@ TEST_F(ChecksumVerifyTest, scrubFailsTheWriterAndTheFailureSurvivesRestart) {
   EXPECT_EQ(0u, count(dir, CorruptionMarker::kPrefix));
 }
 
+// A repaired collection serves again through reopen, without a restart. The
+// failed writer's accepted but unpublished update is dropped.
+TEST_F(ChecksumVerifyTest, reopenServesARepairedCollectionWithoutRestart) {
+  populate();
+  config.store.scrub_max_bytes_per_sec = 0;
+  LuxirNode node(config);
+  auto id = CollectionId::of("main");
+  auto dir = dirOf(node, "main");
+  {
+    CollectionHelper h(node, "main");
+    ASSERT_TRUE(h.index(flatdoc("id", "buffered")).success);
+  }
+  EXPECT_THROW(node.reopenCollection(id), CollectionExistsError); // healthy
+  auto damaged = corrupt(node, "main");
+  EXPECT_EQ(1u, node.getScrubber().scrub());
+  expectUnavailable(node, "main", damaged);
+  // Still damaged: the marker-named file is verified again and fails, leaving a placeholder.
+  EXPECT_ANY_THROW(node.reopenCollection(id));
+  expectUnavailable(node, "main", damaged);
+  EXPECT_FALSE(node.collections().get(id)->getShard());
+  EXPECT_EQ(1u, count(dir, CorruptionMarker::kPrefix));
+  flip(dir, damaged); // repaired
+  auto reopened = node.reopenCollection(id);
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+  EXPECT_EQ(0u, count(dir, CorruptionMarker::kPrefix));
+  CollectionHelper h(node, "main");
+  EXPECT_TRUE(h.index(flatdoc("id", "c"), UpdateMessage::COMMIT).success);
+  EXPECT_EQ(2, reopened->getReaderManager().getReader()->liveDocs());
+}
+
+// A snapshot open no longer reads live docs; the scrubber still checks the
+// file and fails the collection on a mismatch.
+TEST_F(ChecksumVerifyTest, scrubFlagsLiveDocsReadOnlyOnFirstUse) {
+  populate();
+  config.store.scrub_max_bytes_per_sec = 0;
+  LuxirNode node(config);
+  auto snapshot = node.getCollection("main")->getShard()->getSnapshots().snapshot();
+  std::pmr::monotonic_buffer_resource arena;
+  auto info = Manifest::decode(snapshot->bytes, arena);
+  const auto& segment = info.segments.front();
+  ASSERT_GT(segment.live_gen, 0u);
+  auto name = Postings::getLiveDocsFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch),
+                                            segment.live_gen, segment.live_epoch);
+  auto file = std::ranges::find(snapshot->files, name, &FileDescriptor::name);
+  ASSERT_NE(file, snapshot->files.end());
+  auto damaged = flip(dirOf(node, "main"), *file);
+  // Counting live rows reads the manifest, not the damaged file.
+  EXPECT_EQ(1, node.getCollection("main")->getReaderManager().getReader()->liveDocs());
+  EXPECT_EQ(1u, node.getScrubber().scrub());
+  expectUnavailable(node, "main", damaged);
+  EXPECT_NO_THROW(node.getCollection("other"));
+}
+
 TEST_F(ChecksumVerifyTest, writerRecoveryPreservesSuspectFiles) {
   populate();
   std::filesystem::path dir;
@@ -252,21 +312,22 @@ TEST_F(ChecksumVerifyTest, writerRecoveryPreservesSuspectFiles) {
     suspect = *std::ranges::max_element(node.getCollection("main")->getShard()->getSnapshots().snapshot()->files, {}, &FileDescriptor::size);
   }
   {
-    FSDirectory old(dir, false);
+    FSDirectory old(dir);
     auto manifest = Manifest::load(old);
-    auto torn = old.createFile(Manifest::name(manifest.generation + 1));
+    auto torn = old.createFile(Manifest::name(manifest.generation + 1, 1));
     OutputStream out(torn.get()); out.write((char)0); out.close(); old.finishFile(*torn);
+    IncarnationState::install(old, Manifest::tip(manifest.generation + 1, 1));
     std::array<std::string, 2> suspects{suspect.name, "s0_absent"};
     CorruptionMarker::write(old, suspects, "pending scrub hit");
     flip(dir, suspect);
   }
   LuxirNode node(config);
   expectUnavailable(node, "main", suspect);
-  auto storage = node.collections().storage().collection(CollectionId::of("main"));
-  auto selected = storage.current();
+  auto& storage = node.collections().catalog();
+  auto selected = storage.current("main");
   ASSERT_TRUE(selected);
   EXPECT_NE(dir.filename().string(), *selected);
-  EXPECT_EQ(std::vector<std::string>{suspect.name}, CorruptionMarker::read(*storage.open(*selected)));
+  EXPECT_EQ(std::vector<std::string>{suspect.name}, CorruptionMarker::read(*storage.directory(*selected)).suspects);
   EXPECT_NO_THROW(node.getCollection("other"));
 }
 
@@ -300,7 +361,7 @@ TEST_F(ChecksumVerifyTest, scrubFailsOnMissingHeldFileOnWriter) {
   EXPECT_EQ(0u, node.getScrubber().stats().errors);
   EXPECT_EQ("missing file: " + file.name, collection->getUnavailableReason());
   EXPECT_THROW(node.getCollection("main"), CollectionUnavailableError);
-  EXPECT_EQ(std::vector<std::string>{file.name}, CorruptionMarker::read(*collection->getShard()->getDirectory()));
+  EXPECT_EQ(std::vector<std::string>{file.name}, CorruptionMarker::read(*collection->getShard()->getDirectory()).suspects);
 }
 
 // ELOOP is deterministic regardless of the process's filesystem privileges.
@@ -412,7 +473,10 @@ TEST_F(ChecksumVerifyTest, checksumPrimitiveAndVerification) {
     // The handle outlives the name.
     auto reader = dir->openChecksum("s0_a", true);
     dir->deleteFile("s0_a");
-    EXPECT_EQ(bytes, reader->map()->read()); // mmap also accepts the O_DIRECT descriptor
+    auto file = reader->map(); // mmap also accepts the O_DIRECT descriptor
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ(bytes, std::string_view(hold));
     EXPECT_TRUE(reader->checksum().matches(good));
 
     FileDescriptor missing{"s0_none", 1, 1};
@@ -420,16 +484,16 @@ TEST_F(ChecksumVerifyTest, checksumPrimitiveAndVerification) {
     alsoBad.xxh3 ^= 1;
     std::vector<FileDescriptor> files{bad, alsoBad};
     try {
-      verifyFiles(*dir, files);
+      verifyFiles(*dir, files, true, {});
       FAIL() << "verified a damaged file";
     } catch (const ChecksumMismatchError& e) {
       EXPECT_NE(std::string::npos, std::string(e.what()).find("checksum mismatch: s0_b: expected")) << e.what();
       EXPECT_NE(std::string::npos, std::string(e.what()).find("(and 1 more files)")) << e.what();
     }
     FileVerification verification;
-    EXPECT_THROW(verification.open(*dir, std::span(&missing, 1)), ChecksumMismatchError);
+    EXPECT_THROW(verification.open(*dir, std::span(&missing, 1), true, {}), ChecksumMismatchError);
     std::vector<FileDescriptor> okay{write(*dir, "s0_d")};
-    EXPECT_NO_THROW(verifyFiles(*dir, okay));
+    EXPECT_NO_THROW(verifyFiles(*dir, okay, true, {}));
   }
 }
 

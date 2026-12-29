@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory_resource>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -16,10 +18,13 @@
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/schema/Schema.h"
+#include "luxir/search/RequestMemTracker.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/Cursor.h"
 #include "luxir/util/proto.h"
 #include "luxir/value/AggregateExpr.h"
 #include "luxir/value/AggregateFunctionRegistry.h"
+#include "luxir/value/AggregateSketchState.h"
 #include "luxir/value/ValueExprGrammar.h"
 #include "luxir/value/ValueExprParser.h"
 #include "luxir/value/ValueLex.h"
@@ -33,6 +38,9 @@ struct AggregateExprOptions {
   int* nestingBudget = nullptr;
   FieldResolver* fieldResolver = nullptr;
   bool shareProducers = true;
+  ParseView* view = nullptr;
+  // Charged for the working memory of $var state merges, when set.
+  RequestMemTracker* memoryTracker = nullptr;
 };
 
 class AggregateExprParser {
@@ -44,6 +52,7 @@ class AggregateExprParser {
   AggregateProgram* program = nullptr;
   int localBudget = DEFAULT_NESTING_BUDGET;
   int* budget;
+  bool stateMerges = false;
 
 public:
   using Node = uint32_t;
@@ -66,7 +75,7 @@ public:
     program->rootNode = grammar.parseExpression();
     cur->skipWs();
     if (!cur->atEnd()) fail(cur->position(), "unexpected trailing input");
-    if (program->leaves.empty()) {
+    if (program->leaves.empty() && !stateMerges) {
       fail(0, "expression contains no aggregate function");
     }
     cur = nullptr;
@@ -76,14 +85,19 @@ public:
   uint32_t makeFunction(std::string_view name, size_t pos,
                         std::span<const uint32_t> args) {
     const ValueFunction* function = ValueFunctionRegistry::find(name);
-    assert(function != nullptr && function->evalBucketScalar != nullptr);
-    std::array<uint32_t, 2> indices{};
+    assert(function != nullptr);
+    if (function->evalBucketScalar == nullptr) {
+      fail(pos, fmt::format(
+          "{}() is a per-document value function and is not valid on bucket values",
+          name));
+    }
+    std::array<uint32_t, VALUE_MAX_ARITY> indices{};
     std::copy(args.begin(), args.end(), indices.begin());
     std::span<uint32_t> children(indices.data(), args.size());
     ResolvedValue resolved = resolveFunction(*function, pos, children);
     AggregateNode node;
-    node.kind = children.size() == 1
-        ? AggregateNodeKind::UNARY : AggregateNodeKind::BINARY;
+    node.kind = AggregateNodeKind::FUNCTION;
+    node.childCount = (uint8_t)children.size();
     node.type = valueDouble(resolved.type)
         ? BucketValueType::DOUBLE : BucketValueType::INT128;
     node.nature = resolved.nature;
@@ -109,6 +123,9 @@ public:
     if (cur->peek() != '(') {
       fail(pos, fmt::format("bucket expression leaf '{}' must be an aggregate call", name));
     }
+    if (const StateMergeFunction* merge = findStateMerge(name)) {
+      return parseStateMerge(grammar, *merge, pos);
+    }
     ExpressionFunctionLookup lookup = ExpressionFunctionRegistry::find(name);
     if (lookup.aggregate != nullptr
         && !(lookup.value != nullptr
@@ -118,7 +135,7 @@ public:
     }
     if (lookup.value != nullptr
         && lookup.value->evalBucketScalar != nullptr) {
-      std::array<uint32_t, 2> args{};
+      std::array<uint32_t, VALUE_MAX_ARITY> args{};
       uint8_t count = grammar.parseArguments(
           name, pos, lookup.value->minArity, lookup.value->maxArity,
           [&](uint8_t argument) {
@@ -145,17 +162,43 @@ public:
 private:
   ResolvedValue resolveFunction(const ValueFunction& function, size_t pos,
                                 std::span<uint32_t> children) {
-    std::array<ResolvedValue, 2> args{};
+    std::array<ResolvedValue, VALUE_MAX_ARITY> args{};
     for (size_t i = 0; i < children.size(); i++) {
       const AggregateNode& child = program->nodes[children[i]];
+      if (child.type == BucketValueType::BYTES) {
+        fail(child.sourcePos, "a serialized aggregate state must be the whole expression");
+      }
       args[i] = {
           child.type == BucketValueType::DOUBLE
               ? ValueType::DOUBLE : ValueType::INT64,
           child.nature};
     }
-    int convert = function.dateConversionOperand(
+    auto natureConversions = function.natureConversions({args.data(), children.size()});
+    for (size_t i = 0; i < children.size(); i++) {
+      if (!natureConversions[i]) continue;
+      AggregateNode child = program->nodes[children[i]];
+      if (valueDecimal(child.nature)) {
+        AggregateNode scale;
+        scale.intValue = valueDecimalScale(child.nature);
+        uint32_t scaleIndex = program->addNode(scale);
+        AggregateNode decode;
+        decode.kind = AggregateNodeKind::FUNCTION;
+        decode.type = BucketValueType::DOUBLE;
+        decode.children = {children[i], scaleIndex};
+        decode.childCount = 2;
+        decode.function = ValueFunctionRegistry::decimalDecoder();
+        children[i] = program->addNode(decode);
+      } else {
+        child.nature = ValueNature::NUMBER;
+        children[i] = program->addNode(child);
+      }
+      args[i] = {program->nodes[children[i]].type == BucketValueType::DOUBLE ? ValueType::DOUBLE : ValueType::INT64,
+                 ValueNature::NUMBER};
+    }
+    auto conversions = function.dateConversionOperands(
         std::span<const ResolvedValue>(args.data(), children.size()));
-    if (convert >= 0) {
+    for (size_t convert = 0; convert < children.size(); convert++) {
+      if (!conversions[convert]) continue;
       AggregateNode scale;
       scale.intValue = 1000000;
       scale.sourcePos = pos;
@@ -165,7 +208,7 @@ private:
       args[convert].nature = ValueNature::DATE_NS;
     }
     try {
-      return function.resolve(
+      return function.resolveOperands(
           std::span<const ResolvedValue>(args.data(), children.size()));
     } catch (const std::exception& error) {
       fail(pos, error.what());
@@ -193,6 +236,10 @@ private:
     size_t pos = cur->position();
     std::string_view name = value::lex::scanVariable(*cur);
     if (name.empty()) fail(pos, "'$' must be followed by a variable name");
+    return parseVariableNamed(name, pos);
+  }
+
+  uint32_t parseVariableNamed(std::string_view name, size_t pos) {
     const auto* view = opts.vars.find(name);
     if (view == nullptr) fail(pos, fmt::format("undefined variable ${}", name));
 
@@ -234,8 +281,12 @@ private:
           if (argument == 0) {
             argumentStart = cur->position();
             ValueExprOptions valueOptions{opts.schema, opts.vars, budget, false, opts.fieldResolver, opts.opName};
+            valueOptions.view = opts.view;
             try {
-              input = ValueExprParser(valueOptions, arena).parsePartial(*cur);
+              input = ValueExprParser(valueOptions, arena).parsePartial(
+                  *cur, function.natures, function.acceptsGeoPoints);
+            } catch (const ApiError&) {
+              throw;
             } catch (const std::runtime_error& error) {
               throw std::runtime_error(fmt::format(
                   "op '{}': {}", opts.opName, error.what()));
@@ -246,12 +297,28 @@ private:
           }
         });
 
+    // sum(count(f)) over a bare column f counts every value f stores, repeats
+    // included, which is value_count(f): it shares its state, and each
+    // document's value count comes from the column shape instead of
+    // evaluating count() per document.
+    const AggregateFunction* resolvedFunction = &function;
+    if (input != nullptr && function.name == "sum") {
+      const ValueNode& root = input->root();
+      if (root.kind == ValueNodeKind::FUNCTION && root.function->name == "count"
+          && input->nodes[root.children[0]].kind == ValueNodeKind::COLUMN) {
+        input->rootNode = root.children[0];
+        input->constantScalar.reset();
+        input->retainRoot();
+        resolvedFunction = &AggregateFunctionRegistry::valueCount();
+      }
+    }
+
     if (input != nullptr && input->needsScore) {
       throw std::runtime_error(fmt::format(
           "op '{}': scores are not available in aggregate expressions",
           opts.opName));
     }
-    if (input != nullptr && !function.acceptsValues && valueArray(input->root().type)) {
+    if (input != nullptr && !resolvedFunction->acceptsValues && valueArray(input->root().type)) {
       std::string_view argument = cur->slice(argumentStart, argumentEnd);
       fail(pos, fmt::format(
           "{}() requires one scalar per document; '{}' produces a {}; "
@@ -259,20 +326,20 @@ private:
           name, argument, valueTypeName(input->root().type),
           ValueFunctionRegistry::arrayReducerNames()));
     }
-    if (input != nullptr && !function.acceptsValues && input->root().type == ValueType::COLUMN_ONLY) {
+    if (input != nullptr && !resolvedFunction->acceptsValues && input->root().type == ValueType::COLUMN_ONLY) {
       fail(pos, fmt::format("{}() requires a numeric expression", name));
     }
 
     ResolvedAggregate resolved;
     try {
-      resolved = function.resolve(
+      resolved = resolvedFunction->resolve(
           input == nullptr ? nullptr : &input->root(), trailing);
     } catch (const std::exception& error) {
       fail(pos, error.what());
     }
 
     auto arguments = program->copyConstants(trailing);
-    AggregateLeaf leaf{program->addProducer({&function, input, resolved, arguments},
+    AggregateLeaf leaf{program->addProducer({resolvedFunction, input, resolved, arguments},
                                           opts.shareProducers),
                        arguments};
     uint32_t leafIndex = (uint32_t)program->leaves.size();
@@ -284,6 +351,65 @@ private:
     node.nature = resolved.nature;
     node.aggregate = leafIndex;
     node.sourcePos = pos;
+    return program->addNode(node);
+  }
+
+  // A merge of the serialized states in a $var: merged once here, it is a
+  // constant of the bucket expression.
+  template <class Grammar>
+  uint32_t parseStateMerge(Grammar& grammar, const StateMergeFunction& function, size_t pos) {
+    // Decoded states and merge buffers are charged to the request and
+    // released with `scratch`; only the result stays, in the arena.
+    std::optional<RequestMemResource> charged;
+    if (opts.memoryTracker != nullptr) {
+      charged.emplace(*opts.memoryTracker, fmt::format("op '{}' {}()", opts.opName, function.name),
+                      "aggregate state merge");
+    }
+    std::pmr::monotonic_buffer_resource scratch(
+        charged ? (std::pmr::memory_resource*)&*charged : std::pmr::get_default_resource());
+    std::vector<std::string_view> states;
+    std::vector<AggregateConstant> trailing;
+    grammar.parseArguments(
+        function.name, pos, function.minArguments, function.maxArguments,
+        [&](uint8_t argument) {
+          if (argument != 0) {
+            trailing.push_back(parseAggregateConstant());
+            return;
+          }
+          cur->skipWs();
+          size_t at = cur->position();
+          if (cur->peek() != '$') {
+            fail(at, fmt::format("{}() takes its states as a $variable", function.name));
+          }
+          std::string_view name = value::lex::scanVariable(*cur);
+          if (name.empty()) fail(at, "'$' must be followed by a variable name");
+          const auto* view = opts.vars.find(name);
+          if (view == nullptr) fail(at, fmt::format("undefined variable ${}", name));
+          try {
+            collectStates(**view, scratch, states);
+          } catch (const ResourceExhaustedError&) {
+            throw;
+          } catch (const std::runtime_error& error) {
+            fail(at, fmt::format("variable ${}: {}", name, error.what()));
+          }
+        });
+    BucketScalar result;
+    try {
+      result = mergeStates(function, states, trailing, program->resource, scratch);
+    } catch (const ResourceExhaustedError&) {
+      throw;
+    } catch (const std::runtime_error& error) {
+      fail(pos, error.what());
+    }
+    auto* value = new (program->resource.allocate(sizeof(BucketScalar), alignof(BucketScalar)))
+        BucketScalar(result);
+    AggregateNode node;
+    node.kind = AggregateNodeKind::CONSTANT;
+    node.type = result.type;
+    node.nature = result.nature;
+    node.value = value;
+    node.sourcePos = pos;
+    stateMerges = true;
     return program->addNode(node);
   }
 

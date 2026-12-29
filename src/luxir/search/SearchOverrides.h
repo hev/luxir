@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
@@ -23,6 +24,25 @@
 
 namespace luxir {
 
+enum class DomainSourceRoute { AUTO, PER_DOMAIN, MEMBERSHIP };
+inline DomainSourceRoute domainSourceRouteForTests = DomainSourceRoute::AUTO;
+// Buys include shared builds, and borrows include request-local hits.
+struct DomainSourceStats {
+  std::atomic<size_t> rents{0}, buys{0}, borrows{0};
+};
+// Independent operations and segments can update these observations in parallel.
+inline DomainSourceStats* domainSourceStatsForTests = nullptr;
+
+// Toggle and observations for replaying highlighting over the same inputs.
+inline bool disableHighlightPostings = false;
+enum class HighlightPath { POSTINGS, INELIGIBLE, UNBOUND, NO_POSITIONS, NO_ENTRY, GAP, MISMATCH, COUNT };
+struct HighlightPathStats {
+  std::array<std::atomic<size_t>, (size_t)HighlightPath::COUNT> rows = {};
+  std::atomic<size_t> buckets = 0;
+  size_t count(HighlightPath path) const { return rows[(size_t)path].load(std::memory_order_relaxed); }
+};
+inline HighlightPathStats* highlightPathStats = nullptr;
+
 // Page-member traversal overrides affect work, never membership.
 enum class CollapseMemberStrategy { AUTO, KEYS, DOMAIN_WALK };
 inline CollapseMemberStrategy collapseMemberStrategy = CollapseMemberStrategy::AUTO;
@@ -37,6 +57,13 @@ inline bool disableTopDocsFilterFold = false;
 
 // A/B baseline for unscored field-sort match-window collection.
 inline bool disableFieldSortBulk = false;
+
+// A/B baseline for run-encoded ord columns: walk them value by value, as any
+// other ord column, instead of a run at a time (forEachOrdRun). Responses are
+// the same either way.
+inline bool disableOrdRunWalksForTests = false;
+// Counts the segment walks forEachOrdRun takes, when set.
+inline std::atomic<int64_t>* ordRunWalksForTests = nullptr;
 
 // Test override for one segment's range-facet bucket-domain builder budget.
 // Zero selects the production constant; tests set a tiny nonzero value to
@@ -66,6 +93,39 @@ inline std::size_t forcedFacetBucketBlockBuckets = [] {
   const char* e = std::getenv("LUXIR_FACET_BUCKET_BLOCK");
   return e != nullptr ? (std::size_t)std::strtoull(e, nullptr, 10) : 0;
 }();
+
+// Result-stage facet bucket children fan out over the request's task group
+// when it has one (AUTO). SERIAL (LUXIR_FACET_BUCKET_FANOUT=serial) keeps the
+// serial segment loop, as with max_parallel=1. BUCKETS (tests) keeps a joint
+// producer's blocks on bucket ranges, the route of blocks with heavy state.
+enum class FacetBucketFanout { AUTO, SERIAL, BUCKETS };
+inline FacetBucketFanout forcedFacetBucketFanout = [] {
+  const char* e = std::getenv("LUXIR_FACET_BUCKET_FANOUT");
+  return e != nullptr && std::string_view(e) == "serial"
+      ? FacetBucketFanout::SERIAL : FacetBucketFanout::AUTO;
+}();
+
+// Test observation of result-stage bucket blocks: fanned out by bucket
+// ranges or by segments, or kept serial because the memory budget had no
+// room for a second task, the domain bytes fan-outs charged, and the column
+// passes joint producers made (serial blocks included).
+struct FacetBucketFanoutStats {
+  std::atomic<size_t> buckets{0};
+  std::atomic<size_t> segments{0};
+  std::atomic<size_t> overBudget{0};
+  std::atomic<size_t> reservedBytes{0};
+  std::atomic<size_t> columnPasses{0};
+};
+inline FacetBucketFanoutStats* facetBucketFanoutStatsForTests = nullptr;
+
+// Test override for the estimated child work (document visits) a parallel
+// bucket task must have. Zero uses FacetBucketBlockExecutor::TASK_WORK.
+inline std::size_t forcedFacetBucketTaskWork = 0;
+
+// Test override for the in-flight domain bytes a parallel bucket block's
+// tasks share. Zero uses FACET_BUCKET_DOMAIN_BYTES, or for a joint producer
+// fed by bucket ranges FACET_BUCKET_PARALLEL_DOMAIN_BYTES.
+inline std::size_t forcedFacetBucketParallelBytes = 0;
 
 // Test override for the per-request query-memory breaker ceiling. Zero uses
 // LuxirConfig.
@@ -108,11 +168,21 @@ inline bool disableDenseFacetStateForTests = false;
 inline bool disableAggregateSharingForTests = false;
 struct AggregateExecutionStats {
   std::atomic<size_t> followers{0}, producerStates{0}, finishedStateBytes{0}, retainedStateBytes{0};
+  // Fully covered leaves answered from metadata, counted per producer.
+  std::atomic<size_t> summaryLeaves{0};
 };
 inline AggregateExecutionStats* aggregateExecutionStatsForTests = nullptr;
+// Force the ordinary value walk for column metrics that can use metadata.
+inline bool disableColumnSummaryAggregatesForTests = false;
 // A/B toggle: inline facet metrics take the per-document calculator calls
 // instead of keyed ord batches.
 inline bool disableKeyedInlineBatchesForTests = false;
+// A/B toggle: ordinal aggregate inputs use the per-document value evaluator.
+inline bool disableOrdinalAggregateBatchesForTests = false;
+// A/B toggle: ordinal batches go straight to HLL instead of exact ordinal storage.
+inline bool disableCardinalityOrdSetsForTests = false;
+// Force forEachIntColBatch to gather its batches with the doc walk.
+inline bool disableColumnBatchWalkForTests = false;
 
 enum class InlineFacetEntryMode {
   AUTO, FORCE_DENSE, FORCE_SPARSE
@@ -156,6 +226,15 @@ inline bool forceFieldSortBestFirst = false;
 // progress checkpoints only), so the hand-off is reachable on small corpora.
 inline int64_t forceFieldSortWorkCapForTests = 0;
 
+// A/B baseline for sorting a range on the sort field straight off its column.
+// Default false means a field sort whose whole constraint is such a range
+// gathers the best leaves inside it, where that is cheaper than producing the
+// range's matches first.
+inline bool disableFieldSortRangeDomain =
+    std::getenv("LUXIR_DISABLE_FIELD_SORT_RANGE_DOMAIN") != nullptr;
+// Test-only: bypass the price of that route, never its capability.
+inline bool forceFieldSortRangeDomain = false;
+
 // A/B baseline for the seeded two-pass query-driven field-sort driver.
 // Default false means eligible query-driven field sorts fill the heap from
 // the best-bounded leaves first, then sweep the complement.
@@ -179,6 +258,12 @@ inline int32_t fieldSortSeedBudgetPerMilleForTests = []() {
 inline bool disableTopKCountComposition =
     std::getenv("LUXIR_DISABLE_TOPK_COUNT_COMPOSITION") != nullptr;
 
+// A/B baseline for bounded hit counts. The default counts a bounded total
+// with an unscored pass that stops once the total passes the limit, and ranks
+// with competitive pruning from the first page.
+inline bool disableBoundedCountSplit =
+    std::getenv("LUXIR_DISABLE_BOUNDED_COUNT_SPLIT") != nullptr;
+
 // Test/bench control (LUXIR_FACET_COUNTER). AUTO uses the selector; the rest
 // force a specific representation so the grid can compare reps head to head and
 // measure the crossover thresholds. The FORCE_* modes reuse the selector's own
@@ -192,12 +277,26 @@ enum class FacetCounterMode {
   SKINNY_GLOBAL, SKINNY_LOCAL
 };
 
-enum class StrFacetStrategy {
+// How a field facet counts a segment (LUXIR_FACET_STRATEGY): string facets,
+// and numeric facets whose segment has a term dictionary (index: match).
+enum class FieldFacetStrategy {
   AUTO, TOP_TERMS, COLUMN_DOMAIN, COLUMN_COMPLEMENT, TERM_DRIVEN
 };
 
+// How a field facet feeds its result children (LUXIR_FACET_FEED).
+// STRING_COLUMN_REPLAY binds them to the facet's column wherever they bind
+// (FacetChildExecutor): the string facets' ord column, and the numeric
+// facets' value column as well.
 enum class FacetFeedStrategy {
   AUTO, BUCKET_DOMAINS, STRING_COLUMN_REPLAY
+};
+
+// Whether a field facet page in key order walks the term dictionaries from its
+// start key (FacetKeyWalk) instead of counting the domain
+// (LUXIR_FACET_KEY_WALK=always|never). AUTO walks within the cost of the
+// ordinary count and falls back past it; ALWAYS walks without that bound.
+enum class FacetKeyWalkMode {
+  AUTO, ALWAYS, NEVER
 };
 
 // How the bucket-domain feed builds the one domain per returned bucket that it
@@ -248,24 +347,31 @@ enum class StrFacetReplayBankStrategy {
   AUTO, VECTOR, SKINNY, PACKED_HASH, WIDE_HASH
 };
 
-inline StrFacetStrategy parseStrFacetStrategyEnv() {
+inline FieldFacetStrategy parseFieldFacetStrategyEnv() {
   const char* e = std::getenv("LUXIR_FACET_STRATEGY");
   if (e != nullptr) {
     std::string_view s(e);
     if (s == "top_terms") {
-      return StrFacetStrategy::TOP_TERMS;
+      return FieldFacetStrategy::TOP_TERMS;
     }
     if (s == "column") {
-      return StrFacetStrategy::COLUMN_DOMAIN;
+      return FieldFacetStrategy::COLUMN_DOMAIN;
     }
     if (s == "complement") {
-      return StrFacetStrategy::COLUMN_COMPLEMENT;
+      return FieldFacetStrategy::COLUMN_COMPLEMENT;
     }
     if (s == "term") {
-      return StrFacetStrategy::TERM_DRIVEN;
+      return FieldFacetStrategy::TERM_DRIVEN;
     }
   }
-  return StrFacetStrategy::AUTO;
+  return FieldFacetStrategy::AUTO;
+}
+
+inline FacetKeyWalkMode parseFacetKeyWalkEnv() {
+  const char* e = std::getenv("LUXIR_FACET_KEY_WALK");
+  if (e != nullptr && std::string_view(e) == "always") return FacetKeyWalkMode::ALWAYS;
+  if (e != nullptr && std::string_view(e) == "never") return FacetKeyWalkMode::NEVER;
+  return FacetKeyWalkMode::AUTO;
 }
 
 inline FacetFeedStrategy parseFacetFeedStrategyEnv() {
@@ -376,8 +482,9 @@ inline FacetCounterMode parseFacetCounterModeEnv() {
 }
 
 inline FacetCounterMode forcedFacetCounterMode = parseFacetCounterModeEnv();
-inline StrFacetStrategy forcedStrFacetStrategy = parseStrFacetStrategyEnv();
+inline FieldFacetStrategy forcedFieldFacetStrategy = parseFieldFacetStrategyEnv();
 inline FacetFeedStrategy forcedFacetFeedStrategy = parseFacetFeedStrategyEnv();
+inline FacetKeyWalkMode forcedFacetKeyWalk = parseFacetKeyWalkEnv();
 inline FacetBucketDomainSource forcedFacetBucketDomainSource =
     parseFacetBucketDomainSourceEnv();
 inline FacetSubOpInlineMode forcedFacetSubOpInline = parseFacetSubOpInlineEnv();

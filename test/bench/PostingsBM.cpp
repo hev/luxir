@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "test/TestReadScope.h"
 #include "bench/luxir_bench.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -70,6 +71,7 @@ BM_Postings/readDocsTail                 446 ns          438 ns      1628727 doc
 // percentReadPos is the percentage of documents for which we decide to read it's positions.
 // pass 0 to just read documents or 100 to always read positions.
 static void BM_Postings(benchmark::State& state, int nTerms, int nDocs, int nPosPerDoc, int percentReadPos=100) {
+  luxir::test::TestReadScope reads;
 
   // std::cout << "BM_Postings START" << std::endl;
 

@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "luxir/index/TrieBuilder.h"
+#include "luxir/util/luxir_util.h"
 
 namespace luxir {
 
@@ -114,14 +115,14 @@ class TrieReader {
 
   static uint64_t childDelta(const char* node, uint8_t header, uint32_t pos) {
     uint32_t deltaWidth = dw(header);
-    const char* entry = entryBase(node, header) + pos * (deltaWidth + TrieBuilder::ORD_WIDTH);
+    const char* entry = entryBase(node, header) + pos * (deltaWidth + Postings::TERM_BLOCK_ORD_BYTES);
     return readLE(entry, deltaWidth);
   }
 
   static uint32_t childLo(const char* node, uint8_t header, uint32_t pos) {
     uint32_t deltaWidth = dw(header);
-    const char* entry = entryBase(node, header) + pos * (deltaWidth + TrieBuilder::ORD_WIDTH) + deltaWidth;
-    return (uint32_t)readLE(entry, TrieBuilder::ORD_WIDTH);
+    const char* entry = entryBase(node, header) + pos * (deltaWidth + Postings::TERM_BLOCK_ORD_BYTES) + deltaWidth;
+    return (uint32_t)readLE(entry, Postings::TERM_BLOCK_ORD_BYTES);
   }
 
   static Child ceilBits(const char* node, uint8_t minLabel, uint8_t b) {
@@ -253,10 +254,12 @@ public:
   TrieReader(const char* base, uint64_t rootOff, int32_t nBlocks) : base(base), rootOff(rootOff), nBlocks(nBlocks) {
     assert(base != nullptr);
     assert(nBlocks > 0);
-    assert(nBlocks <= (int32_t)TrieBuilder::MAX_BLOCKS);
+    assert(nBlocks <= (int32_t)Postings::MAX_TERM_BLOCKS);
   }
 
-  int32_t floorBlock(std::string_view target) const {
+  // Out of line so every seek shares one copy of this branch-dense walk
+  // whose layout does not depend on the caller it would be inlined into.
+  LUXIR_NOINLINE int32_t floorBlock(std::string_view target) const {
     const char* node = base + rootOff;
     uint64_t nodeFp = rootOff;
     uint8_t header = (uint8_t)node[0];

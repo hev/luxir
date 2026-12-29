@@ -16,6 +16,13 @@ public:
   explicit ChecksumMismatchError(const std::string& message) : std::runtime_error(message) {}
 };
 
+// A file could not be checked (not EIO): the file is not suspect. The message
+// names the file only; the underlying error, which names its path, is logged.
+class FileVerifyError : public std::runtime_error {
+public:
+  explicit FileVerifyError(const std::string& message) : std::runtime_error(message) {}
+};
+
 std::string checksumMismatch(const FileDescriptor& expected, const FileCheck& actual);
 
 // Holds a collection's checksum handles before any checked file is mapped.
@@ -31,14 +38,14 @@ class FileVerification {
   };
   std::vector<Item> items;
 public:
-  // All files under full, otherwise only marker-named files. Suspect files
-  // always use direct reads, including under full.
-  void open(Directory& dir, std::span<const FileDescriptor> files, bool full = true);
+  // All files under full, otherwise only files in the sorted suspects.
+  // Suspect files always use direct reads, including under full.
+  void open(Directory& dir, std::span<const FileDescriptor> files, bool full, std::span<const std::string> suspects);
   // Throws ChecksumMismatchError for corruption, runtime_error for other
   // failures to verify. Neither writes or clears markers.
   void run();
 };
 
-void verifyFiles(Directory& dir, std::span<const FileDescriptor> files, bool full = true);
+void verifyFiles(Directory& dir, std::span<const FileDescriptor> files, bool full, std::span<const std::string> suspects);
 
 }

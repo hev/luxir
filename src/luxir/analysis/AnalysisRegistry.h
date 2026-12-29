@@ -41,6 +41,7 @@ private:
   std::map<std::string, std::unique_ptr<Preset>, std::less<>> analyzers;
   bool isFrozen = false;
 
+  static std::string unicodeAnalysisVersion(std::string_view version);
   void registerBuiltins();
   void registerBuiltinCharFilters();
 
@@ -72,14 +73,19 @@ public:
   // The registered definition for a named analyzer, or nullptr. Stable for the
   // registry's lifetime.
   const api::AnalyzerDef* findAnalyzer(std::string_view name) const;
+  // The compiled named analyzer, one object per name for the registry's
+  // lifetime. Empty for an unknown name and before freeze().
+  const std::shared_ptr<const Analyzer>& compiledAnalyzer(std::string_view name) const;
+  // "unknown analyzer 'x'; valid analyzers: a, b, c"
+  std::string unknownAnalyzerMessage(std::string_view name) const;
 
   std::vector<std::string> tokenizerNames() const;
   std::vector<std::string> filterNames() const;
   std::vector<std::string> charFilterNames() const;
   std::vector<std::string> analyzerNames() const;
 
-  // Validates that every named analyzer's components resolve (throws
-  // std::invalid_argument naming the analyzer), then rejects further adds.
+  // Compiles every named analyzer (throws std::invalid_argument naming an
+  // invalid analyzer), then publishes the plans and rejects further adds.
   void freeze();
   bool frozen() const { return isFrozen; }
 };

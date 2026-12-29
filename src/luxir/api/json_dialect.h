@@ -28,7 +28,8 @@
 //   backward), matching protobuf's map semantics on the binary wire.
 // - Vector is a bare number array (null when no encoding is set).
 // - Match reads accept sugar: {"<field>": <value>} - a single unknown key acts as
-//   field+val and composes with operator/min_match; combining it with an explicit
+//   field+val and composes with the option keys (operator, min_match, analyzer,
+//   case_insensitive, fuzziness and its options); combining it with an explicit
 //   "field"/"val" (or a second unknown key) is an error. A schema field literally
 //   named like a canonical key needs the canonical form. Writes are always canonical.
 // - Query reads accept a bare STRING anywhere a query object goes: it is sugar for
@@ -43,9 +44,13 @@
 //   shows the wrapper rather than the sibling sugar.
 // - FieldDef reads accept a bare STRING as type-only sugar: {"year": "int"} ==
 //   {"year": {"type": "int"}} in fields, templates, and variants. Writes stay
-//   canonical (the object form).
-// - FieldVariants and NormalizerDef flatten their presence wrappers to a plain
-//   label map and filter array. Empty containers retain presence on the wire.
+//   canonical (the object form). A type name that is not built in names a
+//   plugin field type, with an optional "params" sibling: {"type": "pair",
+//   "params": {...}} == {"plugin_type": {"name": "pair", "params": {...}}},
+//   which is what writes produce.
+// - FieldVariants, NormalizerDef and ArrStr flatten their presence wrappers to a
+//   plain label map, filter array and array of strings. Empty containers retain
+//   presence on the wire.
 // - AnalyzerComponent (an AnalyzerDef tokenizer or filter) reads accept a bare
 //   STRING as name-only sugar: "lowercase" == {"name": "lowercase"}. Unlike the
 //   other sugars, writes use the bare string whenever params is empty, so the
@@ -55,10 +60,21 @@
 //   {"name": "english"}. Writes stay canonical (the object form).
 // - SortSpec reads a bare STRING as a clause, "expr", "expr asc", or "expr desc"
 //   (the HTTP sort parameter grammar), and `field` as an alias for `expr`. A
-//   top-docs `sort` takes one clause or a list of them.
+//   top-docs `sort` takes one clause or a list of them. The object form also
+//   reads `missing` (a bare JSON value) and `mode` (a lowercase mode name).
 //   Writes stay canonical with `expr` because sort expressions are the underlying API.
-// - WeightedField reads a canonical object or a bare STRING, "name" or
-//   "name^weight". Writes stay canonical with field and optional weight.
+// - WeightedField, SimpleField and InstantField read a canonical object or a bare STRING,
+//   "name" or "name^weight". Writes stay canonical with field and optional weight.
+// - The qualifiers of SimpleQuery and InstantQuery also read as an array of
+//   names, each an entry without settings: ["title_t", "*_attr"] ==
+//   {"title_t": {}, "*_attr": {}}. Writes stay canonical (the object form).
+// - Typos reads a canonical object, true, false, or the word lengths as a list
+//   or as text: [4,8] or "4,8". Writes use true, false or the list.
+// - Relax reads a canonical object, true or false. Writes use true or false where
+//   the object would set nothing else.
+// - InstantPrefix reads a canonical object, true or false. Writes use a boolean.
+// - The popularity and recency of InstantQuery read one object or a list. Writes use the
+//   list.
 // - A Query or SearchOp arm key that names a registered plugin query type or
 //   operation (api/PluginArms.h) reads as the plugin arm: {"<name>": {...}} ==
 //   {"plugin": {"name": "<name>", "params": {...}}}, and for an operation the
@@ -69,6 +85,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -78,6 +95,7 @@
 #include "luxir/api/PluginArms.h"
 #include "luxir/api/RequestFlags.h"
 #include "luxir/api/sort_clause.h"
+#include "luxir/api/typo_lengths.h"
 #include "luxir/api/weighted_field.h"
 
 // NOTE: relies on luxir_types_json.hpp having defined the luxir::api types and included
@@ -289,6 +307,18 @@ struct from<JSON, luxir::api::Match> {
             util::from_json<O>(value.min_match, ctx, vit, vend);
           } else if (key == "case_insensitive") {
             util::from_json<O>(value.case_insensitive, ctx, vit, vend);
+          } else if (key == "analyzer") {
+            util::from_json<O>(value.analyzer, ctx, vit, vend);
+          } else if (key == "fuzziness") {
+            util::from_json<O>(value.fuzziness, ctx, vit, vend);
+          } else if (key == "prefix_length") {
+            util::from_json<O>(value.prefix_length, ctx, vit, vend);
+          } else if (key == "max_expansions") {
+            util::from_json<O>(value.max_expansions, ctx, vit, vend);
+          } else if (key == "transpositions") {
+            util::from_json<O>(value.transpositions, ctx, vit, vend);
+          } else if (key == "fuzzy_rewrite") {
+            util::from_json<O>(value.fuzzy_rewrite, ctx, vit, vend);
           } else {
             // Sugar: one unknown key acts as field+val. Transfer its arena
             // storage so the next option key cannot overwrite the field name.
@@ -348,6 +378,10 @@ struct from<JSON, luxir::api::Domain> {
                 value.query, ctx, vit, vend);
           } else if (key == "apply_parent_filters") {
             util::from_json<O>(value.apply_parent_filters, ctx, vit, vend);
+          } else if (key == "replay") {
+            util::from_json<O>(value.replay, ctx, vit, vend);
+          } else if (key == "to") {
+            util::from_json<O>(value.to, ctx, vit, vend);
           } else if (key == "filter") {
             decltype(auto) filters =
                 ::hpp_proto::detail::as_modifiable(ctx, value.filter);
@@ -620,7 +654,7 @@ void readPluginArm(std::string_view name, std::string_view &nameOut,
 }
 
 // ----- SearchOp: canonical one-arm object plus optional domain, or ExprOp sugar -----
-static_assert(std::variant_size_v<decltype(luxir::api::SearchOp::kind)> == 8,
+static_assert(std::variant_size_v<decltype(luxir::api::SearchOp::kind)> == 9,
               "SearchOp gained an arm: update its hand-written JSON arm dispatch and sugar");
 template <>
 struct from<JSON, luxir::api::SearchOp> {
@@ -675,6 +709,8 @@ struct from<JSON, luxir::api::SearchOp> {
             arm(std::in_place_type<api::RangeFacet>);
           } else if (key == "query_facet") {
             arm(std::in_place_type<api::QueryFacet>);
+          } else if (key == "composite_facet") {
+            arm(std::in_place_type<api::CompositeFacet>);
           } else if (key == "expr_op") {
             arm(std::in_place_type<api::ExprOp>);
           } else if (key == "plugin") {
@@ -692,11 +728,11 @@ struct from<JSON, luxir::api::SearchOp> {
   }
 };
 
-// ----- WeightedField: canonical object, or name/name^weight string sugar -----
-template <>
-struct from<JSON, luxir::api::WeightedField> {
+// ----- WeightedField, SimpleField, InstantField: canonical object, or name/name^weight string sugar -----
+template <class Field>
+struct ReadWeightedField {
   template <auto Opts>
-  static void op(luxir::api::WeightedField& value,
+  static void op(Field& value,
                  hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
     if constexpr (!check_ws_handled(Opts)) {
       if (skip_ws<Opts>(ctx, it, end)) return;
@@ -722,14 +758,43 @@ struct from<JSON, luxir::api::WeightedField> {
           } else if (key == "weight") {
             util::from_json<V>(value.weight, ctx, vit, vend);
           } else {
+            if constexpr (requires { value.prefix; }) {
+              if (key == "prefix") {
+                util::from_json<V>(value.prefix, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
+            if constexpr (requires { value.proximity; }) {
+              if (key == "proximity") {
+                util::from_json<V>(value.proximity, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
+            if constexpr (requires { value.typos; }) {
+              if (key == "typos") {
+                util::from_json<V>(value.typos, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
+            if constexpr (requires { value.spacing; }) {
+              if (key == "spacing") {
+                util::from_json<V>(value.spacing, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
             ctx.error = error_code::unknown_key;
-            return true;
           }
           return bool(ctx.error);
         },
         [](auto&, auto&) {});
   }
 };
+template <>
+struct from<JSON, luxir::api::WeightedField> : ReadWeightedField<luxir::api::WeightedField> {};
+template <>
+struct from<JSON, luxir::api::SimpleField> : ReadWeightedField<luxir::api::SimpleField> {};
+template <>
+struct from<JSON, luxir::api::InstantField> : ReadWeightedField<luxir::api::InstantField> {};
 
 // ----- SortSpec: a bare string is one clause ("expr", "expr asc", "expr desc");
 // in the object form `field` is a bare-column alias for `expr` -----
@@ -773,6 +838,11 @@ struct from<JSON, luxir::api::SortSpec> {
             glz::util::parse_repeated<V>(true, vars, ctx, vit, vend);
           } else if (key == "dir") {
             util::from_json<V>(value.dir, ctx, vit, vend);
+          } else if (key == "mode") {
+            util::from_json<V>(value.mode, ctx, vit, vend);
+          } else if (key == "missing") {
+            from<JSON, ::hpp_proto::optional_indirect_view<luxir::api::Val>>::template op<V>(
+                value.missing, ctx, vit, vend);
           } else {
             ctx.error = error_code::unknown_key;
             return true;
@@ -801,6 +871,47 @@ void readSortList(auto &sort, auto &ctx, auto &it, auto &end) {
   util::from_json<O>(sort[n], ctx, it, end);
 }
 
+// ----- SimpleQuery.qualifiers: also a list of names, entries without settings -----
+template <>
+struct from<JSON, ::hpp_proto::optional_ref<
+    luxir::api::map_view<std::string_view, luxir::api::Qualifier>, std::monostate{}>> {
+  template <auto Opts>
+  static void op(auto &&value, hpp_proto::concepts::is_non_owning_context auto &ctx, auto &it, auto &end) {
+    if (util::parse_null<Opts>(value, ctx, it, end)) return;
+    static constexpr auto O = ws_handled<Opts>();
+    decltype(auto) entries = ::hpp_proto::detail::as_modifiable(ctx, *value);
+    if ((char)*it != '[') {
+      util::parse_repeated<O>(true, entries, ctx, it, end);
+      return;
+    }
+    std::span<const std::string_view> listed;
+    decltype(auto) names = ::hpp_proto::detail::as_modifiable(ctx, listed);
+    util::parse_repeated<O>(false, names, ctx, it, end);
+    std::size_t at = entries.size();
+    entries.resize(at + names.size());
+    for (std::string_view name : names) entries[at++].first = name;
+  }
+};
+
+// ----- InstantQuery popularity and recency: one object or a list -----
+template <class T>
+  requires (std::is_same_v<T, luxir::api::Popularity> || std::is_same_v<T, luxir::api::Recency>)
+struct from<JSON, ::hpp_proto::optional_ref<std::span<const T>, std::monostate{}>> {
+  template <auto Opts>
+  static void op(auto &&value, hpp_proto::concepts::is_non_owning_context auto &ctx, auto &it, auto &end) {
+    if (util::parse_null<Opts>(value, ctx, it, end)) return;
+    static constexpr auto O = ws_handled<Opts>();
+    decltype(auto) entries = ::hpp_proto::detail::as_modifiable(ctx, *value);
+    if ((char)*it == '[') {
+      util::parse_repeated<O>(false, entries, ctx, it, end);
+      return;
+    }
+    std::size_t at = entries.size();
+    entries.resize(at + 1);
+    util::from_json<O>(entries[at], ctx, it, end);
+  }
+};
+
 template <>
 struct from<JSON, luxir::api::FieldVariants> {
   template <auto Opts>
@@ -818,6 +929,22 @@ struct to<JSON, luxir::api::FieldVariants> {
   }
 };
 template <>
+struct from<JSON, luxir::api::ArrStr> {
+  template <auto Opts>
+  static void op(luxir::api::ArrStr &value,
+                 hpp_proto::concepts::is_non_owning_context auto &ctx, auto &it, auto &end) {
+    decltype(auto) strings = ::hpp_proto::detail::as_modifiable(ctx, value.v);
+    glz::util::parse_repeated<Opts>(false, strings, ctx, it, end);
+  }
+};
+template <>
+struct to<JSON, luxir::api::ArrStr> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::ArrStr &value, Args &&...args) noexcept {
+    serialize<JSON>::template op<Opts>(value.v, std::forward<Args>(args)...);
+  }
+};
+template <>
 struct from<JSON, luxir::api::NormalizerDef> {
   template <auto Opts>
   static void op(luxir::api::NormalizerDef &value,
@@ -831,6 +958,315 @@ struct to<JSON, luxir::api::NormalizerDef> {
   template <auto Opts, class... Args>
   static void op(const luxir::api::NormalizerDef &value, Args &&...args) noexcept {
     serialize<JSON>::template op<Opts>(value.filters, std::forward<Args>(args)...);
+  }
+};
+
+// Reads a setting that has `off`: true, false, or the canonical object, of which
+// `member(key, it, end)` reads another key and is false for an unknown one. False if
+// it is something else.
+template <auto Opts, class Setting>
+bool readSwitch(Setting& value, auto& ctx, auto& it, auto& end, auto&& member) {
+  value = {};
+  if (*it == 't' || *it == 'f') {
+    bool enabled = false;
+    util::from_json<Opts>(enabled, ctx, it, end);
+    value.off = !enabled;
+    return true;
+  }
+  if (*it != '{') return false;
+  static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+  std::string_view key;
+  decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+  util::scan_object_fields<Opts, true>(
+      ctx, it, end, keyTarget, [](auto&, auto&) {},
+      [&](auto& vit, auto& vend) {
+        if (key == "off") {
+          util::from_json<V>(value.off, ctx, vit, vend);
+        } else if (!member(key, vit, vend)) {
+          ctx.error = error_code::unknown_key;
+          return true;
+        }
+        return bool(ctx.error);
+      },
+      [](auto&, auto&) {});
+  return true;
+}
+
+// Typos: canonical object, or true, false, [4,8] or "4,8".
+template <>
+struct from<JSON, luxir::api::Typos> {
+  template <auto Opts>
+  static void op(luxir::api::Typos& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    bool isSwitch = readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
+      static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+      if (key == "lengths") {
+        decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths.emplace().v);
+        util::parse_repeated<V>(false, lengths, ctx, vit, vend);
+      } else if (key == "no_edits") {
+        decltype(auto) edits = ::hpp_proto::detail::as_modifiable(ctx, value.no_edits.emplace().v);
+        if (*vit == '"') {
+          edits.resize(1);
+          util::from_json<V>(edits[0], ctx, vit, vend);
+        } else {
+          util::parse_repeated<V>(false, edits, ctx, vit, vend);
+        }
+      } else if (key == "no_edit_words") {
+        decltype(auto) words = ::hpp_proto::detail::as_modifiable(ctx, value.no_edit_words.emplace().v);
+        util::parse_repeated<V>(false, words, ctx, vit, vend);
+      } else {
+        return false;
+      }
+      return true;
+    });
+    if (isSwitch) return;
+    decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths.emplace().v);
+    bool read = true;
+    if (*it == '"') {
+      std::string_view text;
+      util::from_json<O>(text, ctx, it, end);
+      read = luxir::api::splitTypoLengths(text, lengths);
+    } else {
+      util::parse_repeated<O>(false, lengths, ctx, it, end);
+    }
+    // A root value may finish with the successful end_reached marker.
+    if (bool(ctx.error) && ctx.error != error_code::end_reached) return;
+    if (!read || value.lengths->v.empty()) ctx.error = error_code::syntax_error;
+  }
+};
+template <>
+struct to<JSON, luxir::api::Typos> {
+  template <auto Opts, class B>
+  static void op(const luxir::api::Typos& value, is_context auto& ctx, B& b, auto& ix) {
+    if (!value.no_edits && !value.no_edit_words) {
+      if (!value.lengths) {
+        serialize<JSON>::template op<Opts>(!value.off, ctx, b, ix);
+        return;
+      }
+      if (!value.off && !value.lengths->v.empty()) {
+        serialize<JSON>::template op<Opts>(value.lengths->v, ctx, b, ix);
+        return;
+      }
+    }
+    char next = '{';
+    auto emit = [&](std::string_view key, const auto& member) {
+      dump(next, b, ix);
+      next = ',';
+      serialize<JSON>::template op<Opts>(key, ctx, b, ix);
+      dump<':'>(b, ix);
+      serialize<JSON>::template op<Opts>(member, ctx, b, ix);
+    };
+    if (value.off) emit("off", true);
+    if (value.lengths) emit("lengths", value.lengths->v);
+    if (value.no_edits) emit("no_edits", value.no_edits->v);
+    if (value.no_edit_words) emit("no_edit_words", value.no_edit_words->v);
+    dump<'}'>(b, ix);
+  }
+};
+
+template <>
+struct from<JSON, luxir::api::InstantPrefix> {
+  template <auto Opts>
+  static void op(luxir::api::InstantPrefix& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    if (!readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
+      if (key != "typos") return false;
+      static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+      using Mode = luxir::api::InstantPrefix::CaretTypos;
+      if (*vit == 't' || *vit == 'f') {
+        bool enabled = false;
+        util::from_json<V>(enabled, ctx, vit, vend);
+        value.typos = enabled ? Mode::ALL : Mode::NONE;
+      } else if (*vit == '"') {
+        std::string_view mode;
+        util::from_json<V>(mode, ctx, vit, vend);
+        if (mode == "whole") value.typos = Mode::WHOLE;
+        else ctx.error = error_code::syntax_error;
+      } else {
+        ctx.error = error_code::syntax_error;
+      }
+      if (bool(ctx.error)) ctx.custom_error_message = "Write prefix.typos as true, \"whole\", or false.";
+      return true;
+    })) {
+      ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "Write prefix as true, false, or an object with typos.";
+    }
+  }
+};
+template <>
+struct to<JSON, luxir::api::InstantPrefix> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::InstantPrefix& value, Args&&... args) noexcept {
+    using Mode = luxir::api::InstantPrefix::CaretTypos;
+    auto emit = [&](const auto& mode) {
+      if (value.off) {
+        serialize<JSON>::template op<Opts>(glz::obj{"off", true, "typos", mode}, std::forward<Args>(args)...);
+      } else {
+        serialize<JSON>::template op<Opts>(glz::obj{"typos", mode}, std::forward<Args>(args)...);
+      }
+    };
+    if (!value.typos) serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
+    else if (*value.typos == Mode::WHOLE) emit(std::string_view("whole"));
+    else emit(*value.typos == Mode::ALL);
+  }
+};
+
+template <class Settings>
+struct ReadProximity {
+  template <auto Opts>
+  static void op(Settings& value, hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+    if (!readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
+      if (key == "start") util::from_json<V>(value.start, ctx, vit, vend);
+      else if (key == "whole") util::from_json<V>(value.whole, ctx, vit, vend);
+      else if constexpr (requires { value.weight; }) {
+        if (key != "weight") return false;
+        util::from_json<V>(value.weight, ctx, vit, vend);
+      } else {
+        if (key == "factor") util::from_json<V>(value.factor, ctx, vit, vend);
+        else if (key == "completions") util::from_json<V>(value.completions, ctx, vit, vend);
+        else return false;
+      }
+      return true;
+    })) ctx.error = error_code::syntax_error;
+  }
+};
+template <> struct from<JSON, luxir::api::Proximity> : ReadProximity<luxir::api::Proximity> {};
+template <> struct from<JSON, luxir::api::FieldProximity> : ReadProximity<luxir::api::FieldProximity> {};
+
+template <>
+struct from<JSON, luxir::api::InstantFactors> {
+  template <auto Opts>
+  static void op(luxir::api::InstantFactors& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+    std::string_view key;
+    decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+    util::scan_object_fields<Opts, true>(
+        ctx, it, end, keyTarget, [](auto&, auto&) {},
+        [&](auto& vit, auto& vend) {
+          if (key == "typos") util::from_json<V>(value.typos, ctx, vit, vend);
+          else if (key == "spacing") util::from_json<V>(value.spacing, ctx, vit, vend);
+          else if (key == "missing") util::from_json<V>(value.missing, ctx, vit, vend);
+          else if (key == "whole_word") util::from_json<V>(value.whole_word, ctx, vit, vend);
+          else {
+            ctx.error = error_code::unknown_key;
+            ctx.custom_error_message = "Use typos, spacing, missing, or whole_word in factors.";
+          }
+          return bool(ctx.error);
+        }, [](auto&, auto&) {});
+  }
+};
+
+template <>
+struct from<JSON, luxir::api::RelaxThreshold> {
+  template <auto Opts>
+  static void op(luxir::api::RelaxThreshold& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    if (*it == '"') {
+      std::string_view text;
+      util::from_json<O>(text, ctx, it, end);
+      if (text == "always") value.kind = true;
+      else ctx.error = error_code::syntax_error;
+    } else {
+      util::from_json<O>(value.kind.emplace<int64_t>(), ctx, it, end);
+    }
+    if (bool(ctx.error) && ctx.error != error_code::end_reached) {
+      ctx.custom_error_message = "Use a nonnegative result count or \"always\".";
+    }
+  }
+};
+template <>
+struct to<JSON, luxir::api::RelaxThreshold> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::RelaxThreshold& value, Args&&... args) noexcept {
+    if (auto* count = std::get_if<int64_t>(&value.kind)) {
+      serialize<JSON>::template op<Opts>(*count, std::forward<Args>(args)...);
+    } else {
+      serialize<JSON>::template op<Opts>(std::string_view("always"), std::forward<Args>(args)...);
+    }
+  }
+};
+
+// Relax: canonical object, true or false.
+template <>
+struct from<JSON, luxir::api::Relax> {
+  template <auto Opts>
+  static void op(luxir::api::Relax& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    bool isSwitch = readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
+      static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+      if (key == "typos_below") util::from_json<V>(value.typos_below, ctx, vit, vend);
+      else if (key == "missing_below") util::from_json<V>(value.missing_below, ctx, vit, vend);
+      else if (key == "max_missing") util::from_json<V>(value.max_missing, ctx, vit, vend);
+      else if (key == "drop") {
+        using Drop = luxir::api::Relax::Drop;
+        std::string_view text;
+        util::from_json<V>(text, ctx, vit, vend);
+        if (text == "any") value.drop = Drop::ANY;
+        else if (text == "last") value.drop = Drop::LAST;
+        else if (text == "first") value.drop = Drop::FIRST;
+        else {
+          ctx.error = error_code::syntax_error;
+          ctx.custom_error_message = "Write relax.drop as \"any\", \"last\", or \"first\".";
+        }
+      } else {
+        ctx.custom_error_message = "Use typos_below, missing_below, max_missing, or drop in relax.";
+        return false;
+      }
+      return true;
+    });
+    if (!isSwitch) {
+      ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "Write relax as true, false, or an object with relaxation settings.";
+    }
+  }
+};
+template <>
+struct to<JSON, luxir::api::Relax> {
+  template <auto Opts, class B>
+  static void op(const luxir::api::Relax& value, is_context auto& ctx, B& b, auto& ix) {
+    if (!value.typos_below && !value.missing_below && !value.max_missing && !value.drop) {
+      serialize<JSON>::template op<Opts>(!value.off, ctx, b, ix);
+      return;
+    }
+    char next = '{';
+    auto emit = [&](std::string_view key, const auto& member) {
+      dump(next, b, ix);
+      next = ',';
+      serialize<JSON>::template op<Opts>(key, ctx, b, ix);
+      dump<':'>(b, ix);
+      serialize<JSON>::template op<Opts>(member, ctx, b, ix);
+    };
+    if (value.off) emit("off", true);
+    if (value.typos_below) emit("typos_below", *value.typos_below);
+    if (value.missing_below) emit("missing_below", *value.missing_below);
+    if (value.max_missing) emit("max_missing", *value.max_missing);
+    if (value.drop) {
+      using Drop = luxir::api::Relax::Drop;
+      emit("drop", std::string_view(*value.drop == Drop::LAST ? "last" : *value.drop == Drop::FIRST ? "first" : "any"));
+    }
+    dump<'}'>(b, ix);
   }
 };
 
@@ -876,8 +1312,40 @@ struct to<JSON, luxir::api::FieldDef::MultiMode> {
 };
 
 // ----- FieldDef: canonical object, or a bare string (type-only sugar) -----
+// A type name that is not a built-in type names a plugin field type:
+// {"type": "pair", "params": {...}} == {"plugin_type": {"name": "pair", "params": {...}}}.
 template <>
 struct from<JSON, luxir::api::FieldDef> {
+  // A type value: a built-in name (or enum number) into type, else a
+  // [a-z0-9_]+ name into plugin_type. Built-in names are whatever the enum
+  // reads, so none can be taken for a plugin type. Returns whether it named
+  // a plugin type.
+  template <auto Opts>
+  static bool readType(luxir::api::FieldDef &value, auto &ctx, auto &it, auto &end) {
+    if ((char)*it != '"') {
+      util::from_json<Opts>(value.type, ctx, it, end);
+      return false;
+    }
+    auto start = it;
+    util::from_json<Opts>(value.type, ctx, it, end);
+    if (ctx.error != error_code::unexpected_enum) return false;
+    ctx.error = error_code::none;
+    value.type.reset();
+    it = start;
+    std::string_view name;
+    util::from_json<Opts>(name, ctx, it, end);
+    if (bool(ctx.error)) return false;
+    bool pluginName = !name.empty() && std::ranges::all_of(name, [](char c) {
+      return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    });
+    if (!pluginName) {
+      ctx.error = error_code::unexpected_enum;
+      return false;
+    }
+    value.plugin_type.emplace().name = name;
+    return true;
+  }
+
   template <auto Opts>
   static void op(luxir::api::FieldDef &value, hpp_proto::concepts::is_non_owning_context auto &ctx,
                  auto &it, auto &end) {
@@ -888,23 +1356,44 @@ struct from<JSON, luxir::api::FieldDef> {
     }
     static constexpr auto O = ws_handled<Opts>();
     if ((char)*it == '"') {
-      util::from_json<O>(value.type.emplace(), ctx, it, end);
+      readType<O>(value, ctx, it, end);
       return;
     }
     static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
     std::string_view key;
     decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+    // "type": "<plugin name>" and "params" may come in either order, and
+    // neither combines with "plugin_type".
+    bool pluginTypeKey = false, paramsKey = false, typedPlugin = false;
+    decltype(luxir::api::AnalyzerComponent::params) params;
     util::scan_object_fields<O, true>(
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
           if (key == "parent") {
             util::from_json<V>(value.parent, ctx, vit, vend);
           } else if (key == "type") {
-            util::from_json<V>(value.type, ctx, vit, vend);
+            typedPlugin = readType<V>(value, ctx, vit, vend) || typedPlugin;
+          } else if (key == "plugin_type") {
+            pluginTypeKey = true;
+            util::from_json<V>(value.plugin_type, ctx, vit, vend);
+          } else if (key == "params") {
+            paramsKey = true;
+            std::string_view unnamed;
+            readPluginArm<V, std::nullptr_t>({}, unnamed, params, nullptr, ctx, vit, vend);
           } else if (key == "index") {
             util::from_json<V>(value.index, ctx, vit, vend);
           } else if (key == "long_terms") {
             util::from_json<V>(value.long_terms, ctx, vit, vend);
+          } else if (key == "index_options") {
+            util::from_json<V>(value.index_options, ctx, vit, vend);
+          } else if (key == "norms") {
+            util::from_json<V>(value.norms, ctx, vit, vend);
+          } else if (key == "offsets") {
+            util::from_json<V>(value.offsets, ctx, vit, vend);
+          } else if (key == "endpos") {
+            util::from_json<V>(value.endpos, ctx, vit, vend);
+          } else if (key == "stored_phrases") {
+            util::from_json<V>(value.stored_phrases, ctx, vit, vend);
           } else if (key == "unit") {
             util::from_json<V>(value.unit, ctx, vit, vend);
           } else if (key == "column") {
@@ -923,6 +1412,8 @@ struct from<JSON, luxir::api::FieldDef> {
             util::from_json<V>(value.normalizer, ctx, vit, vend);
           } else if (key == "stored") {
             util::from_json<V>(value.stored, ctx, vit, vend);
+          } else if (key == "stored_copy") {
+            util::from_json<V>(value.stored_copy, ctx, vit, vend);
           } else if (key == "stored_resource") {
             util::from_json<V>(value.stored_resource, ctx, vit, vend);
           } else if (key == "dims") {
@@ -935,12 +1426,28 @@ struct from<JSON, luxir::api::FieldDef> {
             util::from_json<V>(value.normalized, ctx, vit, vend);
           } else if (key == "normalize_on_write") {
             util::from_json<V>(value.normalize_on_write, ctx, vit, vend);
+          } else if (key == "scale") {
+            util::from_json<V>(value.scale, ctx, vit, vend);
+          } else if (key == "encoding") {
+            util::from_json<V>(value.encoding, ctx, vit, vend);
           } else if (key == "ann") {
             util::from_json<V>(value.ann, ctx, vit, vend);
           } else if (key == "ignore_malformed") {
             util::from_json<V>(value.ignore_malformed, ctx, vit, vend);
           } else if (key == "ignore_z_value") {
             util::from_json<V>(value.ignore_z_value, ctx, vit, vend);
+          } else if (key == "k1") {
+            util::from_json<V>(value.k1, ctx, vit, vend);
+          } else if (key == "b") {
+            util::from_json<V>(value.b, ctx, vit, vend);
+          } else if (key == "reverse_map") {
+            util::from_json<V>(value.reverse_map, ctx, vit, vend);
+          } else if (key == "depth_limit") {
+            util::from_json<V>(value.depth_limit, ctx, vit, vend);
+          } else if (key == "ignore_above") {
+            util::from_json<V>(value.ignore_above, ctx, vit, vend);
+          } else if (key == "coerce") {
+            util::from_json<V>(value.coerce, ctx, vit, vend);
           } else {
             ctx.error = error_code::unknown_key;
             return true;
@@ -948,6 +1455,19 @@ struct from<JSON, luxir::api::FieldDef> {
           return bool(ctx.error);
         },
         [](auto &, auto &) {});
+    // A top-level object ends the buffer with end_reached, which is success.
+    if (bool(ctx.error) && ctx.error != error_code::end_reached) return;
+    if (typedPlugin && pluginTypeKey) {
+      ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "a field names its plugin type with type or plugin_type, not both";
+      return;
+    }
+    if (paramsKey && !typedPlugin) {
+      ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "params belongs to a plugin field type named by type; use plugin_type.params";
+      return;
+    }
+    if (paramsKey) value.plugin_type->params = params;
   }
 };
 
@@ -1089,7 +1609,16 @@ struct from<JSON, luxir::api::Query> {
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
           // "boost" is type-directed: a JSON object is the oneof arm, while a
-          // number is the sole non-arm sibling accepted on a Query object.
+          // number wraps the arm. Clause names are independent metadata, under
+          // the canonical "name" or Elasticsearch's "_name".
+          if (key == "name" || key == "_name") {
+            if (value.name) {
+              ctx.error = error_code::unknown_key;
+              return true;
+            }
+            util::from_json<V>(value.name, ctx, vit, vend);
+            return bool(ctx.error);
+          }
           if (key == "boost") {
             auto probe = vit;
             while (probe != vend) {
@@ -1136,10 +1665,14 @@ struct from<JSON, luxir::api::Query> {
             arm(std::in_place_type<api::ExistsQuery>);
           } else if (key == "phrase") {
             arm(std::in_place_type<api::PhraseQuery>);
+          } else if (key == "match_phrase_prefix") {
+            arm(std::in_place_type<api::MatchPhrasePrefixQuery>);
           } else if (key == "knn") {
             arm(std::in_place_type<api::KnnQuery>);
           } else if (key == "constant_score") {
             arm(std::in_place_type<api::ConstantScoreQuery>);
+          } else if (key == "to_parent") {
+            arm(std::in_place_type<api::ToParentQuery>);
           } else if (key == "prefix") {
             arm(std::in_place_type<api::PrefixQuery>);
           } else if (key == "wildcard") {
@@ -1152,12 +1685,16 @@ struct from<JSON, luxir::api::Query> {
             arm(std::in_place_type<api::FuzzyQuery>);
           } else if (key == "simple_query") {
             arm(std::in_place_type<api::SimpleQuery>);
+          } else if (key == "instant_query") {
+            arm(std::in_place_type<api::InstantQuery>);
           } else if (key == "range") {
             arm(std::in_place_type<api::RangeQuery>);
           } else if (key == "geo_box") {
             arm(std::in_place_type<api::GeoBoxQuery>);
           } else if (key == "geo_distance") {
             arm(std::in_place_type<api::GeoDistanceQuery>);
+          } else if (key == "geo_polygon") {
+            arm(std::in_place_type<api::GeoPolygonQuery>);
           } else if (key == "boost") {
             arm(std::in_place_type<api::BoostQuery>);
           } else if (key == "rescore") {
@@ -1168,6 +1705,10 @@ struct from<JSON, luxir::api::Query> {
             arm(std::in_place_type<api::MultiMatchQuery>);
           } else if (key == "dis_max") {
             arm(std::in_place_type<api::DisMaxQuery>);
+          } else if (key == "sparse") {
+            arm(std::in_place_type<api::SparseQuery>);
+          } else if (key == "rank_feature") {
+            arm(std::in_place_type<api::RankFeatureQuery>);
           } else if (key == "plugin") {
             arm(std::in_place_type<api::PluginQuery>);
           } else if (api::isPluginQueryArm(key)) {
@@ -1184,6 +1725,7 @@ struct from<JSON, luxir::api::Query> {
           auto &mr = ctx.memory_resource();
           auto *child = (api::Query *)mr.allocate(sizeof(api::Query), alignof(api::Query));
           new (child) api::Query(value);
+          child->name.reset();
           api::BoostQuery wrapper;
           wrapper.query = child;
           wrapper.boost = siblingBoost;
@@ -1375,6 +1917,7 @@ struct from<JSON, luxir::api::Collapse> {
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
           if (key == "field") readFields(vit, vend);
+          else if (key == "owner") util::from_json<O>(value.owner, ctx, vit, vend);
           else if (key == "missing") util::from_json<O>(value.missing, ctx, vit, vend);
           else if (key == "get_count") util::from_json<O>(value.get_count, ctx, vit, vend);
           else if (key == "ops") {
@@ -1415,6 +1958,7 @@ struct from<JSON, luxir::api::Diversify> {
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
           if (key == "field") readFields(vit, vend);
+          else if (key == "owner") util::from_json<O>(value.owner, ctx, vit, vend);
           else if (key == "missing") util::from_json<O>(value.missing, ctx, vit, vend);
           else if (key == "max_per_key") util::from_json<O>(value.max_per_key, ctx, vit, vend);
           else { ctx.error = error_code::unknown_key; return true; }
@@ -1422,6 +1966,20 @@ struct from<JSON, luxir::api::Diversify> {
         }, [](auto &, auto &) {});
   }
 };
+
+// Registered decorators share the canonical decorate map on the wire.
+template <auto Opts>
+void readDecorator(std::string_view key, auto& entries, auto& ctx, auto& it, auto& end) {
+  namespace api = luxir::api;
+  auto* val = new (ctx.memory_resource().allocate(sizeof(api::Val), alignof(api::Val))) api::Val();
+  util::from_json<Opts>(*val, ctx, it, end);
+  char* name = (char*)ctx.memory_resource().allocate(key.size(), alignof(char));
+  std::memcpy(name, key.data(), key.size());
+  decltype(auto) target = ::hpp_proto::detail::as_modifiable(ctx, entries);
+  size_t n = target.size();
+  target.resize(n + 1);
+  target[n] = {std::string_view(name, key.size()), ::hpp_proto::indirect_view<api::Val>(val)};
+}
 
 template <>
 struct from<JSON, luxir::api::TopDocs> {
@@ -1449,6 +2007,10 @@ struct from<JSON, luxir::api::TopDocs> {
             util::from_json<O>(value.count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(value.get_scores, ctx, vit, vend);
+          } else if (key == "highlight") {
+            util::from_json<O>(value.highlight, ctx, vit, vend);
+          } else if (key == "matched_queries") {
+            util::from_json<O>(value.matched_queries, ctx, vit, vend);
           } else if (key == "min_score") {
             util::from_json<O>(value.min_score, ctx, vit, vend);
           } else if (key == "fields") {
@@ -1465,9 +2027,17 @@ struct from<JSON, luxir::api::TopDocs> {
             util::from_json<O>(value.batch_size, ctx, vit, vend);
           } else if (key == "document_format") {
             util::from_json<O>(value.document_format, ctx, vit, vend);
+          } else if (key == "row_ops") {
+            decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, value.row_ops);
+            glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
           } else if (key == "ops") {
             decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, value.ops);
             glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
+          } else if (key == "decorate") {
+            decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, value.decorate);
+            glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);
+          } else if (luxir::api::isPluginDecoratorArm(key)) {
+            readDecorator<O>(key, value.decorate, ctx, vit, vend);
           } else {
             ctx.error = error_code::unknown_key;
             return true;
@@ -1504,6 +2074,12 @@ struct from<JSON, luxir::api::Fusion> {
             util::from_json<O>(value.count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(value.get_scores, ctx, vit, vend);
+          } else if (key == "highlight") {
+            util::from_json<O>(value.highlight, ctx, vit, vend);
+          } else if (key == "matched_queries") {
+            util::from_json<O>(value.matched_queries, ctx, vit, vend);
+          } else if (key == "explain_sources") {
+            util::from_json<O>(value.explain_sources, ctx, vit, vend);
           } else if (key == "fields") {
             decltype(auto) fields = ::hpp_proto::detail::as_modifiable(ctx, value.fields);
             glz::util::parse_repeated<O>(false, fields, ctx, vit, vend);
@@ -1511,6 +2087,9 @@ struct from<JSON, luxir::api::Fusion> {
             util::from_json<O>(value.batch_size, ctx, vit, vend);
           } else if (key == "document_format") {
             util::from_json<O>(value.document_format, ctx, vit, vend);
+          } else if (key == "row_ops") {
+            decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, value.row_ops);
+            glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
           } else if (key == "ops") {
             decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, value.ops);
             glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
@@ -1534,6 +2113,11 @@ struct from<JSON, luxir::api::Fusion> {
               util::from_json<O>(value.method.template emplace<luxir::api::LinearFusion>(),
                                  ctx, vit, vend);
             }
+          } else if (key == "decorate") {
+            decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, value.decorate);
+            glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);
+          } else if (luxir::api::isPluginDecoratorArm(key)) {
+            readDecorator<O>(key, value.decorate, ctx, vit, vend);
           } else {
             ctx.error = error_code::unknown_key;
             return true;
@@ -1766,8 +2350,24 @@ struct from<JSON, luxir::api::SearchRequest> {
             util::from_json<O>(shorthand().count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(shorthand().get_scores, ctx, vit, vend);
+          } else if (key == "highlight") {
+            auto& topDocs = shorthand();
+            topDocs.highlight.reset();
+            util::from_json<O>(topDocs.highlight, ctx, vit, vend);
+          } else if (key == "matched_queries") {
+            auto &topDocs = shorthand();
+            topDocs.matched_queries.reset();
+            util::from_json<O>(topDocs.matched_queries, ctx, vit, vend);
           } else if (key == "min_score") {
             util::from_json<O>(shorthand().min_score, ctx, vit, vend);
+          } else if (key == "row_ops") {
+            decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, shorthand().row_ops);
+            glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
+          } else if (key == "decorate") {
+            decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, shorthand().decorate);
+            glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);
+          } else if (luxir::api::isPluginDecoratorArm(key)) {
+            readDecorator<O>(key, shorthand().decorate, ctx, vit, vend);
           } else {
             ctx.error = error_code::unknown_key;
             return true;

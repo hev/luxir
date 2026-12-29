@@ -2,60 +2,62 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/QueryPrep.h"
+#include "luxir/search/Collector.h"
 
 namespace luxir::QueryPrep {
 
-DomainHandle materializeEffectiveFilter(const PreparedSource& source, IndexReader& reader,
-                                        IndexReader::Segment& segment, DocSet* domain,
-                                        FilterCache::Probe probe) {
-  auto& weight = *source.weight;
-  auto* prepared = source.prepared.get();
-  auto* use = source.cacheUse;
-  if (source.domainDependence != PreparedDomainDependence::QUERY_CANONICAL && use != nullptr &&
-      use->scope() != FilterKeyScope::READER_STABLE) {
-    use = nullptr;
+int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
+                     DocSet* domain, int32_t maxDoc) {
+  if (supplier == nullptr) {
+    skipCount(SkipStats::scalarCountConstants);
+    return 0;
   }
-  if (use == nullptr) {
-    return DomainHandle(materialize(weight, prepared, segment, domain));
-  }
+  return countSegment(pool, *supplier, supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {}), domain, maxDoc);
+}
 
-  if (use->scope() == FilterKeyScope::READER_STABLE) {
-    if (auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(prepared)) {
-      [[maybe_unused]] DocSet* canonical =
-          segment.liveDocs() == nullptr ? nullptr : &segment.liveDocs()->docset();
-      assert(domain == nullptr || domain == canonical);
-      return DomainHandle::borrowed(cached->docSet(segment));
+int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
+                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder) {
+  if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) {
+    if (plan.hasConstantCount()) {
+      if (domain == nullptr && builder == nullptr) {
+        skipCount(SkipStats::scalarCountConstants);
+        return plan.constantCount;
+      }
+    } else if (auto* bulk = supplier.buildBulk(pool, plan)) {
+      skipCount(SkipStats::scalarCountWindows);
+      return countMatchesWindowed(bulk, domain, builder, maxDoc);
     }
-    return DomainHandle(materialize(weight, prepared, segment, domain));
+  } else {
+    supplier.recordBulkPlanCommitment(Query::ExecutionUse::COUNT_WINDOWS, {}, plan);
   }
+  skipCount(SkipStats::scalarCountPulls);
+  auto demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
+  auto* pull = supplier.resolve(pool, supplier.makePlanContext(demand));
+  auto* scorer = pull->build(pool);
+  if (scorer == nullptr) return 0;
+  if (builder == nullptr) return countMatchesInRange(scorer, domain, 0, maxDoc);
+  visitMatchesInRange(scorer, domain, 0, maxDoc, [&](int32_t doc) {
+    builder->add(doc);
+    return true;
+  });
+  return builder->card();
+}
 
-  if (probe.kind() == FilterCache::Probe::Kind::HIT) {
-    return use->effectiveDomain((size_t)segment.ord, reader, domain);
-  } else if (probe.kind() == FilterCache::Probe::Kind::BUILD) {
+DocSet* populateRawFilter(Query::Weight& weight, Query::Weight::PreparedWeight* prepared,
+                          IndexReader::Segment& segment, FilterCache::Use& use,
+                          FilterCache::Probe& probe) {
+  using Kind = FilterCache::Probe::Kind;
+  assert(probe.kind() != Kind::HIT);
+
+  size_t ord = (size_t)segment.ord;
+  if (probe.kind() == Kind::BUILD) {
     auto buildStart = std::chrono::steady_clock::now();
     auto raw = materializeRawFilter(weight, prepared, segment);
-    uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
-    use->publishRawByproduct((size_t)segment.ord, probe, std::move(raw), buildCostMicros);
-  } else {
-    // A non-folded raw materialization is free by-product population. A
-    // domain-composed set must never enter the raw cache.
-    if (domain == nullptr && use->wasAdmitted() && !weight.needsScores() && !weight.allowsPruning()) {
-      auto buildStart = std::chrono::steady_clock::now();
-      auto raw = materializeRawFilter(weight, prepared, segment);
-      uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
-      use->offerRaw((size_t)segment.ord, std::move(raw), buildCostMicros);
-      DocSet* docs = use->effectiveDocSet((size_t)segment.ord, reader);
-      return DomainHandle::borrowed(docs);
-    }
-    if (!disableFilterOwnForTests && !weight.needsScores() && !weight.allowsPruning()) {
-      auto raw = materializeRawFilter(weight, prepared, segment);
-      use->adoptOwnedRaw((size_t)segment.ord, probe, std::move(raw));
-      return use->effectiveDomain((size_t)segment.ord, reader, domain);
-    }
-    return DomainHandle(materialize(weight, prepared, segment, domain));
+    use.publishRawByproduct(ord, probe, std::move(raw), elapsedBuildNanos(buildStart));
+    return use.rawDocSet(ord);
   }
 
-  return use->effectiveDomain((size_t)segment.ord, reader, domain);
+  return use.adoptOwnedRaw(ord, probe, materializeRawFilter(weight, prepared, segment));
 }
 
 }  // namespace luxir::QueryPrep

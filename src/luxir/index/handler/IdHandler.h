@@ -31,27 +31,18 @@ class IdHandler final : public Inverter::IndexHandler {
   std::vector<UndoEntry> undoLog_;
 
 public:
-  IdHandler(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType)
-    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType),
-      idPool(std::make_unique<MemPool>(&indexingArena())), ids(*idPool, 4) {}
+  IdHandler(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
+    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType, space),
+      idPool(std::make_unique<MemPool>(&indexingArena())), ids(*idPool, 4) {
+    if (space != SpaceOrdinal::ROOT) throw std::invalid_argument("id handler requires the root space");
+  }
 
   void index(Inverter& inverter, const IndexVal& val) override {
-    if (auto s = std::get_if<std::string_view>(&val.kind)) {
-      indexId(inverter, *s);
-      return;
-    }
-    if (auto b = std::get_if<::hpp_proto::bytes_view>(&val.kind)) {
-      indexId(inverter, std::string_view((const char*)b->data(), b->size()));
-      return;
-    }
-    // TODO: Missing/null id value is silently ignored - same as other fields.
-    // Validation should happen at a higher level?
-    if (coerce::isNull(val)) return;
-    // Numeric ids index their canonical rendering, so {"id": 123} and
-    // {"id": "123"} are the same document (a numeric JSON id used to index
-    // NOTHING, leaving the doc without an id and thus not overwritable).
+    // A null or empty id indexes nothing. Whether a document may lack an id, or gets a
+    // generated one, is the collection's id_mode, applied by the update path
+    // (ProtoUpdateMessage) before and after the document's fields are indexed.
     char buf[coerce::TEXT_BUF_SIZE];
-    indexId(inverter, fieldType->coerceTerm(val, std::string_view(fieldName), buf));
+    if (auto id = coerce::idText(val, buf)) indexId(inverter, *id);
   }
 
   void index(Inverter& inverter, std::string_view val) override {
@@ -157,14 +148,14 @@ public:
       PostingsWriter& postingsWriter = inverter.getPostingsWriter();
       auto guard = MemPool::threadLocalPoolGuard();
       TextWriter textWriter(postingsWriter);
-      PostingsWriter::IndexFieldInfo& fieldInfo = postingsWriter.addField(fieldName);
-      fieldInfo.type = fieldType->persistedType();
-      fieldInfo.flags = fieldType->segmentFlags();
-      fieldInfo.typeFlags = fieldType->segmentTypeFlags();
-      OrdCollector ords(guard.pool(), inverter.getMaxDoc());
+      PostingsWriter::IndexFieldInfo& fieldInfo = postingsWriter.addField(space, fieldName);
+      fieldInfo.header.type = fieldType->type();
+      fieldInfo.header.flags = fieldType->segmentFlags();
+      fieldInfo.header.typeParameters = fieldType->segmentTypeParameters();
+      OrdCollector ords(guard.pool(), inverter.getPostingsWriter().getMaxDoc(space));
       inverter.noteFlushWorkspace(ords.slotBytes());
 
-      textWriter.startField(&fieldInfo);
+      textWriter.startField(space, fieldInfo);
       for (int32_t i = 0; i < count; i++) {
         auto term = terms[i];
         if (term.val().docId < 0) continue;
@@ -174,9 +165,11 @@ public:
         ords.add(term.val().docId, (uint32_t)ord);
         textWriter.endTerm(term);
       }
-      textWriter.endField();
-      OrdColWriter ordsWriter(guard.pool(), inverter.postingsWriter, fieldInfo, ords);
-      ordsWriter.finish();
+      auto written = textWriter.endField();
+      fieldInfo.setPostings(written);
+      OrdColWriter ordsWriter(guard.pool(), inverter.postingsWriter, space, fieldInfo.header.flags, ords);
+      auto column = ordsWriter.finish(written.totals.numTerms);
+      fieldInfo.setColumn(std::move(column));
     }
 
     if (!producesPacket()) {

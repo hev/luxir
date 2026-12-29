@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/reader/SegmentCore.h"
+#include "test/StorageTestUtils.h"
+#include <glaze/glaze.hpp>
 #include <gtest/gtest.h>
 #include <array>
 #include <iostream>
@@ -16,6 +20,7 @@
 #include <mutex>
 #include <memory>
 #include <latch>
+#include <format>
 
 #include <CLI/CLI.hpp>
 #include <oneapi/tbb/flow_graph.h>
@@ -24,18 +29,24 @@
 
 #include "luxir/index/IndexWriter.h"
 #include "luxir/store/CheckedDirFactory.h"
+#include "luxir/store/DelegatingDirectory.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/Uuid.h"
 #include <future>
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
+#include "test/GrpcClient.h"
+#include "luxir/server/GRPCServer.h"
+#include <grpcpp/grpcpp.h>
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 
 #define TEST_DEBUG LOG_TRACE
@@ -47,6 +58,15 @@ using namespace luxir;
 class IndexWriterTest : public LuxirTest {
 public:
   std::string field = "text_w";
+
+  // Until the guard is destroyed, a publication's reader open fails, so the
+  // snapshot is published without a reader and searches reopen it.
+  static auto failPublicationOpens() {
+    Signal::listen("indexReaderPreparing", [](void*, void*, void*) -> void* {
+      throw std::runtime_error("injected publication open failure");
+    });
+    return scope_guard([] { Signal::unlisten("indexReaderPreparing"); });
+  }
 
   void addDoc(IndexWriter& iw, bool flush = false) {
     auto* inverter = &iw.obtainInverter();
@@ -63,8 +83,9 @@ public:
   public:
     std::function<void()> body;
     std::promise<void> completed;
+    std::atomic<int> completions = 0;
     void handle(IndexWriter& iw) override { unused(iw); if (body) body(); }
-    void done(IndexWriter& iw) override { unused(iw); completed.set_value(); }
+    void done(IndexWriter& iw) override { unused(iw); ++completions; completed.set_value(); }
   };
 
   static bool completes(ProbeUpdate& msg, IndexWriter& iw) {
@@ -76,7 +97,7 @@ public:
 
 TEST_F(IndexWriterTest, closePreservesBorrowedInverter) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   auto& inverter = writer.obtainInverter();
   char* bytes = inverter.pool.alloc(1024);
@@ -96,7 +117,7 @@ TEST_F(IndexWriterTest, closeIsIdempotentAndRejectsNewEntryPoints) {
   };
 
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   auto heldReader = writer.snapshots.readers.getReader();
   writer.close();
@@ -178,17 +199,6 @@ bool waitForMergesCommit(IndexWriter& iw) {
   return msg.success;
 }
 
-// Polls until `done` holds, so a missed event fails the test instead of hanging it.
-template <class Done>
-bool eventually(Done done) {
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!done()) {
-    if (std::chrono::steady_clock::now() > deadline) return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return true;
-}
-
 // The graph may still complete a pass that timed out, so it keeps the message.
 void runDeletePass(IndexWriter& writer) {
   auto pass = std::make_unique<TimedCommitMessage>();
@@ -218,21 +228,25 @@ uint32_t randomForceMergeTarget(Rng& r) {
   return (uint32_t)r.rint(3) + 1;
 }
 
-bool segmentPrefixAbsent(Directory& dir, uint64_t segId) {
+bool segmentPrefixAbsent(Directory& dir, uint64_t segId, uint64_t creatorEpoch) {
   std::vector<Directory::FileInfo> files;
   dir.listFiles(files);
-  auto prefix = Postings::getIndexFileNamePrefix(segId);
+  auto prefix = Postings::getIndexFileNamePrefix(segId, creatorEpoch);
   for (const auto& file : files) {
     if (file.name.starts_with(prefix)) return false;
   }
   return true;
 }
 
-auto failFileCreation(Directory& dir, std::string filename) {
-  Signal::listen("checkedCreateFile", [&dir, filename = std::move(filename)](void* source, void* name, void*) -> void* {
-    return source == &dir && *(std::string_view*)name == filename ? source : nullptr;
+auto failFileCreation(Directory& dir, std::vector<std::string> filenames) {
+  Signal::listen("checkedCreateFile", [&dir, filenames = std::move(filenames)](void* source, void* name, void*) -> void* {
+    return source == &dir && std::ranges::contains(filenames, *(std::string_view*)name) ? source : nullptr;
   });
   return scope_guard([] { Signal::unlisten("checkedCreateFile"); });
+}
+
+auto failFileCreation(Directory& dir, std::string filename) {
+  return failFileCreation(dir, std::vector<std::string>{std::move(filename)});
 }
 
 // An uncapped budget runs no delete passes, so packets wait for a commit.
@@ -241,7 +255,7 @@ void holdDeletePasses(LuxirNode& node) { node.getIndexRamBudget().setTotalBytes(
 // Any finite budget runs passes. This one sits far above what these tests
 // reserve (nothing, when they call this), so no release is a pressure event.
 void enableDeletePasses(LuxirNode& node, IndexWriter& writer) {
-  writer.mergePolicy->setMergeFactor(1000);
+  writer.setMergeFactor(1000);
   writer.perInverterRamBytes = 1;
   node.getIndexRamBudget().setTotalBytes(1 << 30);
 }
@@ -251,7 +265,7 @@ void enableDeletePasses(LuxirNode& node, IndexWriter& writer) {
 
 TEST_F(IndexWriterTest, mergeFactorComesFromNodeConfig) {
   EXPECT_EQ(LuxirConfig{}.index.merge_factor,
-            IndexWriter::MergePolicy::DEFAULT_MERGE_FACTOR);
+            LogMergePolicy::DEFAULT_MERGE_FACTOR);
 
   LuxirConfig config;
   CLI::App app;
@@ -261,8 +275,8 @@ TEST_F(IndexWriterTest, mergeFactorComesFromNodeConfig) {
 
   LuxirNode node(config);
   luxir::test::CollectionHelper main(node);
-  EXPECT_EQ(main.getIndexWriter()->mergePolicy->mergeFactor, 1000);
-  EXPECT_EQ(node.getOrCreateCollection("other")->getShard()->getIndexWriter()->mergePolicy->mergeFactor,
+  EXPECT_EQ(main.getIndexWriter()->mergeFactor, 1000);
+  EXPECT_EQ(node.getOrCreateCollection("other")->getShard()->getIndexWriter()->mergeFactor,
             1000);
 
   LuxirConfig invalidConfig;
@@ -328,12 +342,29 @@ TEST_F(IndexWriterTest, ramBudgetsDeriveFromNodeBudget) {
 }
 
 
+TEST_F(IndexWriterTest, automaticMergesCanBeTurnedOff) {
+  test::CollectionHelper helper;
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  auto settle = [&] {
+    test::CollectionHelper::UpdateBuilder b;
+    helper.submit(b.commit(true));
+    return helper.durableSegmentCount();
+  };
+  writer->setAutomaticMerges(false);
+  writer->setMergeFactor(2);
+  for (auto id : {"1", "2", "3"}) helper.index(test::flatdoc("id", id), UpdateMessage::COMMIT);
+  EXPECT_EQ(3u, settle());
+  writer->setAutomaticMerges(true);
+  EXPECT_GT(3u, settle());
+}
+
 TEST_F(IndexWriterTest, firstCommitAfterReloadCompletes) {
   auto dir = std::make_unique<RAMDir>();
   {
-    CommitSnapshotRegistry writerSnapshots(*dir);
+    CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(*dir));
     IndexWriter writer(writerSnapshots);
-    writer.mergePolicy->setMergeFactor(2);
+    writer.setMergeFactor(2);
 
     // Models a later update that auto-flushed while an earlier commit was in
     // flight. Merge it first to ensure the merged segment preserves the source
@@ -376,7 +407,7 @@ TEST_F(IndexWriterTest, firstCommitAfterReloadCompletes) {
 
 TEST_F(IndexWriterTest, failedCommitAdmissionDoesNotLeaveSequencerHole) {
   auto dir = std::make_unique<RAMDir>();
-  CommitSnapshotRegistry snapshots(*dir);
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(*dir));
   auto writer = std::make_unique<IndexWriter>(snapshots);
   auto failed = std::make_unique<TimedCommitMessage>();
 
@@ -419,7 +450,7 @@ TEST_F(IndexWriterTest, failedCommitAdmissionDoesNotLeaveSequencerHole) {
 
 TEST_F(IndexWriterTest, simple) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   auto* inverter = &iw.obtainInverter();
   auto* fieldHandler = &inverter->getIndexHandler(field);
@@ -463,7 +494,7 @@ TEST_F(IndexWriterTest, simple) {
 // and live docs never exceed max docs.
 TEST_F(IndexWriterTest, statsConcurrentWithCommitsAndMerges) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   std::atomic_bool stop = false;
   std::atomic_uint64_t samples = 0;
@@ -510,7 +541,7 @@ TEST_F(IndexWriterTest, statsConcurrentWithCommitsAndMerges) {
 
 TEST_F(IndexWriterTest, statsBytes) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   for (int i = 0; i < 3; i++) addDoc(iw);
   iw.commit();
@@ -531,7 +562,7 @@ TEST_F(IndexWriterTest, statsBytes) {
 // Test retrieving IndexReader from the IndexWriter
 TEST_F(IndexWriterTest, getReader) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   auto reader = iw.snapshots.readers.getReader();
   ASSERT_EQ(0, reader->maxDoc());
@@ -549,56 +580,559 @@ TEST_F(IndexWriterTest, getReader) {
   ASSERT_EQ(1, reader->maxDoc());
   ASSERT_EQ(1, reader->segments().size());
 
-  // now add another doc, commit, but get a reader with permissive freshness
+  // A commit opens its reader on publication; the first search after it
+  // finds the reader published and reopens nothing.
+  int searchOpens = 0;
+  Signal::listen("indexReaderOpening", [&](void*, void*, void*) -> void* { searchOpens++; return nullptr; });
+  auto unlisten = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
   addDoc(iw);
   iw.commit();
-  reader2 = iw.snapshots.readers.getReader(10000000);  // can be up to 10 seconds old
-  ASSERT_EQ(reader, reader2);  // not guaranteed, but should be the case
+  EXPECT_EQ(iw.snapshots.snapshot()->id.index_gen, iw.snapshots.readers.indexReader.load()->commitId());
+  reader = iw.snapshots.readers.getReader();
+  EXPECT_EQ(2, reader->maxDoc());
+  EXPECT_EQ(reader, iw.snapshots.readers.getReader(1));
+  EXPECT_EQ(0, searchOpens);
 
-  // sleep current thread for a microsecond
+  // When the open on publication fails, freshness decides who reopens.
+  {
+    auto failing = failPublicationOpens();
+    addDoc(iw);
+    iw.commit();
+  }
+  EXPECT_EQ(reader, iw.snapshots.readers.getReader(10000000));  // can be up to 10 seconds old
   std::this_thread::sleep_for(std::chrono::microseconds(1));
-
-  // now test a reader that is not fresh enough
-  reader2 = iw.snapshots.readers.getReader(1);  // can be up to 1 microseconds old! (0 is a special case, so we just chose smallest value we can)
-  ASSERT_NE(reader, reader2);  // It's possible this could spuriously fail if the sleep wasn't long enough or the system clock is changed.
-  ASSERT_EQ(2, reader2->maxDoc());
-  ASSERT_EQ(2, reader2->segments().size());
+  reader2 = iw.snapshots.readers.getReader(1);  // may be at most 1 microsecond old
+  EXPECT_NE(reader, reader2);
+  EXPECT_EQ(3, reader2->maxDoc());
+  EXPECT_EQ(1, searchOpens);
 }
 
-// A request the current reader satisfies must not wait for a reopen in
-// progress: from inside the reopen (lock held), a permissive-freshness
-// acquisition on another thread returns the previous reader at once.
-TEST_F(IndexWriterTest, acquisitionSatisfiedByCurrentReaderDoesNotWaitForReopen) {
+// While a search reopens (its open blocked from inside), a request the
+// published reader satisfies takes it at once. One that needs the new
+// snapshot waits and is counted: freshness_ms=0 always, and a tolerant one
+// when the schema changed, since a schema change always forces a reopen.
+TEST_F(IndexWriterTest, reopenInProgressBlocksOnlyRequestsThatNeedIt) {
+  for (bool schemaChange : {false, true}) {
+    SCOPED_TRACE(schemaChange ? "schema" : "commit");
+    RAMDir dir;
+    CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
+    IndexWriter iw(iwSnapshots);
+    auto metrics = std::make_shared<Metrics>();
+    iw.snapshots.readers.metrics = metrics;
+    addDoc(iw);
+    iw.commit();
+    auto reader = iw.snapshots.readers.getReader();
+    {
+      auto failing = failPublicationOpens();
+      if (schemaChange) iw.setSchema(Schema::createDefaultSchema());
+      else {
+        addDoc(iw);
+        iw.commit();
+      }
+    }
+    auto waits = [&] {
+      return metrics->counts().activities[metricActivity(MetricStage::READER_WAIT)].started;
+    };
+    auto waitFor = [&](uint64_t n) {
+      for (int i = 0; i < 10000 && waits() < n; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    std::future<std::shared_ptr<IndexReader>> tolerant, strict;
+    bool tolerantReturned = false, strictWaited = false;
+    Signal::listen("indexReaderOpening", [&](void*, void*, void*) -> void* {
+      if (tolerant.valid()) return nullptr;
+      tolerant = std::async(std::launch::async, [&] { return iw.snapshots.readers.getReader(10'000'000); });
+      if (schemaChange) waitFor(1);
+      else tolerantReturned = tolerant.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+      strict = std::async(std::launch::async, [&] { return iw.snapshots.readers.getReader(0); });
+      waitFor(schemaChange ? 2 : 1);
+      strictWaited = strict.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout;
+      return nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
+    auto fresh = iw.snapshots.readers.getReader();
+    ASSERT_TRUE(tolerant.valid() && strict.valid());
+    EXPECT_TRUE(strictWaited);
+    EXPECT_EQ(fresh, strict.get());
+    EXPECT_NE(reader, fresh);
+    EXPECT_EQ(iw.getSchema(), fresh->schema());
+    if (schemaChange) {
+      EXPECT_EQ(fresh, tolerant.get());
+      EXPECT_EQ(2u, waits());
+    } else {
+      EXPECT_TRUE(tolerantReturned);
+      EXPECT_EQ(reader, tolerant.get());
+      EXPECT_EQ(1u, waits());
+    }
+  }
+}
+
+// A search past its deadline does not wait out a reopen: it takes the reader
+// already published. One without a deadline waits for the reopen.
+TEST_F(IndexWriterTest, reopenWaitersStopAtTheirDeadline) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
+  auto& readers = iw.snapshots.readers;
+  addDoc(iw);
+  iw.commit();
+  auto before = readers.getReader();
+  {
+    auto failing = failPublicationOpens();
+    addDoc(iw);
+    iw.commit();
+  }
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  EXPECT_EQ(before, readers.getReader(0, std::chrono::steady_clock::now() + std::chrono::milliseconds(50)));
+  auto patient = std::async(std::launch::async, [&] { return readers.getReader(); });
+  EXPECT_EQ(std::future_status::timeout, patient.wait_for(std::chrono::milliseconds(100)));
+  held.open();
+  auto fresh = opener.get();
+  EXPECT_NE(before, fresh);
+  EXPECT_EQ(fresh, patient.get());
+}
+
+// With no reader published yet, a search waits for the first open up to its
+// deadline, then fails retryably.
+TEST_F(IndexWriterTest, aSearchWithNoReaderFailsReaderOpeningAtItsDeadline) {
+  RAMDir dir;
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
+  IndexWriter iw(iwSnapshots);
+  auto& readers = iw.snapshots.readers;
+  addDoc(iw);
+  iw.commit();
+  readers.indexReader.store(nullptr);
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  try {
+    readers.getReader(0, std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
+    ADD_FAILURE() << "expected reader_opening";
+  } catch (const ApiError& e) {
+    EXPECT_EQ("reader_opening", e.code);
+    EXPECT_EQ(ErrorKind::UNAVAILABLE, e.kind);
+  }
+  held.open();
+  EXPECT_NE(nullptr, opener.get());
+}
+
+// The reopen tests below share a writer whose last publication opened no
+// reader, so the next getReader must reopen.
+class ReaderReopenTest : public IndexWriterTest {
+public:
+  RAMDir dir;
+  CommitSnapshotRegistry registry{test::reserveIncarnation(dir)};
+  IndexWriter iw{registry};
+  ReaderManager& readers = iw.snapshots.readers;
+  std::shared_ptr<Metrics> metrics = std::make_shared<Metrics>();
+  std::shared_ptr<IndexReader> before;
+
+  void SetUp() override {
+    IndexWriterTest::SetUp();
+    readers.metrics = metrics;
+    addDoc(iw);
+    iw.commit();
+    before = readers.getReader();
+    skipNextPublicationOpen();
+  }
+  void skipNextPublicationOpen(bool schemaChange = false) {
+    auto failing = failPublicationOpens();
+    if (schemaChange) iw.setSchema(Schema::createDefaultSchema());
+    else {
+      addDoc(iw);
+      iw.commit();
+    }
+  }
+  uint64_t waits() {
+    return metrics->counts().activities[metricActivity(MetricStage::READER_WAIT)].started;
+  }
+  void waitForWaits(uint64_t n) {
+    for (int i = 0; i < 10000 && waits() < n; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+};
+
+// The waiters of a failed open share its failure rather than each retrying
+// the open in turn; the next search opens again.
+TEST_F(ReaderReopenTest, waitersShareAFailedOpen) {
+  std::vector<std::future<std::shared_ptr<IndexReader>>> waiters;
+  int opens = 0;
+  Signal::listen("indexReaderOpening", [&](void* source, void*, void*) -> void* {
+    if (source != &readers || opens++) return nullptr;
+    for (int i = 0; i < 3; i++) waiters.push_back(std::async(std::launch::async, [&] { return readers.getReader(); }));
+    waitForWaits(3);
+    throw std::runtime_error("injected open failure");
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
+  EXPECT_THROW(readers.getReader(), std::runtime_error);
+  ASSERT_EQ(3u, waiters.size());
+  for (auto& waiter : waiters) EXPECT_THROW(waiter.get(), std::runtime_error);
+  EXPECT_EQ(1, opens);
+  auto fresh = readers.getReader();
+  EXPECT_NE(before, fresh);
+  EXPECT_EQ(2, opens);
+}
+
+// The waiters of a failed open fail even when another search starts the next
+// open before they run again.
+TEST_F(ReaderReopenTest, waitersOfAFailedOpenDoNotWaitForTheNext) {
+  test::SignalGate open("indexReaderOpening", 1, 2, &readers, true);  // both fail
+  auto opener = std::async(std::launch::async, [&] {
+    EXPECT_THROW(readers.getReader(), std::runtime_error);
+    EXPECT_THROW(readers.getReader(), std::runtime_error);
+  });
+  auto release = scope_guard([&] { open.open(); });
+  ASSERT_TRUE(open.wait());
+  std::vector<std::future<void>> waiters;
+  for (int i = 0; i < 16; i++) {
+    waiters.push_back(std::async(std::launch::async, [&] { EXPECT_THROW(readers.getReader(), std::runtime_error); }));
+  }
+  waitForWaits(16);
+  open.open(1);
+  ASSERT_TRUE(open.wait(2));  // the next open is held
+  for (auto& waiter : waiters) EXPECT_EQ(std::future_status::ready, waiter.wait_for(std::chrono::seconds(5)));
+}
+
+// A cancelled waiter stops waiting for the reopen and takes the published
+// reader, as at its deadline.
+TEST_F(ReaderReopenTest, aCancelledWaiterStopsWaiting) {
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  std::stop_source stop;
+  auto waiter = std::async(std::launch::async, [&] {
+    return readers.getReader(0, ReaderManager::Clock::time_point::max(), stop.get_token());
+  });
+  waitForWaits(1);
+  EXPECT_EQ(std::future_status::timeout, waiter.wait_for(std::chrono::milliseconds(50)));
+  stop.request_stop();
+  ASSERT_EQ(std::future_status::ready, waiter.wait_for(std::chrono::seconds(10)));
+  EXPECT_EQ(before, waiter.get());
+  held.open();
+  EXPECT_NE(before, opener.get());
+}
+
+// A search's deadline reaches the reader wait: it does not wait out a reopen.
+TEST_F(IndexWriterTest, aSearchWaitsForAReopenOnlyUntilItsDeadline) {
+  test::CollectionHelper helper;
+  ASSERT_TRUE(helper.index(test::flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto& readers = helper.collection().getShard()->getReaderManager();
+  readers.getReader();
+  {
+    auto failing = failPublicationOpens();
+    ASSERT_TRUE(helper.index(test::flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  }
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  auto search = std::async(std::launch::async, [&] {
+    auto req = test::localReq(helper.getSearchEngine());
+    req->topDocs("hits").allQuery();
+    req->control.bindCancellation({}, RequestControl::Clock::now() + std::chrono::milliseconds(50));
+    req->execute();
+  });
+  EXPECT_EQ(std::future_status::ready, search.wait_for(std::chrono::seconds(10)));
+  held.open();
+  search.wait();
+  EXPECT_EQ(2, opener.get()->maxDoc());
+}
+
+// A publication that lands during a reopen serves the waiters at once.
+TEST_F(ReaderReopenTest, aPublicationDuringAnOpenWakesWaiters) {
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  auto waiter = std::async(std::launch::async, [&] { return readers.getReader(); });
+  waitForWaits(1);
+  addDoc(iw);
+  iw.commit();  // opens and publishes its reader
+  auto published = readers.indexReader.load();
+  EXPECT_EQ(std::future_status::ready, waiter.wait_for(std::chrono::seconds(10)));
+  held.open();
+  EXPECT_EQ(published, waiter.get());
+  EXPECT_EQ(published, opener.get());  // the publication wins over the reopen
+}
+
+// A deadline already past takes the published reader without opening.
+TEST_F(ReaderReopenTest, aPastDeadlineWithAReaderOpensNothing) {
+  int opens = 0;
+  Signal::listen("indexReaderOpening", [&](void*, void*, void*) -> void* { opens++; return nullptr; });
+  auto cleanup = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
+  EXPECT_EQ(before, readers.getReader(0, std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+  EXPECT_EQ(0, opens);
+  EXPECT_EQ(1u, waits());  // counted
+}
+
+// Closing the manager ends the waits, a deadline-free one included.
+TEST_F(ReaderReopenTest, closeEndsWaiters) {
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  auto waiter = std::async(std::launch::async, [&] { return readers.getReader(); });
+  waitForWaits(1);
+  readers.close();
+  EXPECT_EQ(std::future_status::ready, waiter.wait_for(std::chrono::seconds(10)));
+  EXPECT_THROW(waiter.get(), ApiError);
+  held.open();
+  opener.wait();
+}
+
+// A waiter whose reader predates a schema change must not search it.
+TEST_F(ReaderReopenTest, aSchemaChangeWaiterFailsAtItsDeadline) {
+  skipNextPublicationOpen(true);
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  try {
+    readers.getReader(10'000'000, std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
+    ADD_FAILURE() << "expected reader_opening";
+  } catch (const ApiError& e) {
+    EXPECT_EQ("reader_opening", e.code);
+  }
+  held.open();
+  EXPECT_EQ(iw.getSchema(), opener.get()->schema());
+}
+
+// A search naming min_commit waits for the new view even when its freshness
+// tolerates the reader already published.
+TEST_F(IndexWriterTest, aMinCommitSearchWaitsForTheReopen) {
+  test::CollectionHelper helper;
+  ASSERT_TRUE(helper.index(test::flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto& readers = helper.collection().getShard()->getReaderManager();
+  readers.getReader();
+  {
+    auto failing = failPublicationOpens();
+    ASSERT_TRUE(helper.index(test::flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  }
+  auto token = readers.snapshot()->id.token();
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  auto floor = std::async(std::launch::async, [&] {
+    auto req = test::localReq(helper.getSearchEngine());
+    req->topDocs("hits").allQuery();
+    req->rawRequest().min_commit = token;
+    req->rawRequest().freshness_ms = 10'000;
+    req->execute();
+    return req->ok() ? req->reader->maxDoc() : -1;
+  });
+  EXPECT_EQ(std::future_status::timeout, floor.wait_for(std::chrono::milliseconds(300)));
+  held.open();
+  EXPECT_EQ(2, floor.get());
+  opener.wait();
+}
+
+// A publication's reader open holds no lock: a search keeps the previous
+// reader until the snapshot is advertised, and a search that must reopen (the
+// previous publication's open failed) does so without waiting for it.
+TEST_F(IndexWriterTest, commitOpeningReaderDoesNotBlockSearches) {
+  RAMDir dir;
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
+  IndexWriter iw(iwSnapshots);
+  auto metrics = std::make_shared<Metrics>();
+  iw.snapshots.readers.metrics = metrics;
   addDoc(iw);
   iw.commit();
   auto reader = iw.snapshots.readers.getReader();
+  for (bool previousFailed : {false, true}) {
+    SCOPED_TRACE(previousFailed ? "previous failed" : "current");
+    if (previousFailed) {
+      auto failing = failPublicationOpens();
+      addDoc(iw);
+      iw.commit();
+    }
+    auto expected = iw.snapshots.snapshot()->id.index_gen;
+    addDoc(iw);
+    std::future<std::shared_ptr<IndexReader>> search;
+    bool returned = false;
+    Signal::listen("indexReaderPreparing", [&](void*, void*, void*) -> void* {
+      if (search.valid()) return nullptr;
+      search = std::async(std::launch::async, [&] { return iw.snapshots.readers.getReader(0); });
+      returned = search.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+      return nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("indexReaderPreparing"); });
+    iw.commit();
+    ASSERT_TRUE(search.valid());
+    EXPECT_TRUE(returned);
+    auto seen = search.get();
+    EXPECT_EQ(expected, seen->commitId());
+    if (!previousFailed) {
+      EXPECT_EQ(reader, seen);
+    }
+    auto fresh = iw.snapshots.readers.getReader(0);
+    EXPECT_EQ(iw.snapshots.snapshot()->id.index_gen, fresh->commitId());
+    EXPECT_EQ(fresh, iw.snapshots.readers.indexReader.load());
+  }
+  EXPECT_EQ(0u, metrics->counts().activities[metricActivity(MetricStage::READER_WAIT)].started);
+}
+
+// A collection no search used within idleAfterUs publishes commits without
+// opening their readers, and lets go of the reader it has; its next search
+// reopens, and marks it searched.
+TEST_F(IndexWriterTest, idleCollectionSkipsPublicationOpen) {
+  RAMDir dir;
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
+  IndexWriter iw(iwSnapshots);
+  auto& readers = iw.snapshots.readers;
   addDoc(iw);
   iw.commit();
+  std::weak_ptr<IndexReader> old = readers.getReader();
+  int searchOpens = 0;
+  Signal::listen("indexReaderOpening", [&](void*, void*, void*) -> void* { searchOpens++; return nullptr; });
+  auto unlisten = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
 
-  std::future<std::shared_ptr<IndexReader>> concurrent;
-  bool returnedDuringReopen = false;
-  Signal::listen("indexReaderOpened", [&](void* source, void*, void*) -> void* {
-    if (source != &iw.snapshots.readers) return nullptr;
-    concurrent = std::async(std::launch::async, [&] { return iw.snapshots.readers.getReader(10'000'000); });
-    returnedDuringReopen = concurrent.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
-    return nullptr;
-  });
-  auto cleanup = scope_guard([] { Signal::unlisten("indexReaderOpened"); });
-  auto fresh = iw.snapshots.readers.getReader();
-  ASSERT_TRUE(concurrent.valid());
-  EXPECT_TRUE(returnedDuringReopen);
-  EXPECT_EQ(reader, concurrent.get());
-  EXPECT_NE(reader, fresh);
+  readers.idleAfterUs = 0;
+  addDoc(iw);
+  iw.commit();
+  EXPECT_TRUE(old.expired());
+  auto fresh = readers.getReader(10'000'000);
   EXPECT_EQ(2, fresh->maxDoc());
-  EXPECT_EQ(fresh, iw.snapshots.readers.getReader());
+  EXPECT_EQ(fresh, readers.getReader(0));
+  EXPECT_EQ(1, searchOpens);
+
+  readers.idleAfterUs = 60'000'000;
+  EXPECT_TRUE(readers.searchedRecently());
+  addDoc(iw);
+  iw.commit();
+  EXPECT_EQ(iw.snapshots.snapshot()->id.index_gen, readers.indexReader.load()->commitId());
+  EXPECT_EQ(3, readers.getReader(0)->maxDoc());
+  EXPECT_EQ(1, searchOpens);
+}
+
+// A publication whose open fails keeps the reader, even when the collection
+// turns idle while the open runs: searches that accept it still can.
+TEST_F(IndexWriterTest, failedPublicationOpenKeepsTheReader) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto& readers = h.collection().getReaderManager();
+  auto old = readers.getReader();
+  readers.idleAfterUs = 500'000;
+  test::SignalGate prepare("indexReaderPreparing", 1, 1, &readers, true);
+  auto commit = std::async(std::launch::async, [&] { h.commit(); });
+  ASSERT_TRUE(prepare.wait());
+  while (readers.searchedRecently()) std::this_thread::sleep_for(5ms);
+  prepare.open();
+  commit.get();
+  EXPECT_EQ(old, readers.indexReader.load());
+}
+
+// A search-side open that an idle publication overtook serves its search, but
+// the manager keeps no reader of the older snapshot, even when none was
+// installed.
+TEST_F(IndexWriterTest, idlePublicationOvertakesAnOlderOpen) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto& readers = h.collection().getReaderManager();
+  readers.idleAfterUs = 0;
+  ASSERT_TRUE(h.index(test::flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  ASSERT_EQ(nullptr, readers.indexReader.load());
+  readers.idleAfterUs = 250'000;
+  test::SignalGate opened("indexReaderOpened", 1, 1, &readers);
+  auto search = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(opened.wait());
+  while (readers.searchedRecently()) std::this_thread::sleep_for(5ms);
+  ASSERT_TRUE(h.deleteById("a", UpdateMessage::COMMIT).success);
+  opened.open();
+  EXPECT_EQ(1, search.get()->liveDocs());
+  EXPECT_EQ(nullptr, readers.indexReader.load());
+  EXPECT_EQ(0, readers.getReader()->liveDocs());
+}
+
+// A search that installs the reader of an idle publication's snapshot while
+// that publication finishes keeps it for the searches after it.
+TEST_F(IndexWriterTest, searchDuringIdlePublicationKeepsItsReader) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto& readers = snapshots.readers;
+  readers.idleAfterUs = 100'000;
+  while (readers.searchedRecently()) std::this_thread::sleep_for(5ms);
+  test::SignalGate notified("testPublicationNotified", 1, 1, &snapshots);
+  snapshots.onChange = [&]() noexcept { Signal::emit("testPublicationNotified", &snapshots); };
+  auto commit = std::async(std::launch::async, [&] { writer.commit(); });
+  ASSERT_TRUE(notified.wait());
+  auto fresh = readers.getReader();
+  EXPECT_EQ(snapshots.snapshot()->id.index_gen, fresh->commitId());
+  notified.open();
+  commit.get();
+  EXPECT_EQ(fresh, readers.indexReader.load());
+}
+
+// An open that an idle publication overtook, and that goes on to open the
+// advertised snapshot (here its new schema), installs that reader.
+TEST_F(IndexWriterTest, overtakenOpenInstallsTheAdvertisedSnapshot) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto writer = h.getIndexWriter();
+  auto& readers = writer->snapshots.readers;
+  readers.idleAfterUs = 0;
+  h.commit();
+  test::SignalGate opened("indexReaderOpened", 1, 1, &readers);
+  test::SignalGate opens("indexReaderOpening", 0, 0, &readers);
+  auto search = std::async(std::launch::async, [&] { return readers.getReader(); });
+  auto release = scope_guard([&] { opened.open(); });
+  ASSERT_TRUE(opened.wait());
+  writer->setSchema(Schema::createDefaultSchema());
+  opened.open();
+  auto result = search.get();
+  EXPECT_EQ(writer->getSchema(), result->schema());
+  EXPECT_EQ(result, readers.getReader());
+  EXPECT_EQ(2u, opens.calls().size());
+}
+
+// A reader a publication prepared during an open does not displace the newer
+// schema the open went on to read, even once a later commit is advertised.
+TEST_F(IndexWriterTest, openKeepsASchemaNewerThanAPreparedReader) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto writer = h.getIndexWriter();
+  auto& readers = writer->snapshots.readers;
+  readers.idleAfterUs = 0;
+  h.commit();
+  readers.idleAfterUs = 60'000'000;
+  test::SignalGate first("indexReaderOpened", 1, 1, &readers);
+  test::SignalGate second("indexReaderOpening", 2, 2, &readers);
+  auto search = std::async(std::launch::async, [&] { return readers.getReader(); });
+  auto release = scope_guard([&] { first.open(); second.open(); });
+  ASSERT_TRUE(first.wait());
+  h.commit();
+  ASSERT_TRUE(readers.indexReader.load());
+  test::SignalGate fail("indexReaderPreparing", 1, 2, &readers, true);  // both prepares below fail
+  fail.open();
+  writer->setSchema(Schema::createDefaultSchema());
+  auto schema = writer->getSchema();
+  first.open();
+  ASSERT_TRUE(second.wait(2));  // the open has taken the new schema's snapshot
+  h.commit();
+  second.open();
+  auto result = search.get();
+  EXPECT_EQ(schema, result->schema());
+  EXPECT_EQ(result, readers.indexReader.load());
+}
+
+// An immediate commit responds after its reader is published: a search after
+// it sees the update, and no search opens a reader.
+TEST_F(IndexWriterTest, immediateCommitIsVisibleWithoutSearchReopen) {
+  test::CollectionHelper helper;
+  int searchOpens = 0;
+  Signal::listen("indexReaderOpening", [&](void*, void*, void*) -> void* { searchOpens++; return nullptr; });
+  auto unlisten = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
+  for (int i = 0; i < 3; i++) {
+    auto id = "doc" + std::to_string(i);
+    ASSERT_TRUE(helper.index(test::flatdoc("id", id), UpdateMessage::COMMIT).success);
+    auto req = test::localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").matchQuery("id", id).fields({"id"});
+    req->execute();
+    ASSERT_OK(req);
+    EXPECT_EQ(1, req->getDocs().size());
+  }
+  EXPECT_EQ(0, searchOpens);
 }
 
 TEST_F(IndexWriterTest, filterCachePublishesOnlyInstalledReaders) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   auto cache = iw.snapshots.readers.filterCache;
 
@@ -610,15 +1144,16 @@ TEST_F(IndexWriterTest, filterCachePublishesOnlyInstalledReaders) {
   EXPECT_EQ(reader, iw.snapshots.readers.getReader());
   EXPECT_EQ(publications, cache->readerPublicationsForTest());
 
-  addDoc(iw);
-  iw.commit();
-  EXPECT_EQ(reader, iw.snapshots.readers.getReader(10000000));
+  // A prepared reader that is never published does not reach the cache.
+  auto unpublished = iw.snapshots.readers.prepare(*iw.snapshots.snapshot());
   EXPECT_EQ(publications, cache->readerPublicationsForTest());
 
+  addDoc(iw);
+  iw.commit();
+  EXPECT_EQ(publications + 1, cache->readerPublicationsForTest());
   auto newer = iw.snapshots.readers.getReader();
   EXPECT_NE(reader, newer);
   EXPECT_EQ(cache.get(), newer->filterCache());
-  EXPECT_EQ(publications + 1, cache->readerPublicationsForTest());
   EXPECT_EQ(newer, iw.snapshots.readers.getReader());
   EXPECT_EQ(publications + 1, cache->readerPublicationsForTest());
 
@@ -628,13 +1163,12 @@ TEST_F(IndexWriterTest, filterCachePublishesOnlyInstalledReaders) {
 
 TEST_F(IndexWriterTest, queryContextOwnsAndDeduplicatesFilterUses) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   auto reader = iw.snapshots.readers.getReader();
   MemPool pool;
   Query::Context context(pool, *reader, {}, nullptr,
-                         {.schemaGen = 9, .coreGen = 0,
-                          .fuzzyMaxExpansions = 10000, .timeZone = {}});
+                         {.schemaGen = 9, .coreGen = 0, .timeZone = {}});
   TermQuery query("text_w", "test");
 
   auto* first = context.getFilterUse(query);
@@ -652,7 +1186,7 @@ TEST_F(IndexWriterTest, queryContextOwnsAndDeduplicatesFilterUses) {
 
 TEST_F(IndexWriterTest, booleanAcquiresUsesAfterFilterNormalization) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   auto reader = iw.snapshots.readers.getReader();
   MemPool pool;
@@ -675,11 +1209,10 @@ TEST_F(IndexWriterTest, autoMerge) {
   auto iterations = 1;  // increase for more thorough testing
   for (auto iter=0; iter<iterations; iter++) {
     RAMDir dir;
-    CommitSnapshotRegistry iwSnapshots(dir);
+    CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
     IndexWriter iw(iwSnapshots);
     int MERGE_FACTOR = 3;
-    iw.mergePolicy->setMergeFactor(MERGE_FACTOR);
-    iw.mergePolicy->refresh();  // should be a no-op at this point since no existing segs.
+    iw.setMergeFactor(MERGE_FACTOR);
 
     // add  segments
     for (int i = 0; i < MERGE_FACTOR - 1; i++) {
@@ -737,7 +1270,7 @@ TEST_F(IndexWriterTest, autoMerge) {
     iw.commit(std::move(finishCommit), UpdateMessage::CommitType::COMMIT);
     /* not needed to avoid deadlock... using a callback and not a blocker that could work-steal was enough.
     arena.execute([&](){
-      iw.commit(UpdateMessage::CommitType::COMMIT, false, std::move(finishCommit));
+      iw.commit(UpdateMessage::CommitType::COMMIT, std::move(finishCommit));
     });
     */
 
@@ -826,7 +1359,7 @@ TEST_F(IndexWriterTest, mergeFailureContainmentRestoresSourcesAndGate) {
   EXPECT_EQ(failure->phase, "segment_merge");
   EXPECT_FALSE(failure->outputPublished);
   EXPECT_EQ(failure->sourceSegIds.size(), 2u);
-  EXPECT_TRUE(segmentPrefixAbsent(iw->dir, failure->outputSegId));
+  EXPECT_TRUE(segmentPrefixAbsent(iw->dir, failure->outputSegId, 1));
 
   EXPECT_TRUE(waitForMergesCommit(*iw));
   auto afterFailureReader = iw->snapshots.readers.getReader();
@@ -850,11 +1383,10 @@ TEST_F(IndexWriterTest, multiThreaded) {
   int percentWaitForMerges = 30;  // of commits, fraction that wait for in-flight merges before publishing
 
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   int MERGE_FACTOR = 3;
-  iw.mergePolicy->setMergeFactor(MERGE_FACTOR);
-  iw.mergePolicy->refresh();  // should be a no-op at this point since no existing segs.
+  iw.setMergeFactor(MERGE_FACTOR);
 
   std::atomic_long docsRequested(0);
   std::atomic_long docsAdded(0);
@@ -1144,23 +1676,23 @@ TEST_F(IndexWriterTest, multiThreaded) {
 }
 
 
-TEST_F(IndexWriterTest, deleteThenAllowDupsInSameInverter) {
+TEST_F(IndexWriterTest, deleteThenReindexInSameInverter) {
   using namespace luxir::test;
   LuxirNode node;
   CollectionHelper helper(node);
-  ASSERT_TRUE(helper.index(flatdoc("id", "older"), UpdateMessage::NO_COMMIT, false).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "older"), UpdateMessage::NO_COMMIT).success);
   ASSERT_TRUE(helper.deleteById("x").success);
-  ASSERT_TRUE(helper.index(flatdoc("id", "x"), UpdateMessage::COMMIT, false).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "x"), UpdateMessage::COMMIT).success);
   EXPECT_EQ(2, helper.getIndexWriter()->snapshots.readers.getReader()->liveDocs());
 }
 
-TEST_F(IndexWriterTest, localDeleteThenAllowDupsRemovesOlderContent) {
+TEST_F(IndexWriterTest, localDeleteThenReindexRemovesOlderContent) {
   using namespace luxir::test;
   LuxirNode node;
   CollectionHelper helper(node);
-  ASSERT_TRUE(helper.index(flatdoc("id", "x", "text_w", "old"), UpdateMessage::NO_COMMIT, true).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "x", "text_w", "old"), UpdateMessage::NO_COMMIT).success);
   ASSERT_TRUE(helper.deleteById("x").success);
-  ASSERT_TRUE(helper.index(flatdoc("id", "x", "text_w", "new"), UpdateMessage::COMMIT, false).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "x", "text_w", "new"), UpdateMessage::COMMIT).success);
   EXPECT_EQ(1, helper.getIndexWriter()->snapshots.readers.getReader()->liveDocs());
   auto req = localReq(helper.getSearchEngine());
   req->collection("main").topDocs("q").matchQuery("text_w", "old").fields({"id"});
@@ -1185,9 +1717,9 @@ TEST_F(IndexWriterTest, localDeletePreservesNewerArrivalBeforeOlderOverwrite) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   CollectionHelper::UpdateBuilder oldRequest, deleteRequest, newRequest;
-  oldRequest.add(flatdoc("id", "x", "text_w", "old")).overwrite();
+  oldRequest.add(flatdoc("id", "x", "text_w", "old"));
   deleteRequest.remove("x");
-  newRequest.add(flatdoc("id", "x", "text_w", "new")).allowDups();
+  newRequest.add(flatdoc("id", "x", "text_w", "new"));
   SignaledUpdate older(&oldRequest.finish()), deletion(&deleteRequest.finish()), newer(&newRequest.finish());
   std::latch releaseOlder(1);
   std::promise<void> olderEntered, deleteComplete, newerComplete;
@@ -1235,7 +1767,7 @@ TEST_F(IndexWriterTest, packetSkipsItsOwnSegment) {
   std::atomic<int> applied = 0;
   Signal::listen("deleteAppliedToSegment", [&](void*, void*, void*) -> void* { applied++; return nullptr; });
   auto unlisten = scope_guard([] { Signal::unlisten("deleteAppliedToSegment"); });
-  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT, true).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
   EXPECT_EQ(1, applied.load());
   EXPECT_EQ(2, iw->snapshots.readers.getReader()->liveDocs());
 }
@@ -1261,7 +1793,7 @@ TEST_F(IndexWriterTest, chunkedDeleteApplicationDeletesExactlyTheIds) {
   EXPECT_EQ(even, publishedIds(helper));
 }
 
-TEST_F(IndexWriterTest, unrelatedDeleteDoesNotDeleteLaterAllowDups) {
+TEST_F(IndexWriterTest, unrelatedDeleteDoesNotDeleteLaterReindex) {
   using namespace luxir::test;
   LuxirNode node;
   CollectionHelper helper(node);
@@ -1272,21 +1804,24 @@ TEST_F(IndexWriterTest, unrelatedDeleteDoesNotDeleteLaterAllowDups) {
   iw->updateGraph->wait_for_all();
   ASSERT_EQ(1, iw->pendingDeletes.size());
   iw->perInverterRamBytes = SIZE_MAX;
-  ASSERT_TRUE(helper.index(flatdoc("id", "x"), UpdateMessage::NO_COMMIT, false).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "x"), UpdateMessage::NO_COMMIT).success);
   ASSERT_TRUE(helper.deleteById("y", UpdateMessage::COMMIT).success);
   EXPECT_EQ(1, iw->snapshots.readers.getReader()->liveDocs());
 }
 
-TEST_F(IndexWriterTest, requestBirthsValidateOnOpen) {
+// The open reads no version runs; their first use validates them.
+TEST_F(IndexWriterTest, requestBirthsValidateOnFirstUse) {
   RAMDir dir;
-  PostingsWriter writer(dir, 1, 3);
+  PostingsWriter writer(dir, 1, 1, 3);
   PostingsWriter::VersionRunsWriter versions(writer);
   versions.add(0, 5);
   versions.add(4, 7); // The last boundary is outside maxDoc.
   versions.finish();
   ASSERT_TRUE(writer.finish());
-  EXPECT_THROW(PostingsReader::create(dir, 1), std::runtime_error);
-  PostingsWriter missing(dir, 2, 1);
+  auto core = SegmentCore::create(dir, 1, 1);
+  EXPECT_THROW(core->versionRuns(), SegmentCorruptError);
+  EXPECT_THROW(core->versionRuns(), SegmentCorruptError);
+  PostingsWriter missing(dir, 2, 1, 1);
   EXPECT_THROW(missing.finish(), std::runtime_error);
 }
 
@@ -1309,10 +1844,10 @@ TEST_F(IndexWriterTest, requestBirthBlocksRoundTrip) {
     builder.add(start, expected.back().version);
     EXPECT_EQ(count, builder.size());
     start += 1000; // The final run can cover many documents, even in dense mode.
-    PostingsWriter writer(dir, 1, start);
+    PostingsWriter writer(dir, 1, 1, start);
     writer.writeVersionRuns(builder);
     ASSERT_TRUE(writer.finish());
-    auto reader = PostingsReader::create(dir, 1);
+    auto reader = SegmentCore::create(dir, 1, 1);
     const auto& runs = reader->versionRuns();
     ASSERT_EQ(count, runs.size());
     VersionRuns::Cursor cursor(runs);
@@ -1343,12 +1878,15 @@ TEST_F(IndexWriterTest, requestBirthBlocksRejectCorruption) {
     builder.add(3, 8); // Irregular starts 0, 1, 3.
     VersionRunsOutput output(stream);
     auto count = builder.finish(output, 4);
-    auto location = output.finish(count);
+    auto trailerOff = output.finish(count);
     stream.close();
     dir.finishFile(*file);
-    auto bytes = dir.openFile("runs")->read();
+    auto input = dir.openFile("runs");
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    auto bytes = hold;
     std::vector<char> corrupt(bytes.begin(), bytes.end());
-    auto* header = (VersionRunsHeader*)(corrupt.data() + location.offset());
+    auto* header = (VersionRunsHeader*)(corrupt.data() + trailerOff);
     if (directoryDamage) {
       auto* directory = (VersionBlockDirectory*)(corrupt.data() + header->directoryOffset);
       directory->offset = header->directoryOffset;
@@ -1358,23 +1896,23 @@ TEST_F(IndexWriterTest, requestBirthBlocksRejectCorruption) {
       starts->scaledSlope = 0; // Decoded boundaries cease to increase.
       starts->setPayload(starts->payloadOffset(), 0);
     }
-    EXPECT_THROW(VersionRuns(corrupt.data(), corrupt.size(), location.offset(), count, 4), std::runtime_error);
+    EXPECT_THROW(VersionRuns(corrupt.data(), corrupt.size(), trailerOff, count, 4), std::runtime_error);
   }
 }
 
 TEST_F(IndexWriterTest, requestBirthRollbackAcrossSealedBlock) {
   using namespace luxir::test;
   CollectionHelper helper;
-  for (uint32_t i = 0; i < VersionRuns::BLOCK_SIZE; i++) ASSERT_TRUE(helper.index(Doc{}, UpdateMessage::NO_COMMIT, false).success);
+  for (uint32_t i = 0; i < VersionRuns::BLOCK_SIZE; i++) ASSERT_TRUE(helper.index(Doc{}, UpdateMessage::NO_COMMIT).success);
   CollectionHelper::UpdateBuilder request;
   request.add(Doc{}).add(flatdoc("no_such_field", "fail")).allOrNone();
   auto failed = helper.submit(request);
   ASSERT_FALSE(failed.success);
-  auto last = helper.index(Doc{}, UpdateMessage::COMMIT, false);
+  auto last = helper.index(Doc{}, UpdateMessage::COMMIT);
   ASSERT_TRUE(last.success);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(VersionRuns::BLOCK_SIZE + 1, reader->liveDocs());
-  const auto& runs = reader->segments()[0].postingsReader().versionRuns();
+  const auto& runs = reader->segments()[0].segmentCore().versionRuns();
   VersionRuns::Cursor cursor(runs);
   EXPECT_EQ(failed.updateVersion, cursor.birth(VersionRuns::BLOCK_SIZE));
   EXPECT_EQ(failed.updateVersion, cursor.birth(VersionRuns::BLOCK_SIZE + 1));
@@ -1385,9 +1923,9 @@ TEST_F(IndexWriterTest, requestBirthsPreserveFieldlessDocuments) {
   using namespace luxir::test;
   LuxirNode node;
   CollectionHelper helper(node);
-  auto result = helper.index(Doc{}, UpdateMessage::COMMIT, false);
+  auto result = helper.index(Doc{}, UpdateMessage::COMMIT);
   ASSERT_TRUE(result.success);
-  ASSERT_TRUE(helper.index(Doc{}, UpdateMessage::COMMIT, false).success);
+  ASSERT_TRUE(helper.index(Doc{}, UpdateMessage::COMMIT).success);
   helper.getIndexWriter()->mergeSegments();
   auto req = localReq(helper.getSearchEngine());
   req->collection("main").topDocs("q").allQuery().fields({"_version_"});
@@ -1401,7 +1939,7 @@ TEST_F(IndexWriterTest, requestBirthsCoverRollbackAndEmptyAcquisitions) {
   LuxirNode node;
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  auto first = helper.index(flatdoc("id", "keep"), UpdateMessage::NO_COMMIT, false);
+  auto first = helper.index(flatdoc("id", "keep"), UpdateMessage::NO_COMMIT);
   ASSERT_TRUE(first.success);
   auto previousVersion = first.updateVersion;
   for (int i = 0; i < 20; i++) {
@@ -1417,13 +1955,13 @@ TEST_F(IndexWriterTest, requestBirthsCoverRollbackAndEmptyAcquisitions) {
   request.add(flatdoc("id", "rolled-back")).add(flatdoc("no_such_field", "fail")).allOrNone();
   auto failed = helper.submit(request);
   EXPECT_FALSE(failed.success);
-  auto last = helper.index(flatdoc("text_w", "anonymous"), UpdateMessage::COMMIT, false);
+  auto last = helper.index(flatdoc("text_w", "anonymous"), UpdateMessage::COMMIT);
   ASSERT_TRUE(last.success);
   auto reader = iw->snapshots.readers.getReader();
   ASSERT_EQ(1, reader->segments().size());
   auto& postings = reader->segments()[0].postingsReader();
-  EXPECT_EQ(3, postings.versionRuns().runs().size());
-  VersionRuns::Cursor versions(postings.versionRuns());
+  EXPECT_EQ(3, postings.core().versionRuns().runs().size());
+  VersionRuns::Cursor versions(postings.core().versionRuns());
   EXPECT_EQ(first.updateVersion, versions.birth(0));
   EXPECT_EQ(failed.updateVersion, versions.birth(1));
   EXPECT_EQ(failed.updateVersion, versions.birth(2));
@@ -1444,19 +1982,19 @@ TEST_F(IndexWriterTest, requestBirthsMergeDeletedRuns) {
   LuxirNode node;
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(1000);
-  auto first = helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT, false);
+  iw->setMergeFactor(1000);
+  auto first = helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT);
   ASSERT_TRUE(first.success);
   ASSERT_TRUE(helper.deleteById("a").success);
-  ASSERT_TRUE(helper.index(flatdoc("id", "c"), UpdateMessage::NO_COMMIT, false).success);
-  auto last = helper.index(flatdoc("id", "d"), UpdateMessage::COMMIT, false);
+  ASSERT_TRUE(helper.index(flatdoc("id", "c"), UpdateMessage::NO_COMMIT).success);
+  auto last = helper.index(flatdoc("id", "d"), UpdateMessage::COMMIT);
   ASSERT_TRUE(last.success);
   ASSERT_TRUE(helper.deleteById("c", UpdateMessage::COMMIT).success);
   iw->mergeSegments();
   auto reader = iw->snapshots.readers.getReader();
   ASSERT_EQ(1, reader->segments().size());
   EXPECT_EQ(2, reader->liveDocs());
-  auto& runs = reader->segments()[0].postingsReader().versionRuns();
+  auto& runs = reader->segments()[0].segmentCore().versionRuns();
   ASSERT_EQ(2, runs.runs().size());
   VersionRuns::Cursor cursor(runs);
   EXPECT_EQ(first.updateVersion, cursor.birth(0));
@@ -1466,12 +2004,12 @@ TEST_F(IndexWriterTest, requestBirthsMergeDeletedRuns) {
 TEST_F(IndexWriterTest, requestBirthMergeMixedBlocks) {
   using namespace luxir::test;
   CollectionHelper helper;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+  helper.getIndexWriter()->setMergeFactor(1000);
   std::vector<uint64_t> births;
   for (int mode = 0; mode < 3; mode++) {
     for (uint32_t i = 0; i < VersionRuns::BLOCK_SIZE + 3; i++) {
       int count = mode == 0 ? 1 : mode == 1 ? 3 : (int)(i % 3) + 1;
-      auto result = helper.indexAll(std::vector<Doc>((size_t)count), UpdateMessage::NO_COMMIT, false);
+      auto result = helper.indexAll(std::vector<Doc>((size_t)count), UpdateMessage::NO_COMMIT);
       ASSERT_TRUE(result.success);
       births.insert(births.end(), (size_t)count, result.updateVersion);
     }
@@ -1480,14 +2018,14 @@ TEST_F(IndexWriterTest, requestBirthMergeMixedBlocks) {
   helper.getIndexWriter()->mergeSegments();
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(1, reader->segments().size());
-  VersionRuns::Cursor cursor(reader->segments()[0].postingsReader().versionRuns());
+  VersionRuns::Cursor cursor(reader->segments()[0].segmentCore().versionRuns());
   for (size_t i = 0; i < births.size(); i++) EXPECT_EQ(births[i], cursor.birth((int32_t)i));
 }
 
 TEST_F(IndexWriterTest, versionIsRetrievalOnly) {
   using namespace luxir::test;
   CollectionHelper helper;
-  for (int use = 0; use < 7; use++) {
+  for (int use = 0; use < 8; use++) {
     auto req = localReq(helper.getSearchEngine());
     auto& top = req->collection("main").topDocs("q").allQuery();
     if (use == 0) {
@@ -1498,28 +2036,33 @@ TEST_F(IndexWriterTest, versionIsRetrievalOnly) {
     else if (use == 2) req->facet("f", "_version_");
     else if (use == 3) req->sum("sum", "_version_");
     else if (use == 4) top.exprQuery("_version_:>=1");
-    else if (use == 5) top.simpleQuery("_version_:1", {"text_w"});
+    else if (use == 5) top.simpleQuery("1", {"_version_"});
+    else if (use == 6) top.simpleQuery("_version_:1", {"text_w"});
     else req->expr("value", "sum(add(_version_, 1))");
     req->execute();
+    if (use == 6) {  // typed, it is no field but text
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      continue;
+    }
     EXPECT_FALSE(req->ok());
     EXPECT_NE(std::string::npos, req->errorMsg().find("Field '_version_' is retrieval-only"));
   }
 }
 
-// Every document exposes its request birth, including allow_dups documents.
+// Every document exposes its request birth.
 TEST_F(IndexWriterTest, versionFieldOverwrite) {
   using namespace luxir::test;
   
   CollectionHelper helper("main");
 
   Doc doc1 = flatdoc("id", "doc1", "text_w", "hello world");
-  auto result1 = helper.index(doc1, UpdateMessage::COMMIT, false);
+  auto result1 = helper.index(doc1, UpdateMessage::COMMIT);
 
   Doc doc2 = flatdoc("id", "doc2", "text_w", "hello version world");
-  auto result2 = helper.index(doc2, UpdateMessage::COMMIT, true);
+  auto result2 = helper.index(doc2, UpdateMessage::COMMIT);
 
   Doc doc3 = flatdoc("id", "doc3", "text_w", "hello third world");
-  auto result3 = helper.index(doc3, UpdateMessage::COMMIT, true);
+  auto result3 = helper.index(doc3, UpdateMessage::COMMIT);
   
   EXPECT_GT(result3.updateVersion, result2.updateVersion);
 
@@ -1550,7 +2093,7 @@ TEST_F(IndexWriterTest, versionFieldOverwrite) {
 
   // Now index doc2 again with overwrite
   Doc doc2Overwrite = flatdoc("id", "doc2", "text_w", "hello version world again");
-  helper.index(doc2Overwrite, UpdateMessage::COMMIT, true);
+  helper.index(doc2Overwrite, UpdateMessage::COMMIT);
   req = LocalReq::create(helper.getSearchEngine());
   req->collection("main").topDocs("q").allQuery().fields({"id", "text_w", "_version_"}).limit(-1);
   req->execute();
@@ -1577,7 +2120,7 @@ TEST_F(IndexWriterTest, requestBirthsCoverIdlessSlots) {
     flatdoc("text_w", "anonymous filler"),
     flatdoc("id", "sv1", "text_w", "versioned target"),
   };
-  helper.indexAll(docs, UpdateMessage::COMMIT, true);
+  helper.indexAll(docs, UpdateMessage::COMMIT);
 
   // Deleting the versioned doc reads its version during applyDeletes.
   helper.deleteById("sv1", UpdateMessage::COMMIT);
@@ -1610,15 +2153,15 @@ TEST_F(IndexWriterTest, deletionInfrastructure) {
 
   // Add 3 documents with versions (overwrite=true adds _version_ field)
   Doc doc1 = flatdoc("id", "doc1", "text_w", "hello world");
-  helper.index(doc1, UpdateMessage::COMMIT, true);
+  helper.index(doc1, UpdateMessage::COMMIT);
 
   // for now, put the doc to be deleted in a seg with another doc since we
   // haven't implemented the logic to drop an entire segment!
   Doc doc2 = flatdoc("id", "doc2", "text_w", "goodbye world");
-  helper.index(doc2, UpdateMessage::NO_COMMIT, true);
+  helper.index(doc2, UpdateMessage::NO_COMMIT);
 
   Doc doc3 = flatdoc("id", "doc3", "text_w", "test document");
-  auto result3 = helper.index(doc3, UpdateMessage::COMMIT, true);
+  auto result3 = helper.index(doc3, UpdateMessage::COMMIT);
 
   
   // Delete doc2
@@ -1650,7 +2193,7 @@ TEST_F(IndexWriterTest, deletionInfrastructure) {
       EXPECT_EQ(segment.numLive(), segInfo.live_docs);
       
       // Verify delete bitmap functionality
-      int32_t numDocs = segment.postingsReader().maxDoc();
+      int32_t numDocs = segment.maxDoc();
       int32_t deletedCount = 0;
       
       auto* liveDocs = segment.liveDocs();
@@ -1757,11 +2300,11 @@ TEST_F(IndexWriterTest, deletionInfrastructure) {
   
   // Add another document to force another commit, which should wait long enough for the segment to be deleted.
   Doc doc4 = flatdoc("id", "doc4", "text_w", "final document");
-  helper.index(doc4, UpdateMessage::COMMIT, true);
+  helper.index(doc4, UpdateMessage::COMMIT);
   
   // Verify that the index files for the deleted segment have actually been removed
   // The deletePrefix method should have removed all files starting with the segment prefix
-  std::string deletedPrefix = Postings::getIndexFileNamePrefix(deletedSegmentId);
+  std::string deletedPrefix = Postings::getIndexFileNamePrefix(deletedSegmentId, 1);
 
   // Check that no files exist with the deleted segment prefix
   // Use the Directory's listFiles method to get all files
@@ -1792,20 +2335,20 @@ TEST_F(IndexWriterTest, testMissingFiles) {
 
   // Test missingFileOK = false (should throw on missing files)
   EXPECT_THROW({
-      auto reader1 = PostingsReader::create(testDir, 999, false);  // non-existent segment
+      auto reader1 = SegmentCore::create(testDir, 999, 1, false);  // non-existent segment
   }, std::filesystem::filesystem_error);
 
   // Test missingFileOK = true (should return nullptr on missing files)
-  auto reader2 = PostingsReader::create(testDir, 999, true);
+  auto reader2 = SegmentCore::create(testDir, 999, 1, true);
   EXPECT_EQ(reader2, nullptr);
 
   // Test missingFileOK = false (should throw on missing files)
   EXPECT_THROW({
-      auto liveDocs1 = LiveDocs::create(testDir, 999, 1, 10, false);  // non-existent segment
+      auto liveDocs1 = LiveDocs::create(testDir, 999, 1, 1, 1, 10, 9, 32, false);  // non-existent segment
   }, std::filesystem::filesystem_error);
 
   // Test missingFileOK = true (should return nullptr on missing files)
-  auto liveDocs2 = LiveDocs::create(testDir, 999, 1, 10, true);
+  auto liveDocs2 = LiveDocs::create(testDir, 999, 1, 1, 1, 10, 9, 32, true);
   EXPECT_EQ(liveDocs2, nullptr);
 }
 
@@ -1827,7 +2370,7 @@ static void runMultithreadedUpdates(uint64_t seed, int mergeFailPercent, int upd
   CollectionHelper helper("main");
 
   auto indexWriter = helper.getIndexWriter();
-  indexWriter->mergePolicy->setMergeFactor(3);  // low merge factor to stress merge concurrency with other operations
+  indexWriter->setMergeFactor(3);  // low merge factor to stress merge concurrency with other operations
 
   std::atomic<int> injectedDocFailures{0};
   std::atomic<int> forceMergesRequested{0};
@@ -1941,7 +2484,7 @@ static void runMultithreadedUpdates(uint64_t seed, int mergeFailPercent, int upd
           if (operation == 0) { // Index
             uint32_t maxSegments = nextCommitMaxSegments(r);
             Doc doc = flatdoc("id", docId);
-            auto result = helper.index(doc, UpdateMessage::COMMIT, true, maxSegments);
+            auto result = helper.index(doc, UpdateMessage::COMMIT, maxSegments);
             checkCommittedResponse(maxSegments, result);
             // TODO: expose and get LuxirError for actual error message / stack trace.
             docVersions[localDoc] = result.updateVersion;
@@ -2011,7 +2554,7 @@ static void runMultithreadedUpdates(uint64_t seed, int mergeFailPercent, int upd
             if (r.rint(2) == 0) {
               // Single doc that fails on an unknown field.
               Doc doc = flatdoc("id", docId, "no_such_field", "boom");
-              auto result = helper.index(doc, UpdateMessage::COMMIT, true, maxSegments);
+              auto result = helper.index(doc, UpdateMessage::COMMIT, maxSegments);
               recordForceMergeResponse(maxSegments, result);
               ASSERT_FALSE(result.success);
               ASSERT_EQ(luxir::api::UpdateResponse_::Status::ERROR, result.status);
@@ -2025,7 +2568,6 @@ static void runMultithreadedUpdates(uint64_t seed, int mergeFailPercent, int upd
               CollectionHelper::UpdateBuilder b;
               b.add(flatdoc("id", otherId));
               b.add(flatdoc("id", docId, "no_such_field", "boom"));
-              b.overwrite(true);  // allow_dups = false
               b.allOrNone(true);
               b.commit(false, maxSegments);
               auto result = helper.submit(b);
@@ -2040,7 +2582,7 @@ static void runMultithreadedUpdates(uint64_t seed, int mergeFailPercent, int upd
           }
 
           Doc doc = flatdoc("id", docId);
-          auto result = helper.index(doc, UpdateMessage::COMMIT, true, maxSegments);
+          auto result = helper.index(doc, UpdateMessage::COMMIT, maxSegments);
           checkCommittedResponse(maxSegments, result);
           // TODO: expose and get LuxirError for actual error message / stack trace.
           docVersions[localDoc] = result.updateVersion;
@@ -2142,17 +2684,17 @@ TEST_F(IndexWriterTest, segmentMergerWithDeletes) {
   CollectionHelper helper("main");
   
   auto indexWriter = helper.getIndexWriter();
-  indexWriter->mergePolicy->setMergeFactor(3);
+  indexWriter->setMergeFactor(3);
   
   // Create first segment with doc1
   Doc doc1 = flatdoc("id", "doc1", "text_w", "hello world");
-  helper.index(doc1, UpdateMessage::COMMIT, true);
+  helper.index(doc1, UpdateMessage::COMMIT);
   
   // Create second segment with doc2 and doc3 together (tests reordering when doc2 is deleted)
   Doc doc2 = flatdoc("id", "doc2", "text_w", "goodbye world");
   Doc doc3 = flatdoc("id", "doc3", "text_w", "test document");
-  helper.index(doc2, UpdateMessage::NO_COMMIT, true);
-  helper.index(doc3, UpdateMessage::COMMIT, true);
+  helper.index(doc2, UpdateMessage::NO_COMMIT);
+  helper.index(doc3, UpdateMessage::COMMIT);
   
   // Verify we have 2 segments
   auto reader1 = indexWriter->snapshots.readers.getReader();
@@ -2179,7 +2721,7 @@ TEST_F(IndexWriterTest, segmentMergerWithDeletes) {
   
   // Add third segment to trigger merge (3 segments total, mergeFactor=3)
   Doc doc4 = flatdoc("id", "doc4", "text_w", "trigger merge");
-  helper.index(doc4, UpdateMessage::COMMIT, true);
+  helper.index(doc4, UpdateMessage::COMMIT);
   
   // Wait for merge to complete
   indexWriter->updateGraph->wait_for_all();
@@ -2241,7 +2783,7 @@ TEST_F(IndexWriterTest, segmentMergerPositions) {
   CollectionHelper helper("main");
 
   auto indexWriter = helper.getIndexWriter();
-  indexWriter->mergePolicy->setMergeFactor(numSegs);
+  indexWriter->setMergeFactor(numSegs);
 
   // Track which documents we're deleting for verification later
   std::set<std::string> deletedIds;
@@ -2262,7 +2804,7 @@ TEST_F(IndexWriterTest, segmentMergerPositions) {
       textField += idStr;
       Doc d = flatdoc("id", idStr, "text_w", textField);
       // LOG_DEBUG("Indexing doc:{} text_w:{}", idStr, textField);
-      helper.index(d, UpdateMessage::NO_COMMIT, true);
+      helper.index(d, UpdateMessage::NO_COMMIT);
     }
     // now delete some random document in this segment
     // don't delete all of them since we want enough segments to merge together.
@@ -2359,7 +2901,7 @@ TEST_F(IndexWriterTest, segmentMergerPositions) {
 // Test deletes by docid during indexing (when something goes wrong)
 TEST_F(IndexWriterTest, inverterDeletes) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   
   // Get an inverter and index some documents, marking some as deleted
@@ -2432,7 +2974,7 @@ TEST_F(IndexWriterTest, inverterDeletes) {
 // to 0, so every segment passed 0 < V and was always a delete candidate.
 TEST_F(IndexWriterTest, deleteCandidacyGatedByMinVersion) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
 
   std::set<int64_t> applied;  // segIds the delete was applied to this commit
@@ -2495,7 +3037,7 @@ TEST_F(IndexWriterTest, obtainInverterReusesOldestIdle) {
   for (size_t oldest = 0; oldest < 4; oldest++) {
     SCOPED_TRACE(oldest);
     RAMDir dir;
-    CommitSnapshotRegistry iwSnapshots(dir);
+    CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
     IndexWriter iw(iwSnapshots);
     std::vector<Inverter*> inverters;
     for (size_t i = 0; i < 4; i++) {
@@ -2520,7 +3062,7 @@ TEST_F(IndexWriterTest, idRangeClipsDeleteSelection) {
     SCOPED_TRACE(wideEnvelope);
     test::CollectionHelper helper;
     auto iw = helper.getIndexWriter();
-    iw->mergePolicy->setMergeFactor(100);
+    iw->setMergeFactor(100);
     ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "a"), test::flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
     auto* disjoint = iw->segInfos.begin()->second.get();
     ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "x"), test::flatdoc("id", "y")}, UpdateMessage::COMMIT).success);
@@ -2531,8 +3073,8 @@ TEST_F(IndexWriterTest, idRangeClipsDeleteSelection) {
                                                : std::vector<std::string>{"x"}, UpdateMessage::COMMIT).success);
     EXPECT_EQ(wideEnvelope ? 2 : 1, applied.load());
     EXPECT_EQ(0, disjoint->liveGen);
-    EXPECT_EQ(nullptr, disjoint->sharedPostingsReader.load());
-    EXPECT_EQ(nullptr, iw->dir.openFile(Postings::getLiveDocsFileName(Postings::getSortableString(disjoint->segId), 1)));
+    EXPECT_EQ(nullptr, disjoint->sharedSegmentCore.load());
+    EXPECT_EQ(nullptr, iw->dir.openFile(Postings::getLiveDocsFileName(Postings::segmentKey(disjoint->segId, 1), 1, 1)));
     EXPECT_EQ(3, iw->snapshots.readers.getReader()->liveDocs());
     helper.clear();
   }
@@ -2542,7 +3084,7 @@ TEST_F(IndexWriterTest, idRangeUsesFittedTerms) {
   test::CollectionHelper helper;
   std::string first = std::string(300, 'x') + "first", second = std::string(300, 'x') + "second";
   ASSERT_TRUE(helper.indexAll({test::flatdoc("id", first, "state_s", "first"),
-                               test::flatdoc("id", second, "state_s", "second")}, UpdateMessage::COMMIT, true).success);
+                               test::flatdoc("id", second, "state_s", "second")}, UpdateMessage::COMMIT).success);
   auto range = helper.getIndexWriter()->segInfos.begin()->second->idRange.load();
   ASSERT_NE(nullptr, range);
   EXPECT_LT(range->max.size(), first.size());
@@ -2559,7 +3101,7 @@ TEST_F(IndexWriterTest, idRangeTracksMergeAndReopen) {
   LuxirNode node;
   test::CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(100);
+  iw->setMergeFactor(100);
   ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "a"), test::flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "y"), test::flatdoc("id", "z")}, UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.deleteByIds({"a", "z"}, UpdateMessage::COMMIT).success);
@@ -2569,6 +3111,8 @@ TEST_F(IndexWriterTest, idRangeTracksMergeAndReopen) {
   ASSERT_NE(nullptr, range);
   EXPECT_EQ("b", range->min);
   EXPECT_EQ("y", range->max);
+  uint64_t blocks = iw->segInfos.begin()->second->idDictionaryBlocks.load();
+  ASSERT_GT(blocks, 0u);
   iw->close();
   IndexWriter reopened(iw->snapshots);
   auto& seg = *reopened.segInfos.begin()->second;
@@ -2583,6 +3127,7 @@ TEST_F(IndexWriterTest, idRangeTracksMergeAndReopen) {
   EXPECT_FALSE(range->empty);
   EXPECT_EQ("b", range->min);
   EXPECT_EQ("y", range->max);
+  EXPECT_EQ(blocks, seg.idDictionaryBlocks.load());
 }
 
 
@@ -2606,13 +3151,13 @@ TEST_F(IndexWriterTest, overwriteSurvivesCommitAheadOfOlderUpdate) {
   LuxirNode node;
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(1000);
+  iw->setMergeFactor(1000);
   ASSERT_TRUE(helper.index(flatdoc("id", "seed")).success);
 
   TimedCommitMessage earlyCommit;
   CollectionHelper::UpdateBuilder olderRequest, newerRequest;
-  olderRequest.add(flatdoc("id", "dup")).overwrite().commitWithin(60000);
-  newerRequest.add(flatdoc("id", "dup")).overwrite();
+  olderRequest.add(flatdoc("id", "dup")).commitWithin(60000);
+  newerRequest.add(flatdoc("id", "dup"));
   GatedUpdate older(&olderRequest.finish()), newer(&newerRequest.finish());
   std::latch releaseCommit(1), releaseOlder(1);
   std::promise<void> commitEntered;
@@ -2681,7 +3226,7 @@ TEST_F(IndexWriterTest, overwriteKeepsNewestVersionWithinInverter) {
     iw->releaseInverter(inv);
   }
   helper.commit();
-  auto& runs = iw->snapshots.readers.getReader()->segments()[0].postingsReader().versionRuns();
+  auto& runs = iw->snapshots.readers.getReader()->segments()[0].segmentCore().versionRuns();
   VersionRuns::Cursor cursor(runs);
   EXPECT_EQ(3, cursor.birth(1));
   EXPECT_EQ(2, cursor.birth(2));
@@ -2699,8 +3244,8 @@ TEST_F(IndexWriterTest, publicationSnapshotsDeletesAndRetainsUnflushedPrefix) {
   LuxirNode node;
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(1000);
-  ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT, true).success);
+  iw->setMergeFactor(1000);
+  ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).success);
 
   auto& older = iw->obtainInverter(2);
   auto& newer = iw->obtainInverter(3);
@@ -2738,7 +3283,7 @@ TEST_F(IndexWriterTest, failedDeleteApplicationRetainsDeletesForRetry) {
   LuxirNode node;
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT, true).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).success);
   Signal::listen("deleteAppliedToSegment", [](void*, void*, void*) -> void* {
     throw std::runtime_error("injected delete application failure");
   });
@@ -2760,16 +3305,17 @@ TEST_F(IndexWriterTest, liveDocsCreationFailureRetainsDeletesForRetry) {
   LuxirConfig config;
   config.store.checked_dir.sync = "throw";
   LuxirNode node(config);
+  holdDeletePasses(node);
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(1000);
+  iw->setMergeFactor(1000);
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "dup"), flatdoc("id", "dup"), flatdoc("id", "keep")},
-                             UpdateMessage::COMMIT, true).success);
+                             UpdateMessage::COMMIT).success);
   iw->updateGraph->wait_for_all();
   ASSERT_EQ(1, iw->segInfos.size());
   auto& seg = *iw->segInfos.begin()->second;
   auto reader = iw->snapshots.readers.getReader();
-  auto failedName = Postings::getLiveDocsFileName(Postings::getSortableString(seg.segId), 2);
+  auto failedName = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, 1), 2, 1);
   {
     auto fault = failFileCreation(iw->dir, failedName);
     ExpectLog quiet("Failed to create liveDocs file");
@@ -2784,8 +3330,44 @@ TEST_F(IndexWriterTest, liveDocsCreationFailureRetainsDeletesForRetry) {
   EXPECT_EQ(1, seg.liveGen);
   EXPECT_EQ(nullptr, iw->dir.openFile(failedName));
   helper.commit();
+  EXPECT_EQ(3u, seg.liveGen);
   EXPECT_EQ(1, iw->snapshots.readers.getReader()->liveDocs());
   expectValidInventory(iw->dir, *readDurableIndexInfo(iw->dir));
+}
+
+TEST_F(IndexWriterTest, failedLiveDocsInstallSkipsTheAttemptedGeneration) {
+  using namespace luxir::test;
+  LuxirNode node;
+  holdDeletePasses(node);
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
+  {
+    Signal::listen("liveDocsInstall", [](void*, void*, void*) -> void* {
+      throw std::runtime_error("injected live docs install failure");
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("liveDocsInstall"); });
+    ExpectLog quiet("injected live docs install failure");
+    auto result = helper.deleteById("b", UpdateMessage::COMMIT);
+    ASSERT_FALSE(result.success);
+    EXPECT_NE(std::string::npos, result.error_message.find("internal error (ref")) << result.error_message;
+  }
+  auto writer = helper.getIndexWriter();
+  ASSERT_EQ(1u, writer->segInfos.size());
+  const auto& seg = *writer->segInfos.begin()->second;
+  EXPECT_EQ(1u, seg.liveGen);
+  EXPECT_EQ(2, seg.liveDocs);
+  EXPECT_TRUE(seg.unsyncedFiles.empty());
+  auto state = IncarnationState::read(writer->dir);
+  ASSERT_TRUE(state);
+  auto abandoned = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), 2, state->value.epoch);
+  EXPECT_FALSE(writer->dir.openFile(abandoned));
+  CollectionHelper::UpdateBuilder retry;
+  ASSERT_TRUE(helper.submit(retry.commit()).success);
+  auto after = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(1u, after->segments.size());
+  EXPECT_EQ(3u, after->segments[0].live_gen);
+  EXPECT_EQ(1, writer->snapshots.readers.getReader()->liveDocs());
 }
 
 TEST_F(IndexWriterTest, liveDocsCreationFailureAbortsFlush) {
@@ -2795,17 +3377,17 @@ TEST_F(IndexWriterTest, liveDocsCreationFailureAbortsFlush) {
   LuxirNode node(config);
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(1000);
-  ASSERT_TRUE(helper.index(flatdoc("id", "keep"), UpdateMessage::COMMIT, true).success);
+  iw->setMergeFactor(1000);
+  ASSERT_TRUE(helper.index(flatdoc("id", "keep"), UpdateMessage::COMMIT).success);
   iw->updateGraph->wait_for_all();
   int64_t reserved = node.getIndexRamBudget().reservedBytes();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "dup"), flatdoc("id", "dup")},
-                             UpdateMessage::NO_COMMIT, true).success);
+                             UpdateMessage::NO_COMMIT).success);
   iw->updateGraph->wait_for_all();
   ASSERT_EQ(1, iw->idleInverters.size());
   auto* inverter = iw->idleInverters.begin()->first;
   uint64_t segId = inverter->getPostingsWriter().segId;
-  auto failedName = Postings::getLiveDocsFileName(Postings::getSortableString(segId), 1);
+  auto failedName = Postings::getLiveDocsFileName(Postings::segmentKey(segId, 1), 1, 1);
   {
     Signal::listen("checkedCreateFile", [&](void* source, void* name, void*) -> void* {
       if (source != &iw->dir || *(std::string_view*)name != failedName) return nullptr;
@@ -2822,20 +3404,245 @@ TEST_F(IndexWriterTest, liveDocsCreationFailureAbortsFlush) {
     iw->updateGraph->wait_for_all();
   }
   EXPECT_FALSE(iw->segInfos.contains(segId));
-  EXPECT_TRUE(segmentPrefixAbsent(iw->dir, segId));
+  EXPECT_TRUE(segmentPrefixAbsent(iw->dir, segId, 1));
   EXPECT_EQ(reserved, node.getIndexRamBudget().reservedBytes());
   EXPECT_EQ(0, node.getIndexRamBudget().drainingBytesCount());
   EXPECT_EQ(0, node.getIndexRamBudget().retainedDeleteBytesCount());
-  ASSERT_TRUE(helper.indexAll({flatdoc("id", "dup"), flatdoc("id", "dup")},
-                             UpdateMessage::COMMIT, true).success);
+  // The aborted segment held acknowledged updates: the writer must not go on.
+  ASSERT_NE(nullptr, iw->getFailureReason());
+  EXPECT_FALSE(helper.index(flatdoc("id", "next"), UpdateMessage::COMMIT, true).success);
   expectValidInventory(iw->dir, *readDurableIndexInfo(iw->dir));
+}
+
+// An update acknowledged without a commit must not vanish when its inverter's
+// flush fails: a later commit must not report success without it.
+TEST_F(IndexWriterTest, abortedFlushFailsWriter) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  ASSERT_TRUE(helper.index(flatdoc("id", "acked")).success);
+  iw->updateGraph->wait_for_all();
+  ASSERT_EQ(1, iw->idleInverters.size());
+  auto* postings = &iw->idleInverters.begin()->first->getPostingsWriter();
+  {
+    Signal::listen("postingsBeforeCollapse", [&](void* source, void*, void*) -> void* {
+      if (source == postings) throw std::runtime_error("injected flush failure");
+      return nullptr;
+    });
+    auto fault = scope_guard([] { Signal::unlisten("postingsBeforeCollapse"); });
+    ExpectLog quiet("injected flush failure");
+    // A flush no commit waits on, as a size or RAM-pressure flush would be.
+    iw->releaseInverter(iw->obtainInverter(), true);
+    iw->updateGraph->wait_for_all();
+  }
+  ASSERT_NE(nullptr, iw->getFailureReason());
+  CollectionHelper::UpdateBuilder commit;
+  commit.commit();
+  EXPECT_FALSE(helper.submit(commit).success);
+}
+
+TEST_F(IndexWriterTest, soleFailedFlushRunsNoCommit) {
+  using namespace luxir::test;
+  for (bool ambiguous : {false, true}) {
+    SCOPED_TRACE(ambiguous);
+    LuxirNode node;
+    CollectionHelper helper(node);
+    auto iw = helper.getIndexWriter();
+    auto before = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(before);
+    {
+      Signal::listen("postingsBeforeCollapse", [=](void*, void*, void*) -> void* {
+        if (ambiguous) throw PublicationOutcomeUnknown("injected file PUT outcome");
+        throw FileIOException("injected file write failure");
+      });
+      auto unlisten = scope_guard([] { Signal::unlisten("postingsBeforeCollapse"); });
+      auto rejected = helper.indexAll({flatdoc("id", "failed")}, UpdateMessage::COMMIT, 1);
+      EXPECT_FALSE(rejected.success);
+      EXPECT_FALSE(rejected.commit);
+      EXPECT_EQ(ambiguous ? "publication_unknown" : "internal", rejected.error_code);
+    }
+    auto after = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(after);
+    EXPECT_EQ(before->bytes, after->bytes);
+    EXPECT_FALSE(iw->isClosed());
+    auto next = helper.index(flatdoc("id", "next"), UpdateMessage::COMMIT);
+    ASSERT_TRUE(next.success);
+    EXPECT_TRUE(next.commit);
+    EXPECT_EQ(std::multiset<std::string>{"next"}, publishedIds(helper));
+  }
+}
+
+TEST_F(IndexWriterTest, failingFlushDuringCommitAdoption) {
+  using namespace luxir::test;
+  for (bool disown : {false, true}) {
+    SCOPED_TRACE(disown);
+    LuxirNode node;
+    CollectionHelper helper(node);
+    auto iw = helper.getIndexWriter();
+    ASSERT_TRUE(helper.index(flatdoc("id", "acked")).success);
+    SignalGate flush("postingsBeforeCollapse", 1, 1, nullptr, true);
+    SignalGate adopting("commitWaitingForMerges", 1, 1, nullptr, disown);
+    iw->releaseInverter(iw->obtainInverter(), true);
+    auto commit = std::async(std::launch::async, [&] {
+      CollectionHelper::UpdateBuilder empty;
+      return helper.submit(empty.commit(true));
+    });
+    auto unblock = scope_guard([&] { flush.open(); adopting.open(); });
+    ASSERT_TRUE(flush.wait());
+    ASSERT_TRUE(adopting.wait());
+    flush.open();
+    adopting.open();
+    auto rejected = commit.get();
+    EXPECT_FALSE(rejected.success);
+    EXPECT_FALSE(rejected.commit);
+    iw->testDrain();
+    EXPECT_TRUE(iw->isClosed());
+  }
+}
+
+TEST_F(IndexWriterTest, rejectedBusyFlushReleasesAttachedCommit) {
+  using namespace luxir::test;
+  for (bool fenced : {false, true}) {
+    SCOPED_TRACE(fenced);
+    ProbeUpdate commit;
+    commit.commit = UpdateMessage::COMMIT;
+    commit.waitForMerges = true;
+    auto completed = commit.completed.get_future();
+    LuxirNode node;
+    CollectionHelper helper(node);
+    auto iw = helper.getIndexWriter();
+    ASSERT_TRUE(helper.index(flatdoc("id", "acked")).success);
+    auto before = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(before);
+    auto& busy = iw->obtainInverter();
+    bool released = false;
+    auto unblock = scope_guard([&] { if (!released) iw->releaseInverter(busy); });
+    SignalGate attached("commitWaitingForMerges");
+    ASSERT_TRUE(iw->submitUpdate(&commit));
+    ASSERT_TRUE(attached.wait());
+    int submissions = 0;
+    Signal::listen("rejectBusyFlushSubmission", [&](void* owner, void* inverter, void*) -> void* {
+      if (owner != iw.get()) return nullptr;
+      ++submissions;
+      return inverter;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("rejectBusyFlushSubmission"); });
+    if (fenced) iw->fail("test fence before release");
+    released = true;
+    EXPECT_NO_THROW(iw->releaseInverter(busy));
+    ASSERT_EQ(std::future_status::ready, completed.wait_for(std::chrono::seconds(10)));
+    iw->testDrain();
+    EXPECT_EQ(1, commit.completions.load());
+    ASSERT_TRUE(commit.result.errored());
+    if (fenced) {
+      EXPECT_EQ("writer_closed", commit.result.getError()->info.code);
+    }
+    EXPECT_EQ(fenced ? 0 : 1, submissions);
+    EXPECT_FALSE(commit.resultingCommit);
+    EXPECT_TRUE(iw->isClosed());
+    auto after = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(after);
+    EXPECT_EQ(before->bytes, after->bytes);
+  }
+}
+
+TEST_F(IndexWriterTest, failedFlushCauseIsPrivateOnLaterRpc) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.index(flatdoc("id", "acked")).success);
+  Signal::listen("postingsBeforeCollapse", [](void*, void*, void*) -> void* {
+    throw PublicationOutcomeUnknown("injected PUT of private/prefix/file");
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("postingsBeforeCollapse"); });
+  auto rejected = helper.indexAll({}, UpdateMessage::COMMIT);
+  ASSERT_FALSE(rejected.success);
+  EXPECT_FALSE(rejected.commit);
+  EXPECT_EQ("publication_unknown", rejected.error_code);
+  EXPECT_FALSE(rejected.error_message.contains("private/prefix/file"));
+
+  GRPCServer server(node, 2);
+  std::thread serving([&] { server.run(); });
+  auto shutdown = scope_guard([&] { server.shutdown(); serving.join(); });
+  ASSERT_TRUE(server.waitForStart());
+  auto channel = grpc::CreateChannel("localhost:" + std::to_string(server.getPort()), grpc::InsecureChannelCredentials());
+  grpc::ClientContext context;
+  Reply<api::UpdateResponse> reply;
+  CollectionHelper::UpdateBuilder next;
+  auto status = hppUnaryCall(channel.get(), rpc::Update, &context, next.add(flatdoc("id", "next")).finish(), &reply);
+  EXPECT_FALSE(status.ok());
+  EXPECT_TRUE(status.error_message().contains("a flush lost acknowledged updates"));
+  EXPECT_FALSE(status.error_message().contains("private/prefix/file"));
+}
+
+TEST_F(IndexWriterTest, commitAdoptsCleanupOfRejectedRequest) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  SignalGate cleanup("beforeFlushInstall", 1, 1);
+  ProbeUpdate rejected;
+  rejected.commit = UpdateMessage::COMMIT;
+  rejected.body = [&] {
+    auto& inverter = iw->obtainInverter(rejected.updateVersion);
+    auto failure = std::make_exception_ptr(FileIOException("injected failed update"));
+    inverter.fail(failure);
+    iw->releaseInverter(inverter, true);
+    std::rethrow_exception(failure);
+  };
+  ASSERT_TRUE(completes(rejected, *iw));
+  ASSERT_TRUE(rejected.result.errored());
+  EXPECT_FALSE(rejected.resultingCommit);
+  ASSERT_TRUE(cleanup.wait());
+
+  SignalGate adopted("commitWaitingForMerges");
+  auto commit = std::async(std::launch::async, [&] {
+    CollectionHelper::UpdateBuilder next;
+    return helper.submit(next.add(flatdoc("id", "next")).commit(true));
+  });
+  auto unblock = scope_guard([&] { cleanup.open(); });
+  ASSERT_TRUE(adopted.wait());
+  EXPECT_EQ(std::future_status::timeout, commit.wait_for(std::chrono::seconds::zero()));
+  cleanup.open();
+  auto result = commit.get();
+  EXPECT_TRUE(result.success);
+  EXPECT_TRUE(result.commit);
+  EXPECT_FALSE(iw->isClosed());
+  EXPECT_EQ(std::multiset<std::string>{"next"}, publishedIds(helper));
+}
+
+// A request failing on an inverter only it used loses no acknowledged work.
+TEST_F(IndexWriterTest, requestFailureFailsWriterOnlyOnSharedInverter) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter iw(snapshots);
+  auto failure = std::make_exception_ptr(std::runtime_error("injected request failure"));
+  auto& alone = iw.obtainInverter(1);
+  alone.fail(failure);
+  iw.releaseInverter(alone, true);
+  iw.updateGraph->wait_for_all();
+  EXPECT_EQ(nullptr, iw.getFailureReason());
+
+  auto& acked = iw.obtainInverter(2);
+  acked.startDoc();
+  acked.getIndexHandler("id").index(acked, "a");
+  acked.finishDoc();
+  iw.releaseInverter(acked);
+  auto& shared = iw.obtainInverter(3);
+  ASSERT_EQ(&acked, &shared);
+  shared.fail(failure);
+  iw.releaseInverter(shared, true);
+  iw.updateGraph->wait_for_all();
+  ASSERT_NE(nullptr, iw.getFailureReason());
+  EXPECT_THROW(iw.commit(), IndexWriterClosedError);
 }
 
 TEST_F(IndexWriterTest, durableVersionIncludesDeletesAndNeverRegresses) {
   using namespace luxir::test;
   RAMDir dir;
   {
-    CommitSnapshotRegistry iwSnapshots(dir);
+    CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
     IndexWriter iw(iwSnapshots);
     auto& future = iw.obtainInverter(1);
     future.startDoc();
@@ -2877,7 +3684,7 @@ TEST_F(IndexWriterTest, mergingDeleteListsPreservesSharedInputs) {
     LuxirNode node;
     CollectionHelper helper(node);
     auto iw = helper.getIndexWriter();
-    ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).success);
     iw->updateGraph->wait_for_all();
     ASSERT_EQ(1, iw->segInfos.size());
 
@@ -2920,11 +3727,11 @@ TEST_F(IndexWriterTest, removeFields) {
     "int_i", 42,
     "int_is", std::vector<int64_t>{100, 200, 300}
   );
-  helper.index(bigDoc, UpdateMessage::COMMIT, true);
+  helper.index(bigDoc, UpdateMessage::COMMIT);
   
   // Add dummy document to prevent empty segment
   Doc dummyDoc = flatdoc("id", "doc2");
-  helper.index(dummyDoc, UpdateMessage::NO_COMMIT, true);
+  helper.index(dummyDoc, UpdateMessage::NO_COMMIT);
   
   // Delete the big document
   helper.deleteById("doc1", UpdateMessage::NO_COMMIT);
@@ -2955,7 +3762,7 @@ TEST_F(IndexWriterTest, removeFields) {
 // flushing segment may not be included in commit
 TEST_F(IndexWriterTest, concurrentFlushAndCommit) {
   RAMDir dir;
-  CommitSnapshotRegistry iwSnapshots(dir);
+  CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   int nDocs = 100;  // 100 docs was enough to reliably reproduce the issue with debug/asan at least
   
@@ -3051,7 +3858,7 @@ TEST_F(IndexWriterTest, testCoreGen) {
   firstBatch.push_back(flatdoc("id", "doc1"));
   firstBatch.push_back(flatdoc("id", "doc2"));
   firstBatch.push_back(flatdoc("id", "doc3"));
-  helper.indexAll(firstBatch, UpdateMessage::COMMIT, true);
+  helper.indexAll(firstBatch, UpdateMessage::COMMIT);
 
   auto reader2 = iw->snapshots.readers.getReader();
   EXPECT_EQ(initialCoreGen + 1, reader2->coreGen()); // First segment added
@@ -3073,7 +3880,7 @@ TEST_F(IndexWriterTest, testCoreGen) {
   std::vector<Doc> secondBatch;
   secondBatch.push_back(flatdoc("id", "doc4"));
   secondBatch.push_back(flatdoc("id", "doc5"));
-  helper.indexAll(secondBatch, UpdateMessage::COMMIT, true);
+  helper.indexAll(secondBatch, UpdateMessage::COMMIT);
 
   auto reader3 = iw->snapshots.readers.getReader();
   EXPECT_EQ(initialCoreGen + 2, reader3->coreGen()); // Second segment added
@@ -3110,12 +3917,12 @@ TEST_F(IndexWriterTest, testCoreGen) {
   }
 
   // Merge segments - this should increment coreGen
-  iw->mergePolicy->mergeFactor = 2; // Force merge
+  iw->setMergeFactor(2); // Force merge
   iw->mergeSegments();
 
   // Add a doc to trigger commit after merge
   Doc doc6 = flatdoc("id", "doc6", field, "test document 6");
-  helper.index(doc6, UpdateMessage::COMMIT, true);
+  helper.index(doc6, UpdateMessage::COMMIT);
 
   auto reader5 = iw->snapshots.readers.getReader();
   EXPECT_GT(reader5->coreGen(), coreGenBeforeDelete); // Merge changed segments
@@ -3150,7 +3957,7 @@ TEST_F(IndexWriterTest, manifestInventorySurvivesReopenAndMerge) {
     };
     std::map<std::string, std::pair<uint64_t, uint64_t>> before;
     {
-      CommitSnapshotRegistry writerSnapshots(*dir);
+      CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(*dir));
       IndexWriter writer(writerSnapshots);
       addDoc(writer);
       writer.commit();
@@ -3163,13 +3970,14 @@ TEST_F(IndexWriterTest, manifestInventorySurvivesReopenAndMerge) {
     {
       CommitSnapshotRegistry reopenedSnapshots(*dir);
       IndexWriter reopened(reopenedSnapshots);
-      auto& reopenedRuns = reopened.snapshots.readers.getReader()->segments()[0].postingsReader().versionRuns();
+      auto& reopenedRuns = reopened.snapshots.readers.getReader()->segments()[0].segmentCore().versionRuns();
       EXPECT_EQ(0, VersionRuns::Cursor(reopenedRuns).birth(0));
       reopened.commit();
       EXPECT_EQ(before, verify());
       reopened.mergeSegments();
       verify();
-      for (const auto& [name, descriptor] : before) EXPECT_EQ(nullptr, dir->openFile(name));
+      auto current = verify();
+      for (const auto& [name, descriptor] : before) EXPECT_EQ(current.contains(name), dir->openFile(name) != nullptr);
       std::vector<Directory::FileInfo> files;
       dir->listFiles(files);
       EXPECT_EQ(1, std::ranges::count_if(files, [](const auto& f) { return Manifest::generationOf(f.name) != 0; }));
@@ -3208,7 +4016,7 @@ TEST_F(IndexWriterTest, responsesIdentifyTheirPublishedSnapshot) {
 
 TEST_F(IndexWriterTest, failedSchemaChangeLeavesPublicationUntouched) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   auto before = test::readDurableIndexInfo(dir);
   auto schema = writer.getSchema();
@@ -3217,18 +4025,68 @@ TEST_F(IndexWriterTest, failedSchemaChangeLeavesPublicationUntouched) {
   }), SchemaError);
   auto after = test::readDurableIndexInfo(dir);
   EXPECT_EQ(before->index_gen, after->index_gen);
-  EXPECT_EQ(before->schema_gen, after->schema_gen);
+  EXPECT_EQ(before->schema->version.generation(), after->schema->version.generation());
   EXPECT_EQ(before->commit_time, after->commit_time);
   EXPECT_EQ(schema, writer.getSchema());
   writer.setSchema(schema);
   EXPECT_EQ(before->index_gen + 1, test::readDurableIndexInfo(dir)->index_gen);
-  EXPECT_EQ(before->schema_gen, schema->gen_);
+  EXPECT_EQ(before->schema->version.generation(), schema->gen_);
   EXPECT_NE(schema, writer.getSchema());
+}
+
+TEST_F(IndexWriterTest, commitFailingAfterAdoptionDisownsInverters) {
+  RAMDir dir;
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
+  std::latch flushStarted(1), releaseFlush(1);
+  IndexWriter writer(writerSnapshots);
+  addDoc(writer);  // idle inverter the commit adopts and starts flushing
+  auto unlisten = scope_guard([&] {
+    if (!releaseFlush.try_wait()) releaseFlush.count_down();
+    Signal::unlisten("segmentFlushBody");
+    Signal::unlisten("commitWaitingForMerges");
+  });
+  Signal::listen("segmentFlushBody", [&](void*, void*, void*) -> void* {
+    flushStarted.count_down();
+    releaseFlush.wait();
+    return nullptr;
+  });
+  Signal::listen("commitWaitingForMerges", [&](void*, void*, void*) -> void* {
+    throw std::runtime_error("commit admission failed for the test");
+  });
+  // Completes like a transport message: deletes itself, and with it the
+  // commit state the adopted inverter must no longer point at.
+  class SelfDeletingCommit final : public UpdateMessage {
+  public:
+    std::promise<bool> errored;
+    SelfDeletingCommit() {
+      commit = COMMIT;
+      waitForMerges = true;
+    }
+    void handle(IndexWriter& iw) override { unused(iw); }
+    void done(IndexWriter& iw) override {
+      unused(iw);
+      std::unique_ptr<SelfDeletingCommit> self(this);
+      errored.set_value(result.errored());
+    }
+  };
+  auto* commit = new SelfDeletingCommit();
+  auto errored = commit->errored.get_future();
+  ASSERT_TRUE(writer.submitUpdate(commit));
+  ASSERT_EQ(std::future_status::ready, errored.wait_for(std::chrono::seconds(10)));
+  EXPECT_TRUE(errored.get());
+  flushStarted.wait();
+  releaseFlush.count_down();
+  writer.testDrain();
+  // The flush finished on its own; a later commit publishes it normally.
+  auto later = writer.commit();
+  ASSERT_TRUE(later.has_value());
+  EXPECT_EQ(1u, writer.snapshots.readers.getReader()->segments().size());
+  writer.close();
 }
 
 TEST_F(IndexWriterTest, schemaPublicationDoesNotWaitForPendingMergeCommit) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   for (int i = 0; i < 2; i++) {
     addDoc(writer);
@@ -3258,7 +4116,10 @@ TEST_F(IndexWriterTest, schemaPublicationDoesNotWaitForPendingMergeCommit) {
     EXPECT_FALSE(commit.waitFor(std::chrono::milliseconds(0)));
     auto after = test::readDurableIndexInfo(dir);
     EXPECT_EQ(before->index_gen + 1, after->index_gen);
-    EXPECT_EQ(test::fileInventory(*before), test::fileInventory(*after));
+    auto beforeFiles = test::fileInventory(*before), afterFiles = test::fileInventory(*after);
+    beforeFiles.erase(std::string(before->schema_file.name));
+    afterFiles.erase(std::string(after->schema_file.name));
+    EXPECT_EQ(beforeFiles, afterFiles);
   }
   releaseMerge.count_down();
   schema.get();
@@ -3268,7 +4129,7 @@ TEST_F(IndexWriterTest, schemaPublicationDoesNotWaitForPendingMergeCommit) {
   Signal::unlisten("mergeStart");
   Signal::unlisten("commitWaitingForMerges");
   auto final = test::readDurableIndexInfo(dir);
-  EXPECT_EQ(writer.getSchema()->gen_, final->schema_gen);
+  EXPECT_EQ(writer.getSchema()->gen_, final->schema->version.generation());
   EXPECT_GT(final->index_gen, before->index_gen + 1);
 }
 
@@ -3278,7 +4139,7 @@ TEST_F(IndexWriterTest, durablePublicationFailureClosesWriter) {
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   auto fs = std::make_shared<FSDirectory>(path);
   CheckedDirectory dir(fs, CheckedDirMode::THROW);
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   auto before = test::readDurableIndexInfo(dir);
   auto originalSchema = writer.getSchema();
@@ -3286,7 +4147,7 @@ TEST_F(IndexWriterTest, durablePublicationFailureClosesWriter) {
   writerSnapshots.onChange = [&]() noexcept { changes++; };
   Signal::listen("manifestDurable", [&](void* source, void*, void*) -> void* {
     if (source != &writer) return nullptr; // another test's background merge
-    EXPECT_NE(nullptr, dir.openFile(Manifest::name(before->index_gen + 1), true));
+    EXPECT_NE(nullptr, dir.openFile(Manifest::name(before->index_gen + 1, before->writer_epoch), {.expectSynced = true}));
     throw std::runtime_error("injected publication failure");
   });
   auto unlisten = scope_guard([] { Signal::unlisten("manifestDurable"); });
@@ -3308,26 +4169,26 @@ TEST_F(IndexWriterTest, durablePublicationFailureClosesWriter) {
   EXPECT_EQ(visible->incarnation, next->incarnation);
 }
 
-TEST_F(IndexWriterTest, initialSchemaIsForCreationOnlyAndResetChangesIdentity) {
+TEST_F(IndexWriterTest, initialSchemaIsForCreationOnlyAndResetKeepsIncarnation) {
   RAMDir dir;
   auto schema = Schema::createDefaultSchema();
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots, schema);
   EXPECT_EQ(0u, schema->gen_);
   auto before = test::readDurableIndexInfo(dir);
   EXPECT_EQ(1u, before->index_gen);
   writer.testDeleteAllData();
   auto after = test::readDurableIndexInfo(dir);
-  EXPECT_NE(before->incarnation, after->incarnation);
-  EXPECT_EQ(1u, after->index_gen);
+  EXPECT_EQ(before->incarnation, after->incarnation);
+  EXPECT_GT(after->index_gen, before->index_gen);
   writer.close();
   EXPECT_THROW(IndexWriter(writerSnapshots, schema), std::invalid_argument);
   CommitSnapshotRegistry reopenedSnapshots(dir);
   IndexWriter reopened(reopenedSnapshots);
-  EXPECT_EQ(after->schema_gen, reopened.getSchema()->gen_);
+  EXPECT_EQ(after->schema->version.generation(), reopened.getSchema()->gen_);
 }
 
-TEST_F(IndexWriterTest, filesystemCommitsSyncCollapsedSegmentsAndDeletes) {
+TEST_F(IndexWriterTest, filesystemCommitsSyncSegmentDataAndDeletes) {
   auto path = std::filesystem::temp_directory_path() / "luxir-checked-commits";
   std::filesystem::remove_all(path);
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
@@ -3338,22 +4199,22 @@ TEST_F(IndexWriterTest, filesystemCommitsSyncCollapsedSegmentsAndDeletes) {
   LuxirNode node(config);
   test::CollectionHelper helper(node, "main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
-  Signal::listen("manifestWritten", [&](void* source, void*, void*) -> void* {
-    if (source == writer.get()) {
+  writer->setMergeFactor(100);
+  Signal::listen("publishWritten", [&](void* source, void*, void*) -> void* {
+    if (source == &writer->dir.underlying()) {
       auto manifest = test::readDurableIndexInfo(writer->dir);
       for (const auto& file : test::manifestFiles(*manifest)) {
-        EXPECT_NE(nullptr, writer->dir.openFile(file.name, true));
+        EXPECT_NE(nullptr, writer->dir.openFile(file.name, {.expectSynced = true}));
       }
     }
     return nullptr;
   });
-  auto unlisten = scope_guard([] { Signal::unlisten("manifestWritten"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishWritten"); });
   ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "keep"), test::flatdoc("id", "replace")},
                            UpdateMessage::COMMIT).success);
   for (int i = 0; i < 3; i++) {
     ASSERT_TRUE(helper.index(test::flatdoc("id", "replace", "body_t", "valid"),
-                             UpdateMessage::COMMIT, true).success);
+                             UpdateMessage::COMMIT).success);
     auto reader = writer->snapshots.readers.getReader();
     EXPECT_EQ(2, reader->liveDocs());
     auto manifest = test::readDurableIndexInfo(writer->dir);
@@ -3362,7 +4223,7 @@ TEST_F(IndexWriterTest, filesystemCommitsSyncCollapsedSegmentsAndDeletes) {
     EXPECT_TRUE(deletes);
     test::expectValidInventory(writer->dir, *manifest);
     for (const auto& file : test::manifestFiles(*manifest)) {
-      EXPECT_NE(nullptr, writer->dir.openFile(file.name, true));
+      EXPECT_NE(nullptr, writer->dir.openFile(file.name, {.expectSynced = true}));
     }
   }
   ASSERT_TRUE(helper.deleteById("replace", UpdateMessage::COMMIT).success);
@@ -3371,7 +4232,7 @@ TEST_F(IndexWriterTest, filesystemCommitsSyncCollapsedSegmentsAndDeletes) {
 
 TEST_F(IndexWriterTest, admittedCommitPublishesDuringClose) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   addDoc(writer);
   std::latch admitted(1), release(1);
@@ -3398,7 +4259,7 @@ TEST_F(IndexWriterTest, admittedCommitPublishesDuringClose) {
 
 TEST_F(IndexWriterTest, noCommitReturnsNoIdentity) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   auto before = test::readDurableIndexInfo(dir);
   EXPECT_FALSE(writer.commit(UpdateMessage::NO_COMMIT));
@@ -3410,7 +4271,7 @@ TEST_F(IndexWriterTest, recoverySkipsTornCandidatesAndChecksFallbackPresence) {
     SCOPED_TRACE(damage);
     RAMDir dir;
     {
-      CommitSnapshotRegistry writerSnapshots(dir);
+      CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
       IndexWriter writer(writerSnapshots);
       addDoc(writer);
       writer.commit();
@@ -3419,37 +4280,37 @@ TEST_F(IndexWriterTest, recoverySkipsTornCandidatesAndChecksFallbackPresence) {
     uint64_t candidate = before->index_gen + 1;
     std::vector<char> corrupt;
     if (damage == 1) {
-      auto bytes = dir.openFile(Manifest::name(before->index_gen))->read();
+      auto bytes = dir.readAll(Manifest::name(before->index_gen, before->writer_epoch)).value();
       corrupt.assign(bytes.begin(), bytes.end());
       corrupt.back() ^= 1;
     }
-    auto file = dir.createFile(Manifest::name(candidate));
+    auto file = dir.createFile(Manifest::name(candidate, 1));
     OutputStream out(file.get());
     if (corrupt.empty()) out.writeInt(42);
     else out.write(corrupt.data(), corrupt.size());
     out.close();
     dir.finishFile(*file);
+    IncarnationState::install(dir, Manifest::tip(candidate, 1));
     if (damage == 2) {
       ASSERT_TRUE(dir.deleteFile(before->segments.front().files.front().name));
-      CommitSnapshotRegistry snapshots(dir);
+      CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
       EXPECT_THROW(IndexWriter{snapshots}, std::runtime_error);
       EXPECT_THROW(IndexReader{dir}, std::runtime_error);
       continue;
     }
+    auto recovered = Manifest::load(dir);
+    EXPECT_EQ(before->index_gen, recovered.generation);
+    EXPECT_EQ(candidate, recovered.highestGeneration);
     CommitSnapshotRegistry recoveredSnapshots(dir);
-    IndexWriter recovered(recoveredSnapshots);
-    EXPECT_GT(recovered.snapshots.readers.getReader()->commitId(), candidate);
-    EXPECT_EQ(recovered.snapshots.readers.getReader()->commitId(), IndexReader(dir).commitId());
-    EXPECT_NE(before->incarnation, recovered.snapshots.snapshot()->id.incarnation);
-    EXPECT_EQ(1, recovered.snapshots.readers.getReader()->liveDocs());
-    EXPECT_GT(recovered.commit()->index_gen, candidate);
+    EXPECT_THROW(IndexWriter{recoveredSnapshots}, std::runtime_error);
+    EXPECT_EQ(1, IndexReader(dir).liveDocs());
   }
 }
 
 TEST_F(IndexWriterTest, newestManifestSelectionDoesNotReadData) {
   RAMDir dir;
   {
-    CommitSnapshotRegistry writerSnapshots(dir);
+    CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
     IndexWriter writer(writerSnapshots);
     addDoc(writer);
     writer.commit();
@@ -3464,7 +4325,7 @@ TEST_F(IndexWriterTest, newestManifestSelectionDoesNotReadData) {
 }
 
 TEST_F(IndexWriterTest, refusesIndexFilesWithoutManifest) {
-  for (auto name : {"s01_00", "commit_x", "commit_3.tmp"}) {
+  for (auto name : {"s01.1_00", "s01.1__L01.2", "s01.1__vec.title_v_02.3_00", "commit_3.1"}) {
     RAMDir dir;
     auto file = dir.createFile(name);
     OutputStream out(file.get());
@@ -3479,17 +4340,28 @@ TEST_F(IndexWriterTest, refusesIndexFilesWithoutManifest) {
 }
 
 TEST_F(IndexWriterTest, manifestEnospcLeavesWriterUsable) {
+  if (!std::filesystem::exists("/dev/full")) GTEST_SKIP() << "/dev/full is unavailable";
   auto path = std::filesystem::temp_directory_path() / "luxir-manifest-enospc";
   std::filesystem::remove_all(path);
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   auto fs = std::make_shared<FSDirectory>(path);
   CheckedDirectory dir(fs, CheckedDirMode::THROW);
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   auto before = test::readDurableIndexInfo(dir);
-  std::filesystem::create_symlink("/dev/full", path / (Manifest::name(before->index_gen + 1) + ".pending.tmp"));
+  Signal::listen("publishOpened", [&](void* source, void*, void* file) -> void* {
+    if (source == fs.get()) {
+      int full = ::open("/dev/full", O_WRONLY);
+      if (full < 0) throw FileIOException("cannot open /dev/full");
+      auto close = scope_guard([&] { ::close(full); });
+      if (::dup2(full, *(int*)file) < 0) throw FileIOException("cannot inject ENOSPC");
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishOpened"); });
   addDoc(writer);
   EXPECT_THROW(writer.commit(), std::runtime_error);
+  Signal::unlisten("publishOpened");
   EXPECT_FALSE(writer.isClosed());
   EXPECT_EQ(before->index_gen, test::readDurableIndexInfo(dir)->index_gen);
   EXPECT_EQ(0, writer.snapshots.readers.getReader()->liveDocs());
@@ -3499,9 +4371,9 @@ TEST_F(IndexWriterTest, manifestEnospcLeavesWriterUsable) {
 }
 
 TEST_F(IndexWriterTest, failuresBeforeDurabilityLeaveWriterUsable) {
-  for (auto signal : {"commitDataSync", "manifestWritten", "manifestSynced"}) {
+  for (auto signal : {"commitDataSync", "publishWritten", "publishSynced"}) {
     RAMDir dir;
-    CommitSnapshotRegistry writerSnapshots(dir);
+    CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
     IndexWriter writer(writerSnapshots);
     auto before = test::readDurableIndexInfo(dir);
     addDoc(writer);
@@ -3518,9 +4390,9 @@ TEST_F(IndexWriterTest, failuresBeforeDurabilityLeaveWriterUsable) {
 }
 
 TEST_F(IndexWriterTest, readersAndSchemaDoNotWaitForDataSync) {
-  for (auto signal : {"commitDataSync", "manifestWritten"}) {
+  for (auto signal : {"commitDataSync", "publishWritten"}) {
     RAMDir dir;
-    CommitSnapshotRegistry writerSnapshots(dir);
+    CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
     IndexWriter writer(writerSnapshots);
     addDoc(writer);
     auto before = writer.commit();
@@ -3572,7 +4444,7 @@ TEST_F(IndexWriterTest, fatalPublicationMakesCollectionUnavailable) {
 
 TEST_F(IndexWriterTest, admittedMergePublishesDuringClose) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   for (int i = 0; i < 2; i++) {
     addDoc(writer);
@@ -3608,7 +4480,7 @@ TEST_F(IndexWriterTest, snapshotRetirementPreservesMergeLiveDocs) {
   ASSERT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
   auto before = test::readDurableIndexInfo(writer->dir);
   const auto& seg = before->segments.front();
-  auto oldLiveDocs = Postings::getLiveDocsFileName(Postings::getSortableString(seg.seg_id), seg.live_gen);
+  auto oldLiveDocs = Postings::getLiveDocsFileName(Postings::segmentKey(seg.seg_id, seg.creator_epoch), seg.live_gen, seg.live_epoch);
   std::latch started(1), release(1);
   Signal::listen("mergeStart", [&](void*, void*, void*) -> void* {
     started.count_down();
@@ -3624,7 +4496,7 @@ TEST_F(IndexWriterTest, snapshotRetirementPreservesMergeLiveDocs) {
   EXPECT_EQ(0, node.getIndexRamBudget().retainedDeleteBytesCount());
   auto intermediate = test::readDurableIndexInfo(writer->dir);
   auto intermediateLiveDocs = Postings::getLiveDocsFileName(
-      Postings::getSortableString(seg.seg_id), intermediate->segments.front().live_gen);
+      Postings::segmentKey(seg.seg_id, seg.creator_epoch), intermediate->segments.front().live_gen, intermediate->segments.front().live_epoch);
   for (auto id : {"c", "e", "f"}) {
     EXPECT_TRUE(helper.deleteById(id, UpdateMessage::COMMIT).success);
     EXPECT_EQ(0, node.getIndexRamBudget().retainedDeleteBytesCount());
@@ -3643,8 +4515,13 @@ TEST_F(IndexWriterTest, snapshotRetirementPreservesMergeLiveDocs) {
 TEST_F(IndexWriterTest, applicationFinishingAfterMergeCarriesToOutput) {
   test::CollectionHelper helper("late_merge_delete");
   auto writer = helper.getIndexWriter();
-  ASSERT_TRUE(helper.index(test::flatdoc("id", "a"), UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(helper.index(test::flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  for (auto id : {"a", "b"}) {
+    test::CollectionHelper::UpdateBuilder input;
+    std::string json = std::string("{\"id\":\"") + id + "\",\"items_nested\":{\"parts_nested\":{\"tag_s\":\"" + id + "\"}}}";
+    input.addRaw([&](auto& doc, auto& arena) { ASSERT_TRUE(api::read_json(doc, json, arena)); });
+    input.commit(); ASSERT_TRUE(helper.submit(input).success);
+  }
+  auto pinned = writer->snapshots.readers.getReader();
   std::latch diff(1), releaseMerge(1), application(1), releaseApplication(1), swapped(1);
   Signal::listen("mergeLiveDocsDiff", [&](void*, void*, void*) -> void* {
     diff.count_down(); releaseMerge.wait(); return nullptr;
@@ -3676,6 +4553,14 @@ TEST_F(IndexWriterTest, applicationFinishingAfterMergeCarriesToOutput) {
   writer->updateGraph->wait_for_all();
   EXPECT_EQ(1, writer->snapshots.readers.getReader()->liveDocs());
   EXPECT_EQ(0, writer->stats(false).retainedDeleteBytes);
+  auto view = writer->snapshots.readers.getReader()->view("items_nested.parts_nested");
+  EXPECT_EQ(2, view->maxDoc()); EXPECT_EQ(1, view->liveDocs());
+  EXPECT_EQ(2, pinned->view("items_nested.parts_nested")->liveDocs());
+  auto req = test::localReq(helper.getSearchEngine());
+  req->collection("late_merge_delete").topDocs().exprQuery("items_nested.parts_nested.tag_s:b").countLimit().limit(0);
+  req->execute(1); ASSERT_OK(req); EXPECT_EQ(1, req->getMatchCount());
+  writer->mergeSegments();
+  EXPECT_EQ(1, writer->snapshots.readers.getReader()->view("items_nested.parts_nested")->maxDoc());
   test::expectValidInventory(writer->dir, *test::readDurableIndexInfo(writer->dir));
 }
 
@@ -3685,17 +4570,13 @@ void lateApplicationAcrossTwoMerges(bool carryWhileMerging) {
   LuxirNode node;
   test::CollectionHelper helper(node, "main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(1000);
+  writer->setMergeFactor(1000);
   ASSERT_TRUE(helper.index(test::flatdoc("id", "a"), UpdateMessage::COMMIT).success);
   auto* source = writer->segInfos.begin()->second.get();
   auto sourceId = source->segId;
   ASSERT_TRUE(helper.index(test::flatdoc("id", "b"), UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "c"), test::flatdoc("id", "d")},
                               UpdateMessage::COMMIT).success);
-  // The forced merge takes the two smallest segments; its output then chains
-  // into a policy merge with the untouched two-document segment.
-  writer->mergePolicy->setMergeFactor(2);
-  writer->mergePolicy->refresh();
   std::latch diff(1), releaseMerge(1), application(1), releaseApplication(1);
   std::latch secondStarted(1), releaseSecond(1), secondSwapped(1), releaseOutputApplication(1);
   uint64_t firstOutput = 0, secondOutput = 0;
@@ -3746,6 +4627,9 @@ void lateApplicationAcrossTwoMerges(bool carryWhileMerging) {
     return helper.submit(request);
   });
   diff.wait();
+  // The force merge has selected the two smallest segments. Set the factor
+  // while it is outstanding so its output chains with the two-doc segment.
+  writer->setMergeFactor(2);
   commit = std::async(std::launch::async, [&] {
     return helper.deleteById("a", UpdateMessage::COMMIT);
   });
@@ -3793,9 +4677,26 @@ TEST_F(IndexWriterTest, lateApplicationCarriesOntoMergingOutput) {
 TEST_F(IndexWriterTest, mergeRetriesLiveDocsDiffBeforeSwap) {
   test::CollectionHelper helper("merge_diff_retry");
   auto writer = helper.getIndexWriter();
-  ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "a"), test::flatdoc("id", "b")},
-                              UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(helper.index(test::flatdoc("id", "keep"), UpdateMessage::COMMIT).success);
+  writer->setMergeFactor(100);
+  for (auto ids : {std::vector<std::string>{"a", "b"}, std::vector<std::string>{"keep"}}) {
+    test::CollectionHelper::UpdateBuilder input;
+    for (const auto& id : ids) {
+      auto json = "{\"id\":\"" + id + "\",\"items_nested\":{\"parts_nested\":{\"tag_s\":\"live\"}}}";
+      input.addRaw([&](auto& doc, auto& arena) { ASSERT_TRUE(api::read_json(doc, json, arena)); });
+    }
+    input.commit(); ASSERT_TRUE(helper.submit(input).success);
+  }
+  auto pinned = writer->snapshots.readers.getReader();
+  auto countParts = [&](std::shared_ptr<IndexReader> reader = {}) {
+    auto req = test::localReq(helper.getSearchEngine());
+    req->collection("merge_diff_retry").topDocs().exprQuery("items_nested.parts_nested.tag_s:live").countLimit().limit(0);
+    req->topDocs("rows").allQuery().countLimit().limit(0).rawOp().domain.emplace().to = "items_nested.parts_nested";
+    if (reader) req->execute(std::move(reader), false); else req->execute(1);
+    EXPECT_OK(req);
+    EXPECT_EQ(req->getMatchCount(), req->getMatchCount("rows"));
+    return req->getMatchCount();
+  };
+  EXPECT_EQ(3, countParts());
   std::latch diff(1), release(1), retry(1), releaseRetry(1);
   std::atomic<int> attempts = 0;
   Signal::listen("mergeLiveDocsDiff", [&](void*, void*, void*) -> void* {
@@ -3808,10 +4709,12 @@ TEST_F(IndexWriterTest, mergeRetriesLiveDocsDiffBeforeSwap) {
   auto merge = std::async(std::launch::async, [&] { writer->mergeSegments(); });
   diff.wait();
   EXPECT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
+  EXPECT_EQ(2, countParts());
   release.count_down();
   retry.wait();
   EXPECT_TRUE(helper.deleteById("b", UpdateMessage::COMMIT).success);
   EXPECT_TRUE(helper.deleteById("keep", UpdateMessage::COMMIT).success);
+  EXPECT_EQ(0, countParts());
   EXPECT_EQ(0, writer->stats(false).retainedDeleteBytes);
   releaseRetry.count_down();
   merge.get();
@@ -3819,7 +4722,55 @@ TEST_F(IndexWriterTest, mergeRetriesLiveDocsDiffBeforeSwap) {
   EXPECT_EQ(3, attempts.load());
   EXPECT_EQ(0, writer->snapshots.readers.getReader()->liveDocs());
   EXPECT_TRUE(writer->segInfos.empty());
+  EXPECT_EQ(0, countParts());
+  EXPECT_EQ(3, countParts(pinned));
   test::expectValidInventory(writer->dir, *test::readDurableIndexInfo(writer->dir));
+}
+
+TEST_F(IndexWriterTest, failureAfterEmptySwapKeepsRetiredSourcesRetargeted) {
+  test::CollectionHelper helper("empty_swap");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  for (auto id : {"a", "b"}) ASSERT_TRUE(helper.index(test::flatdoc("id", id), UpdateMessage::COMMIT).success);
+  writer->updateGraph->wait_for_all();
+  // Retain the retired records so the rollback decision is observable even
+  // if the release worker would otherwise have destroyed them.
+  std::vector<SegInfo*> pinned;
+  for (auto& [id, source] : writer->segInfos) {
+    ++source->preparationPins;
+    pinned.push_back(source.get());
+  }
+  auto unpin = scope_guard([&] {
+    for (auto* source : pinned) --source->preparationPins;
+  });
+  std::promise<void> started, resume;
+  auto release = resume.get_future();
+  Signal::listen("mergeStart", [&](void*, void*, void*) -> void* {
+    started.set_value();
+    release.wait();
+    return nullptr;
+  });
+  Signal::listen("mergeSwap", [](void*, void*, void*) -> void* { throw std::runtime_error("after empty swap"); });
+  ExpectLog quiet("after empty swap");
+  auto merge = std::async(std::launch::async, [&] {
+    test::CollectionHelper::UpdateBuilder request;
+    return helper.submit(request.commit(true, 1));
+  });
+  {
+    auto unblock = scope_guard([&] { resume.set_value(); });
+    EXPECT_EQ(std::future_status::ready, started.get_future().wait_for(std::chrono::seconds(10)));
+    EXPECT_TRUE(helper.deleteByIds({"a", "b"}, UpdateMessage::COMMIT).success);
+  }
+  EXPECT_FALSE(merge.get().success);
+  writer->updateGraph->wait_for_all();
+  Signal::unlisten("mergeSwap");
+  Signal::unlisten("mergeStart");
+  auto failure = writer->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_FALSE(failure->outputPublished);
+  for (auto* source : pinned) EXPECT_EQ(failure->outputSegId, source->mergedIntoSegId);
+  EXPECT_TRUE(segmentPrefixAbsent(writer->dir, failure->outputSegId, 1));
+  EXPECT_TRUE(test::readDurableIndexInfo(writer->dir)->segments.empty());
 }
 
 TEST_F(IndexWriterTest, failedMergeLiveDocsDiffPreservesSources) {
@@ -3840,13 +4791,13 @@ TEST_F(IndexWriterTest, failedMergeLiveDocsDiffPreservesSources) {
   EXPECT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
   {
     auto fault = failFileCreation(writer->dir,
-        Postings::getLiveDocsFileName(Postings::getSortableString(outputId), 1));
+        Postings::getLiveDocsFileName(Postings::segmentKey(outputId, 1), 1, 1));
     ExpectLog quiet("Merge failed and was contained");
     release.count_down();
     merge.get();
     writer->updateGraph->wait_for_all();
   }
-  EXPECT_TRUE(segmentPrefixAbsent(writer->dir, outputId));
+  EXPECT_TRUE(segmentPrefixAbsent(writer->dir, outputId, 1));
   EXPECT_EQ(1, writer->snapshots.readers.getReader()->liveDocs());
   for (auto& [id, seg] : writer->segInfos) {
     EXPECT_FALSE(seg->merging);
@@ -3860,9 +4811,9 @@ TEST_F(IndexWriterTest, failedMergeLiveDocsDiffPreservesSources) {
 
 TEST_F(IndexWriterTest, automaticMergePublishesDuringClose) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
-  writer.mergePolicy->setMergeFactor(2);
+  writer.setMergeFactor(2);
   addDoc(writer);
   writer.commit();
   std::latch started(1), release(1);
@@ -3906,7 +4857,7 @@ TEST_F(IndexWriterTest, retiresOldLiveDocsWithoutMerging) {
 
 TEST_F(IndexWriterTest, schemaPublicationDoesNotWaitForSegmentUnlinks) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   addDoc(writer);
   std::latch entered(1), release(1);
@@ -3928,12 +4879,21 @@ TEST_F(IndexWriterTest, schemaPublicationDoesNotWaitForSegmentUnlinks) {
 TEST_F(IndexWriterTest, readerRetriesAnyFailureOnlyWhenPublicationChanges) {
   for (bool change : {false, true}) {
     RAMDir dir;
-    CommitSnapshotRegistry writerSnapshots(dir);
+    CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
     IndexWriter writer(writerSnapshots);
+    {
+      // The reader lags, so the next search reopens.
+      auto failing = failPublicationOpens();
+      writer.setSchema(Schema::createDefaultSchema());
+    }
     bool first = true;
     Signal::listen("indexReaderOpening", [&](void*, void*, void*) -> void* {
       if (std::exchange(first, false)) {
-        if (change) writer.setSchema(Schema::createDefaultSchema());
+        // Publish without a reader while this open holds the reader lock.
+        if (change) {
+          auto failing = failPublicationOpens();
+          writer.setSchema(Schema::createDefaultSchema());
+        }
         throw std::runtime_error("injected reader failure");
       }
       return nullptr;
@@ -3964,9 +4924,9 @@ TEST_F(IndexWriterTest, storageLimitDiscardsPartialOutputBeforeRecovery) {
   std::string payload(512 * 1024, 'a');
   std::mt19937 random(7);
   for (auto& c : payload) c = (char)(' ' + random() % 95);
-  auto result = h.index(test::flatdoc("id", "large", "payload", payload));
-  // Stored fields can defer the large value until the following document.
-  if (result.success) result = h.index(test::flatdoc("id", "trigger", "payload", "trigger"));
+  // The staged chunk is charged to indexing RAM until the flush appends it
+  // to file 0, where it exceeds the RAM directory's storage limit.
+  auto result = h.index(test::flatdoc("id", "large", "payload", payload), UpdateMessage::COMMIT);
   EXPECT_FALSE(result.success);
   EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, result.error_kind);
   EXPECT_EQ("storage_memory_limit", result.error_code);
@@ -4023,32 +4983,85 @@ TEST_F(IndexWriterTest, shadowFrontierWaitsForCompletedHandlers) {
   EXPECT_EQ(0, stats.frontierHeldDeleteBytes);
 }
 
+// A batch stuck in indexing, on a slow disk write say, delays no other reply.
+// A commit still waits for it, and covers the batches replied to before.
+TEST_F(IndexWriterTest, slowUpdateDoesNotDelayLaterReplies) {
+  using namespace luxir::test;
+  class HeldUpdate final : public ProtoUpdateMessage {
+  public:
+    std::latch release{1};
+    std::promise<void> completed;
+    using ProtoUpdateMessage::ProtoUpdateMessage;
+    void handle(IndexWriter& iw) override {
+      release.wait();
+      ProtoUpdateMessage::handle(iw);
+    }
+    void done(IndexWriter&) override { completed.set_value(); }
+  };
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  CollectionHelper::UpdateBuilder slowRequest, laterRequest;
+  slowRequest.add(flatdoc("id", "slow"));
+  laterRequest.add(flatdoc("id", "later"));
+  HeldUpdate slow(&slowRequest.finish()), later(&laterRequest.finish());
+  later.release.count_down();
+  TimedCommitMessage commit;
+  auto cleanup = scope_guard([&] {
+    if (!slow.release.try_wait()) slow.release.count_down();
+    iw->updateGraph->wait_for_all();
+  });
+  ASSERT_TRUE(iw->submitUpdate(&slow));
+  ASSERT_TRUE(iw->submitUpdate(&later));
+  ASSERT_EQ(std::future_status::ready, later.completed.get_future().wait_for(5s));
+  ASSERT_TRUE(iw->submitUpdate(&commit));
+  EXPECT_FALSE(commit.waitFor(100ms));
+  slow.release.count_down();
+  ASSERT_TRUE(commit.waitFor(5s));
+  ASSERT_FALSE(commit.result.errored());
+  EXPECT_EQ((std::multiset<std::string>{"later", "slow"}), publishedIds(helper));
+}
+
 TEST_F(IndexWriterTest, mergeLevelsBreakAtExactPowersOfMergeFactor) {
-  RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
-  IndexWriter writer(writerSnapshots);
-  auto& policy = *writer.mergePolicy;
   for (int32_t factor = 2; factor <= 32; factor++) {
-    policy.setMergeFactor(factor);
-    EXPECT_EQ(0, policy._mergeLevelForMaxDoc(0));
+    LogMergePolicy policy(factor);
+    EXPECT_EQ(0, policy.levelForRows(0));
     int32_t level = 0;
     for (int64_t bound = factor; bound <= INT32_MAX; bound *= factor) {
       level++;
-      EXPECT_EQ(level - 1, policy._mergeLevelForMaxDoc((int32_t)bound - 1)) << "factor=" << factor;
-      EXPECT_EQ(level, policy._mergeLevelForMaxDoc((int32_t)bound)) << "factor=" << factor;
+      EXPECT_EQ(level - 1, policy.levelForRows((int32_t)bound - 1)) << "factor=" << factor;
+      EXPECT_EQ(level, policy.levelForRows((int32_t)bound)) << "factor=" << factor;
     }
-    EXPECT_EQ(level, policy._mergeLevelForMaxDoc(INT32_MAX)) << "factor=" << factor;
+    EXPECT_EQ(level, policy.levelForRows(INT32_MAX)) << "factor=" << factor;
   }
-  policy.setMergeFactor(0);
-  EXPECT_EQ(2, policy.mergeFactor);
-  EXPECT_EQ(1, policy._mergeLevelForMaxDoc(2));
+  LogMergePolicy floor(0);
+  EXPECT_EQ(2, floor.mergeFactor);
+  EXPECT_EQ(1, floor.levelForRows(2));
+}
+
+TEST_F(IndexWriterTest, rootLevelSequenceAndMergeSizeArithmetic) {
+  LogMergePolicy policy(10);
+  const std::pair<int32_t, int32_t> sequence[] = {
+      {0, 0}, {1, 0}, {9, 0}, {10, 1}, {99, 1}, {100, 2}, {999, 2}, {1000, 3}, {INT32_MAX, 9}};
+  for (auto [rows, level] : sequence) {
+    SegInfo segment(1, 1, rows);
+    EXPECT_EQ(level, policy.level(MergeSegment{.maxDoc = segment.maxDoc, .liveDocs = segment.liveDocs,
+                                                .rows = segment.mergeRows}));
+    EXPECT_EQ(rows, segment.estimatedLiveMergeRows());
+  }
+  SegInfo nested(1, 1, PostingsReader::MAX_SEGMENT_DOCS / 2);
+  nested.mergeRows = PostingsReader::MAX_SEGMENT_DOCS;
+  nested.liveDocs = nested.maxDoc - 1;
+  EXPECT_EQ(PostingsReader::MAX_SEGMENT_DOCS - 3, nested.estimatedLiveMergeRows());
+  EXPECT_EQ(9, policy.level(MergeSegment{.maxDoc = nested.maxDoc, .liveDocs = nested.liveDocs,
+                                          .rows = nested.mergeRows}));
 }
 
 TEST_F(IndexWriterTest, failedCommitDoesNotPinMergedAwaySegments) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
-  writer.mergePolicy->setMergeFactor(2);
+  writer.setMergeFactor(2);
   addDoc(writer);
   Signal::listen("commitDataSync", [](void*, void*, void*) -> void* {
     throw std::runtime_error("injected I/O failure");
@@ -4057,6 +5070,7 @@ TEST_F(IndexWriterTest, failedCommitDoesNotPinMergedAwaySegments) {
   Signal::unlisten("commitDataSync");
   ASSERT_EQ(1u, writer.segInfos.size());
   auto failedSegId = writer.segInfos.begin()->first;
+  auto failedCreatorEpoch = writer.segInfos.begin()->second->creatorEpoch;
 
   // A second flushed segment merges with the never-published one before any
   // commit succeeds; the merge's own commit then publishes the output.
@@ -4069,13 +5083,29 @@ TEST_F(IndexWriterTest, failedCommitDoesNotPinMergedAwaySegments) {
   EXPECT_TRUE(writer.segmentsToDelete.empty());
   std::vector<Directory::FileInfo> files;
   dir.listFiles(files);
-  auto prefix = Postings::getIndexFileNamePrefix(failedSegId);
+  auto prefix = Postings::getIndexFileNamePrefix(failedSegId, failedCreatorEpoch);
   EXPECT_FALSE(std::ranges::any_of(files, [&](const auto& file) { return file.name.starts_with(prefix); }));
+}
+
+TEST_F(IndexWriterTest, fenceDuringNoCommitKeepsException) {
+  RAMDir dir;
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
+  ProbeUpdate update;
+  IndexWriter writer(writerSnapshots);
+  update.body = [&] { writer.fail("test fence during admitted update"); };
+  ASSERT_TRUE(completes(update, writer));
+  writer.testDrain();
+  EXPECT_EQ(1, update.completions.load());
+  auto* error = update.result.getError();
+  ASSERT_TRUE(error);
+  EXPECT_EQ("writer_closed", error->info.code);
+  ASSERT_TRUE(error->eptr);
+  EXPECT_THROW(std::rethrow_exception(error->eptr), IndexWriterClosedError);
 }
 
 TEST_F(IndexWriterTest, nonStandardHandlerExceptionCompletesMessage) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   ProbeUpdate update;
   update.commit = UpdateMessage::COMMIT;
@@ -4089,7 +5119,7 @@ TEST_F(IndexWriterTest, nonStandardHandlerExceptionCompletesMessage) {
 
 TEST_F(IndexWriterTest, nonStandardCommitExceptionCompletesCommit) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   addDoc(writer);
   Signal::listen("commitDataSync", [](void*, void*, void*) -> void* { throw 42; });
@@ -4105,7 +5135,7 @@ TEST_F(IndexWriterTest, nonStandardCommitExceptionCompletesCommit) {
 
 TEST_F(IndexWriterTest, emptyFlushLeavesNoState) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   writer.releaseInverter(writer.obtainInverter(), true);
   writer.updateGraph->wait_for_all();
@@ -4116,7 +5146,7 @@ TEST_F(IndexWriterTest, emptyFlushLeavesNoState) {
 
 TEST_F(IndexWriterTest, forceMergeOfEmptyOrClosedWriterCompletes) {
   RAMDir dir;
-  CommitSnapshotRegistry writerSnapshots(dir);
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
   IndexWriter writer(writerSnapshots);
   writer.mergeSegments();
   EXPECT_TRUE(writer.testIsEmpty());
@@ -4138,7 +5168,7 @@ TEST_F(IndexWriterTest, deleteOnlyBufferDoesNotPinDocumentFrontier) {
   auto& deletes = iw->obtainInverter(0);
   deletes.deleteId("held", 1);
   iw->perInverterRamBytes = 1;
-  ASSERT_TRUE(helper.index(flatdoc("id", "hot"), UpdateMessage::NO_COMMIT, true).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "hot"), UpdateMessage::NO_COMMIT).success);
   iw->updateGraph->wait_for_all();
   EXPECT_EQ(UINT64_MAX, iw->stats(false, false).minInverterDocVersion);
   runDeletePass(*iw);
@@ -4170,6 +5200,56 @@ TEST_F(IndexWriterTest, deletePassTakesEveryRetirablePacket) {
   EXPECT_EQ(0, stats.retainedDeleteBytes);
   helper.commit();
   EXPECT_EQ(1, iw->snapshots.readers.getReader()->liveDocs());
+}
+
+// Commits record their phase split, and each delete id offered to a segment is
+// accounted for once: clipped, unindexed, filtered or probed.
+TEST_F(IndexWriterTest, commitPhasesAndDeleteLookups) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c"),
+                              flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
+  auto before = iw->stats(false, false);
+  ASSERT_TRUE(helper.deleteByIds({"a", "b", "zzz"}, UpdateMessage::COMMIT).success);
+  auto stats = iw->stats(false, false);
+  EXPECT_GT(stats.commitPhases.commits, before.commitPhases.commits);
+  EXPECT_GT(stats.commitPhases.maxNanos, 0u);
+  const auto& lookups = stats.deleteLookups;
+  EXPECT_EQ(lookups.offered, lookups.clipped + lookups.unindexed + lookups.filtered + lookups.probed);
+  EXPECT_LE(lookups.found, lookups.probed);
+  EXPECT_GE(lookups.found - before.deleteLookups.found, 2u);
+  // "zzz" sorts past the segment's last id.
+  EXPECT_GE(lookups.clipped - before.deleteLookups.clipped, 1u);
+  EXPECT_GT(stats.indexLock.holds.count, 0u);
+  EXPECT_LE(stats.lockedSegmentOpens, stats.segmentOpens);
+  EXPECT_EQ(2, iw->snapshots.readers.getReader()->liveDocs());
+}
+
+// A merge selection that stalls under the index lock, as a cold reader open
+// there does, shows as a long hold attributed to merge selection.
+TEST_F(IndexWriterTest, slowMergeSelectionShowsAsLongIndexLockHold) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  iw->setMergeFactor(2);
+  auto stalled = std::make_shared<std::atomic<bool>>(false);
+  Signal::listen("mergePolicyCall", [writer = iw.get(), stalled](void* owner, void*, void*) -> void* {
+    if (owner == writer && !stalled->exchange(true)) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("mergePolicyCall"); });
+  for (auto id : {"a", "b", "c"}) ASSERT_TRUE(helper.index(flatdoc("id", id), UpdateMessage::COMMIT).success);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (iw->stats(false, false).indexLock.holds.longCount == 0 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  auto stats = iw->stats(false, false);
+  EXPECT_TRUE(stalled->load());
+  EXPECT_GE(stats.indexLock.holds.longCount, 1u);
+  EXPECT_GE(stats.indexLock.holds.maxNanos, TimedMutex::LONG_NANOS);
+  EXPECT_EQ(std::string_view("merge_selection"), std::string_view(stats.indexLock.maxHoldSite));
 }
 
 TEST_F(IndexWriterTest, pinningFlushRequiresRetainedBytesToCoverVictim) {
@@ -4211,7 +5291,7 @@ TEST_F(IndexWriterTest, deletePassReclaimsFailedCommitLiveDocs) {
                               UpdateMessage::COMMIT).success);
   holdDeletePasses(node);
   auto& seg = *iw->segInfos.begin()->second;
-  auto failed = Postings::getLiveDocsFileName(Postings::getSortableString(seg.segId), 1);
+  auto failed = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, 1), 1, 1);
   {
     Signal::listen("commitDataSync", [](void*, void*, void*) -> void* {
       throw std::runtime_error("injected commit failure");
@@ -4237,12 +5317,12 @@ TEST_F(IndexWriterTest, deletePassRetiresWithoutPublishing) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "dup"), flatdoc("id", "dup"), flatdoc("id", "keep")},
-                             UpdateMessage::COMMIT, true).success);
+                             UpdateMessage::COMMIT).success);
   auto published = iw->snapshots.readers.getReader();
   auto generation = readDurableIndexInfo(iw->dir)->index_gen;
   enableDeletePasses(node, *iw);
   for (int i = 0; i < 8; i++) {
-    ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::NO_COMMIT, true).success);
+    ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::NO_COMMIT).success);
     iw->updateGraph->wait_for_all();
   }
   iw->updateGraph->wait_for_all();
@@ -4270,7 +5350,7 @@ TEST_F(IndexWriterTest, deletePassRemovesEmptySegmentsWithoutPublishing) {
   auto committed = readDurableIndexInfo(iw->dir);
   enableDeletePasses(node, *iw);
   for (int i = 0; i < 20; i++) {
-    ASSERT_TRUE(helper.index(flatdoc("id", "hot"), UpdateMessage::NO_COMMIT, true).success);
+    ASSERT_TRUE(helper.index(flatdoc("id", "hot"), UpdateMessage::NO_COMMIT).success);
     iw->updateGraph->wait_for_all();
     EXPECT_EQ(1, iw->stats(false, false).segments);
   }
@@ -4297,7 +5377,7 @@ TEST_F(IndexWriterTest, deletePassIsLostOnReopen) {
     iw->updateGraph->wait_for_all();
     ASSERT_TRUE(iw->pendingDeletes.empty());
     auto& seg = *iw->segInfos.begin()->second;
-    orphan = Postings::getLiveDocsFileName(Postings::getSortableString(seg.segId), seg.liveGen);
+    orphan = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, 1), seg.liveGen, 1);
     EXPECT_NE(nullptr, dir->openFile(orphan));
   }
   CommitSnapshotRegistry snapshots(*dir);
@@ -4315,7 +5395,7 @@ TEST_F(IndexWriterTest, deletePassReclaimsUnpublishedLiveDocs) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "dup"), flatdoc("id", "dup"), flatdoc("id", "a"),
-      flatdoc("id", "b"), flatdoc("id", "c"), flatdoc("id", "d"), flatdoc("id", "keep")}, UpdateMessage::COMMIT, true).success);
+      flatdoc("id", "b"), flatdoc("id", "c"), flatdoc("id", "d"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
   auto& seg = *iw->segInfos.begin()->second;
   auto prefix = seg.name() + "__L";
   enableDeletePasses(node, *iw);
@@ -4343,21 +5423,133 @@ TEST_F(IndexWriterTest, failedDeletePassRetriesWithoutCommit) {
   auto iw = helper.getIndexWriter();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
   auto& seg = *iw->segInfos.begin()->second;
-  auto name = Postings::getLiveDocsFileName(Postings::getSortableString(seg.segId), 1);
+  auto key = Postings::segmentKey(seg.segId, seg.creatorEpoch);
   enableDeletePasses(node, *iw);
+  iw->testDrain();
+  SignalGate finished("deletePassFinished", 0, 0, iw.get());
+  std::atomic<int> deliveries = 0;
+  Signal::listen("rejectDeadlineWake", [&](void* writer, void* slot, void*) -> void* {
+    return writer == iw.get() && slot == &iw->deletePassRetrySlot && ++deliveries == 1 ? writer : nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("rejectDeadlineWake"); });
   ExpectLog quiet("Failed to create liveDocs file");
   {
-    auto fault = failFileCreation(iw->dir, name);
+    auto fault = failFileCreation(iw->dir, std::vector<std::string>{
+        Postings::getLiveDocsFileName(key, 1, 1), Postings::getLiveDocsFileName(key, 2, 1)});
     ASSERT_TRUE(helper.deleteById("a").success);
-    ASSERT_TRUE(eventually([&] { return iw->stats(false, false).deletePassCount >= 2; }));
+    ASSERT_TRUE(finished.wait(2)); // both passes failed while the file fault was still installed
     EXPECT_GT(iw->stats(false, false).retainedDeleteBytes, 0);
   }
   ASSERT_TRUE(eventually([&] { return iw->stats(false, false).retainedDeleteBytes == 0; }));
   iw->updateGraph->wait_for_all();
+  EXPECT_GE(deliveries.load(), 3); // one rejected delivery, two real retries
   EXPECT_EQ(1, seg.liveDocs);
   EXPECT_EQ(2, iw->snapshots.readers.getReader()->liveDocs());
   helper.commit();
   EXPECT_EQ((std::multiset<std::string>{"keep"}), publishedIds(helper));
+}
+
+TEST_F(IndexWriterTest, failedDeadlineRegistrationUnwindsWriterSetup) {
+  RAMDir dir;
+  CommitSnapshotRegistry registry(test::reserveIncarnation(dir));
+  int registrations = 0;
+  Signal::listen("registerDeadlineSlot", [&](void*, void*, void*) -> void* {
+    if (++registrations == 2) throw std::bad_alloc();
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("registerDeadlineSlot"); });
+  EXPECT_THROW(IndexWriter(registry, Schema::createDefaultSchema()), std::bad_alloc);
+  EXPECT_EQ(2, registrations);
+  IndexWriter writer(registry, Schema::createDefaultSchema());
+  writer.commit();
+}
+
+TEST_F(IndexWriterTest, failedDeletePassSubmissionRetriesWhileIdle) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper h(node);
+  auto iw = h.getIndexWriter();
+  ASSERT_TRUE(h.indexAll({flatdoc("id","a"), flatdoc("id","keep")}, UpdateMessage::COMMIT).success);
+  enableDeletePasses(node, *iw);
+  iw->testDrain();
+  std::atomic<int> attempts = 0;
+  Signal::listen("rejectDeletePassSubmission", [&](void* writer, void*, void*) -> void* {
+    if (writer != iw.get()) return nullptr;
+    int n = ++attempts;
+    if (n == 1) throw std::bad_alloc();
+    return n == 2 ? writer : nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("rejectDeletePassSubmission"); });
+  SignalGate finished("deletePassFinished", 0, 0, iw.get());
+  ASSERT_TRUE(h.deleteById("a").success);
+  ASSERT_TRUE(finished.wait());
+  iw->testDrain();
+  EXPECT_EQ(3, attempts.load());
+  EXPECT_EQ(0, iw->stats(false, false).retainedDeleteBytes);
+}
+
+TEST_F(IndexWriterTest, deleteRetryConsumesOnlyTheCurrentDueDeadline) {
+  std::optional<DeadlineScheduler::Clock::time_point> deadline;
+  auto due = DeadlineScheduler::Clock::now();
+  EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due));
+  deadline = due;
+  EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due - DeadlineScheduler::Clock::duration(1)));
+  EXPECT_EQ(due, deadline);
+  EXPECT_TRUE(IndexWriter::takeDueDeleteRetry(deadline, due));
+  EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due));
+}
+
+TEST_F(IndexWriterTest, storeRetryHoldDoublesToItsCap) {
+  using namespace std::chrono_literals;
+  std::chrono::milliseconds delay(0);
+  DeadlineScheduler::Clock::time_point now(1h);
+  for (auto expected : {30s, 60s, 120s, 240s, 300s, 300s}) {
+    EXPECT_EQ(now + expected, IndexWriter::holdStoreRetry(delay, now));
+    EXPECT_EQ(expected, delay);
+  }
+}
+
+TEST_F(IndexWriterTest, delayedDeleteWakeHonorsTheNextFailedPassDeadline) {
+  using namespace luxir::test;
+  LuxirConfig config;
+  config.store.checked_dir.sync = "throw";
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
+  auto& seg = *iw->segInfos.begin()->second;
+  auto key = Postings::segmentKey(seg.segId, seg.creatorEpoch);
+  enableDeletePasses(node, *iw);
+  ExpectLog quiet("Failed to create liveDocs file");
+  SignalGate wake("deleteRetryWake", 1, 1, iw.get()), pass("deletePassFinished", 0, 0, iw.get());
+  {
+    auto fault = failFileCreation(iw->dir, Postings::getLiveDocsFileName(key, 1, 1));
+    ASSERT_TRUE(helper.deleteById("a").success);
+    ASSERT_TRUE(wake.wait());
+  }
+  helper.commit();
+  {
+    auto fault = failFileCreation(iw->dir, Postings::getLiveDocsFileName(key, seg.liveGen + 1, 1));
+    ASSERT_TRUE(helper.deleteById("b").success);
+    ASSERT_TRUE(pass.wait(2));
+  }
+  // Only the serial wake node can consume B, and A still occupies it.
+  auto deadlineB = iw->deletePassRetryDue;
+  ASSERT_TRUE(deadlineB);
+  std::optional<DeadlineScheduler::Clock::time_point> retried;
+  Signal::listen("deletePassStart", [&](void* writer, void*, void*) -> void* {
+    if (writer == iw.get()) retried = DeadlineScheduler::Clock::now();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("deletePassStart"); });
+  wake.open();
+  ASSERT_TRUE(pass.wait(3));
+  iw->testDrain();
+  ASSERT_TRUE(retried);
+  EXPECT_GE(*retried, *deadlineB);
+  EXPECT_EQ(3u, pass.calls().size());
+  EXPECT_EQ(0, iw->stats(false, false).retainedDeleteBytes);
+  EXPECT_EQ(1, seg.liveDocs);
 }
 
 TEST_F(IndexWriterTest, deletePassCoalescesWhileHandlerPinsFrontier) {
@@ -4459,16 +5651,16 @@ TEST_F(IndexWriterTest, deletePassRetiresDuringMergeAndCarriesRetiredVersion) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "dup"), flatdoc("id", "dup"), flatdoc("id", "a"),
-      flatdoc("id", "b"), flatdoc("id", "c"), flatdoc("id", "keep")}, UpdateMessage::COMMIT, true).success);
+      flatdoc("id", "b"), flatdoc("id", "c"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
   holdDeletePasses(node);
-  iw->mergePolicy->setMergeFactor(1000);
+  iw->setMergeFactor(1000);
   iw->perInverterRamBytes = 1;
   ASSERT_TRUE(helper.deleteById("a").success);
   iw->updateGraph->wait_for_all();
   runDeletePass(*iw);
   iw->updateGraph->wait_for_all();
   auto& source = *iw->segInfos.begin()->second;
-  auto captured = Postings::getLiveDocsFileName(Postings::getSortableString(source.segId), source.liveGen);
+  auto captured = Postings::getLiveDocsFileName(Postings::segmentKey(source.segId, 1), source.liveGen, 1);
   std::latch started(1), release(1), waiting(1);
   std::future<IndexResult> trigger;
   TimedCommitMessage oldCommit;
@@ -4478,8 +5670,12 @@ TEST_F(IndexWriterTest, deletePassRetiresDuringMergeAndCarriesRetiredVersion) {
     Signal::unlisten("mergeStart"); Signal::unlisten("commitWaitingForMerges"); Signal::unlisten("manifestDurable");
   });
   Signal::listen("mergeStart", [&](void*, void*, void*) -> void* { started.count_down(); release.wait(); return nullptr; });
-  iw->mergePolicy->setMergeFactor(2);
-  trigger = std::async(std::launch::async, [&] { return helper.index(flatdoc("id", "d"), UpdateMessage::NO_COMMIT, true); });
+  // Four documents put the trigger segment at the six-document source's level (factor 2).
+  iw->setMergeFactor(2);
+  trigger = std::async(std::launch::async, [&] {
+    return helper.indexAll({flatdoc("id", "d0"), flatdoc("id", "d1"), flatdoc("id", "d2"), flatdoc("id", "d3")},
+                           UpdateMessage::NO_COMMIT);
+  });
   ASSERT_TRUE(eventually([&] { return started.try_wait(); }));
   Signal::listen("commitWaitingForMerges", [&](void*, void*, void*) -> void* { waiting.count_down(); return nullptr; });
   oldCommit.waitForMerges = true;
@@ -4505,7 +5701,7 @@ TEST_F(IndexWriterTest, deletePassRetiresDuringMergeAndCarriesRetiredVersion) {
   EXPECT_TRUE(oldCommit.waitFor(std::chrono::seconds(10)));
   EXPECT_TRUE(trigger.get().success);
   iw->updateGraph->wait_for_all();
-  EXPECT_EQ(3, iw->snapshots.readers.getReader()->liveDocs());
+  EXPECT_EQ(6, iw->snapshots.readers.getReader()->liveDocs());
   EXPECT_EQ(nullptr, iw->dir.openFile(captured));
   Signal::unlisten("manifestDurable");
   iw->close();
@@ -4680,28 +5876,739 @@ TEST_F(IndexWriterTest, overlappingPacketsApplyTheirMaximumWatermark) {
   EXPECT_EQ(3, iw->snapshots.readers.getReader()->liveDocs());
 }
 
-// One fact reaches every duplicate posting of its id, here merged into one
-// segment and drained one hit at a time; only older births go.
-TEST_F(IndexWriterTest, deleteFactReachesMergedDuplicatePostings) {
+TEST_F(IndexWriterTest, takeoverFencesTheOldWriterOnRam) {
+  RAMDir dir;
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(dir);
+  IndexWriter first(firstSnapshots);
+  EXPECT_EQ(1u, IncarnationState::read(dir)->value.epoch);
+  IndexWriter second(secondSnapshots);
+  EXPECT_EQ(2u, IncarnationState::read(dir)->value.epoch);
+  addDoc(first, true);
+  addDoc(second, true);
+  auto winner = second.commit();
+  auto info = test::readDurableIndexInfo(dir);
+  ASSERT_EQ(1u, info->segments.size());
+  EXPECT_EQ(2u, info->segments[0].creator_epoch);
+  EXPECT_EQ(2u, second.stats(true).segmentStats.at(0).creatorEpoch);
+  EXPECT_EQ(2u, secondSnapshots.readers.stats(true).segmentStats.at(0).creatorEpoch);
+  EXPECT_FALSE(first.wasSuperseded());
+  try { first.commit(); FAIL() << "stale writer committed"; }
+  catch (const std::exception& e) { EXPECT_NE(std::string::npos, std::string(e.what()).find("superseded")); }
+  EXPECT_TRUE(first.isClosed());
+  EXPECT_TRUE(first.wasSuperseded());
+  EXPECT_FALSE(second.wasSuperseded());
+  EXPECT_EQ(winner->index_gen, test::readDurableIndexInfo(dir)->index_gen);
+  EXPECT_EQ(1, IndexReader(dir).liveDocs());
+  test::expectValidInventory(dir, *info);
+}
+
+TEST_F(IndexWriterTest, statePublicationLostReplyReconcilesTheTip) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto before = IncarnationState::read(dir).value();
+  Signal::listen("statePublished", [](void*, void*, void*) -> void* { throw FileIOException("lost reply"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("statePublished"); });
+  addDoc(writer);
+  EXPECT_NO_THROW(writer.commit());
+  EXPECT_FALSE(writer.isClosed());
+  EXPECT_EQ(before.value.rev + 1, IncarnationState::read(dir)->value.rev);
+  EXPECT_EQ(1, IndexReader(dir).liveDocs());
+}
+
+TEST_F(IndexWriterTest, statePublishedListenerCannotCertifyNonApplication) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto before = IncarnationState::read(dir).value();
+  bool injected = false;
+  Signal::listen("statePublished", [&](void* source, void*, void*) -> void* {
+    if (source == &dir && !injected) {
+      injected = true;
+      throw PublicationNotApplied(FileIOException("lost reply after STATE applied").info());
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("statePublished"); });
+  addDoc(writer);
+  auto committed = writer.commit();
+  ASSERT_TRUE(committed);
+  EXPECT_TRUE(injected);
+  EXPECT_TRUE(Manifest::read(dir, committed->index_gen, before.value.epoch));
+  EXPECT_FALSE(writer.isClosed());
+  addDoc(writer);
+  EXPECT_TRUE(writer.commit());
+  EXPECT_EQ(2, IndexReader(dir).liveDocs());
+}
+
+TEST_F(IndexWriterTest, statePublicationLostReplyAfterTakeoverFencesWriter) {
+  RAMDir dir;
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(dir);
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  bool injected = false;
+  Signal::listen("statePublished", [&](void*, void*, void*) -> void* {
+    if (injected) return nullptr;
+    injected = true;
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+    addDoc(*second);
+    second->commit();
+    throw FileIOException("lost reply after takeover");
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("statePublished"); });
+  addDoc(first);
+  try { first.commit(); FAIL() << "stale writer committed"; }
+  catch (const std::exception& e) { EXPECT_NE(std::string::npos, std::string(e.what()).find("superseded")); }
+  EXPECT_TRUE(first.isClosed());
+  EXPECT_EQ(2u, test::readDurableIndexInfo(dir)->writer_epoch);
+  EXPECT_EQ(2, IndexReader(dir).liveDocs());
+}
+
+namespace {
+// Owns the first request after timing out. The real directory arbitrates all
+// deliveries, regardless of which request reaches it first.
+class PendingStateDirectory : public DelegatingDirectory {
+public:
+  struct Swap {
+    std::vector<std::byte> bytes;
+    PublishCondition condition;
+  };
+  bool defer = false;
+  int extraRounds = 1;
+  int sends = 0, applications = 0;
+  std::function<void()> queued;
+  std::function<void()> afterRead;
+  std::function<std::optional<PublicationVersion>(const Swap&)> replay;
+private:
+  std::optional<Swap> pending;
+public:
+  PendingStateDirectory() : DelegatingDirectory(std::make_shared<RAMDir>()) {}
+
+  std::optional<PublicationVersion> apply(const Swap& swap) {
+    auto applied = delegate->publishFile("STATE", swap.bytes, swap.condition);
+    if (applied) ++applications;
+    return applied;
+  }
+
+  std::optional<PublicationVersion> deliver() {
+    auto swap = std::move(pending).value();
+    pending.reset();
+    return apply(swap);
+  }
+
+  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes,
+                                                PublishCondition condition) override {
+    if (name != "STATE" || !defer) return delegate->publishFile(name, bytes, condition);
+    Swap swap{{bytes.begin(), bytes.end()}, condition};
+    if (++sends == 1) {
+      pending = std::move(swap);
+      if (queued) queued();
+      throw FileIOException("first STATE request timed out");
+    }
+    if (pending) {
+      EXPECT_EQ(pending->condition.mode, swap.condition.mode);
+      EXPECT_EQ(pending->condition.version, swap.condition.version);
+      EXPECT_EQ(pending->bytes, swap.bytes);
+    }
+    return replay ? replay(swap) : apply(swap);
+  }
+
+  std::optional<Publication> readPublished(std::string_view name) override {
+    auto observed = delegate->readPublished(name);
+    if (name == "STATE" && defer && afterRead) afterRead();
+    return observed;
+  }
+
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    if (rounds < extraRounds) return std::chrono::milliseconds::zero();
+    return {};
+  }
+};
+}
+
+TEST_F(IndexWriterTest, definiteStateFailureLeavesWriterUsable) {
+  for (auto signal : {"publishWritten", "publishSynced"}) {
+    SCOPED_TRACE(signal);
+    RAMDir dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    auto before = IncarnationState::read(dir).value();
+    auto generation = test::readDurableIndexInfo(dir)->index_gen;
+    int sends = 0;
+    Signal::listen(signal, [&](void* source, void* name, void*) -> void* {
+      if (source == &dir && *(std::string_view*)name == "STATE") {
+        ++sends;
+        throw StorageMemoryLimitError();
+      }
+      return nullptr;
+    });
+    auto unlisten = scope_guard([&] { Signal::unlisten(signal); });
+    addDoc(writer);
+    EXPECT_THROW(writer.commit(), PublicationNotApplied);
+    Signal::unlisten(signal);
+    EXPECT_EQ(1, sends);
+    auto after = IncarnationState::read(dir).value();
+    EXPECT_EQ(before.version, after.version);
+    EXPECT_EQ(before.value.tip, after.value.tip);
+    EXPECT_FALSE(dir.openFile(Manifest::name(generation + 1, before.value.epoch)));
+    EXPECT_FALSE(writer.isClosed());
+    ASSERT_EQ(generation + 2, writer.commit()->index_gen);
+    EXPECT_EQ(1, IndexReader(dir).liveDocs());
+  }
+}
+
+// Accepted versions advance while commits fail; the durable version stays at
+// the last published commit and catches up once one lands.
+TEST_F(IndexWriterTest, durableUpdateVersionTracksPublishedCommits) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  addDoc(writer);
+  ASSERT_TRUE(writer.commit());
+  auto committed = writer.stats(false, false);
+  EXPECT_EQ(committed.updateVersion, committed.durableUpdateVersion);
+  EXPECT_EQ(IncarnationState::read(dir).value().value.epoch, committed.writerEpoch);
+
+  Signal::listen("publishWritten", [&](void* source, void* name, void*) -> void* {
+    if (source == &dir && *(std::string_view*)name == "STATE") throw StorageMemoryLimitError();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishWritten"); });
+  ProbeUpdate update;
+  ASSERT_TRUE(completes(update, writer));
+  EXPECT_EQ(committed.writerEpoch, update.writerEpoch);
+  addDoc(writer);
+  EXPECT_THROW(writer.commit(), PublicationNotApplied);
+  auto failed = writer.stats(false, false);
+  EXPECT_GT(failed.updateVersion, update.updateVersion);
+  EXPECT_EQ(committed.durableUpdateVersion, failed.durableUpdateVersion);
+  EXPECT_LT(failed.durableUpdateVersion, update.updateVersion);
+
+  Signal::unlisten("publishWritten");
+  ASSERT_TRUE(writer.commit());
+  auto recovered = writer.stats(false, false);
+  EXPECT_EQ(recovered.updateVersion, recovered.durableUpdateVersion);
+  EXPECT_GE(recovered.durableUpdateVersion, update.updateVersion);
+  EXPECT_EQ(committed.writerEpoch, recovered.writerEpoch);
+  EXPECT_EQ(2, IndexReader(dir).liveDocs());
+}
+
+// A reopened writer restarts its versions from the durable one under a new
+// epoch: the version of an update it never published is assigned again, so a
+// token is compared only within its own epoch.
+TEST_F(IndexWriterTest, reopenedWriterVersionsCarryANewEpoch) {
+  RAMDir dir;
+  uint64_t epoch = 0, dropped = 0;
+  {
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    ASSERT_TRUE(writer.commit());
+    ProbeUpdate update;
+    ASSERT_TRUE(completes(update, writer));
+    epoch = update.writerEpoch;
+    dropped = update.updateVersion;
+    auto stats = writer.stats(false, false);
+    EXPECT_EQ(epoch, stats.writerEpoch);
+    EXPECT_EQ(dropped, stats.updateVersion);
+    EXPECT_LT(stats.durableUpdateVersion, dropped);
+  }
+  CommitSnapshotRegistry snapshots(dir);
+  IndexWriter writer(snapshots);
+  auto opened = writer.stats(false, false);
+  EXPECT_NE(epoch, opened.writerEpoch);
+  EXPECT_EQ(opened.updateVersion, opened.durableUpdateVersion);
+  ProbeUpdate update;
+  ASSERT_TRUE(completes(update, writer));
+  EXPECT_EQ(opened.writerEpoch, update.writerEpoch);
+  EXPECT_EQ(dropped, update.updateVersion);
+}
+
+TEST_F(IndexWriterTest, lostStateReplyAndObservationResolveAfterRefusal) {
+  for (int lostReads : {1, 2}) {
+    SCOPED_TRACE(lostReads);
+    PendingStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    dir.defer = true;
+    dir.extraRounds = lostReads;
+    std::optional<Directory::PublicationVersion> applied;
+    dir.queued = [&] { applied = dir.deliver(); };
+    dir.replay = [&](const auto& swap) {
+      auto result = dir.apply(swap);
+      EXPECT_FALSE(result);
+      return result;
+    };
+    int reads = 0;
+    dir.afterRead = [&] { if (++reads <= lostReads) throw FileIOException("STATE observation lost"); };
+    addDoc(writer);
+    auto committed = writer.commit();
+    ASSERT_TRUE(committed);
+    EXPECT_EQ(2, dir.sends);
+    EXPECT_EQ(1, dir.applications);
+    EXPECT_EQ(lostReads + 1, reads);
+    ASSERT_TRUE(applied);
+    EXPECT_EQ(*applied, IncarnationState::read(dir.underlying())->version);
+    EXPECT_EQ(committed->index_gen, IndexReader(dir.underlying()).commitId());
+
+    dir.defer = false;
+    addDoc(writer);
+    EXPECT_TRUE(writer.commit());
+    EXPECT_EQ(2, IndexReader(dir).liveDocs());
+  }
+}
+
+// A swap whose outcome stays unknown keeps its candidate and leaves the writer
+// usable: later commits fail (never publishing over it) until one settles it,
+// whether the first request lands late or a replay installs it.
+TEST_F(IndexWriterTest, unresolvedStateSwapKeepsCandidateUntilALaterCommitResolvesIt) {
+  for (bool rejected : {false, true}) {
+    for (bool lands : {false, true}) {
+      SCOPED_TRACE(std::format("rejected={} lands={}", rejected, lands));
+      PendingStateDirectory dir;
+      CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+      IndexWriter writer(snapshots);
+      auto before = IncarnationState::read(dir).value();
+      auto generation = test::readDurableIndexInfo(dir)->index_gen + 1;
+      dir.defer = true;
+      dir.replay = [=](const auto&) -> std::optional<Directory::PublicationVersion> {
+        if (rejected) throw PublicationNotApplied(FileIOException("replay rejected before send").info());
+        throw FileIOException("replay reply lost");
+      };
+      ExpectLog quiet({"is written but whether STATE names it", "is still unresolved", "STATE swap for"});
+      addDoc(writer);
+      try {
+        writer.commit();
+        ADD_FAILURE() << "claimed success with a pending STATE request";
+      } catch (const FileIOException& e) {
+        EXPECT_STREQ("first STATE request timed out", e.what());
+        EXPECT_EQ(nullptr, dynamic_cast<const PublicationNotApplied*>(&e));
+      }
+      EXPECT_FALSE(writer.isClosed());
+      EXPECT_EQ(nullptr, writer.getFailureReason());
+      EXPECT_EQ("first STATE request timed out", writer.unresolvedPublicationReason());
+      EXPECT_EQ(2, dir.sends);
+      EXPECT_EQ(0, dir.applications);
+      EXPECT_EQ(before.version, IncarnationState::read(dir)->version);
+      auto candidate = Manifest::read(dir, generation, before.value.epoch);
+      ASSERT_TRUE(candidate);
+      std::pmr::monotonic_buffer_resource arena;
+      test::expectValidInventory(dir, Manifest::decode(candidate, arena));
+
+      // Still unknown: the next commit replays the same swap, fails, and
+      // publishes nothing of its own.
+      addDoc(writer);
+      EXPECT_THROW(writer.commit(), FileIOException);
+      EXPECT_FALSE(writer.isClosed());
+      EXPECT_EQ(4, dir.sends);
+      EXPECT_EQ(0, dir.applications);
+      EXPECT_EQ(before.version, IncarnationState::read(dir)->version);
+      EXPECT_FALSE(dir.openFile(Manifest::name(generation + 1, before.value.epoch)));
+
+      // Storage recovers. Either the first request lands late, or the replay
+      // of the next commit installs the candidate; then that commit publishes.
+      if (lands) {
+        ASSERT_TRUE(dir.deliver());
+      }
+      dir.defer = false;
+      auto committed = writer.commit();
+      ASSERT_TRUE(committed);
+      EXPECT_EQ(generation + 1, committed->index_gen);
+      EXPECT_EQ("", writer.unresolvedPublicationReason());
+      if (!lands) {
+        EXPECT_FALSE(dir.deliver()) << "the late request must not apply over a later swap";
+      }
+      IndexReader reader(dir);
+      EXPECT_EQ(generation + 1, reader.commitId());
+      EXPECT_EQ(2, reader.liveDocs());
+      EXPECT_EQ(2, writer.snapshots.readers.getReader()->liveDocs());
+      addDoc(writer);
+      EXPECT_EQ(generation + 2, writer.commit()->index_gen);
+      EXPECT_EQ(3, IndexReader(dir).liveDocs());
+    }
+  }
+}
+
+// While a swap is unresolved, STATE may name its candidate, so nothing the
+// candidate references may be retired, even when a delete pass empties one
+// of its segments.
+TEST_F(IndexWriterTest, unresolvedStateSwapHoldsFileRetirement) {
+  PendingStateDirectory dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto before = IncarnationState::read(dir).value();
+  auto generation = test::readDurableIndexInfo(dir)->index_gen + 1;
+  // Sequenced like requests, so the delete below reaches the pass frontier.
+  auto update = [&](bool add) {
+    ProbeUpdate msg;
+    msg.body = [&] {
+      auto& inverter = writer.obtainInverter(msg.updateVersion);
+      if (add) {
+        inverter.startDoc();
+        inverter.getIndexHandler("id").index(inverter, "a");
+        inverter.finishDoc();
+      } else {
+        inverter.deleteId("a", msg.updateVersion);
+      }
+      writer.releaseInverter(inverter, true);
+    };
+    return completes(msg, writer);
+  };
+  ASSERT_TRUE(update(true));
+  dir.defer = true;
+  dir.replay = [](const auto&) -> std::optional<Directory::PublicationVersion> {
+    throw FileIOException("replay reply lost");
+  };
+  ExpectLog quiet({"is written but whether STATE names it", "STATE swap for"});
+  EXPECT_THROW(writer.commit(), FileIOException);
+  ASSERT_NE("", writer.unresolvedPublicationReason());
+  auto candidate = Manifest::read(dir, generation, before.value.epoch);
+  ASSERT_TRUE(candidate);
+  std::pmr::monotonic_buffer_resource arena;
+  auto candidateInfo = Manifest::decode(candidate, arena);
+  ASSERT_EQ(1u, candidateInfo.segments.size());
+
+  ASSERT_TRUE(update(false));
+  writer.updateGraph->wait_for_all();
+  runDeletePass(writer);
+  EXPECT_FALSE(writer.segInfos.contains(candidateInfo.segments[0].seg_id)) << "test premise: the pass emptied it";
+  test::expectValidInventory(dir, candidateInfo);
+
+  // The late request lands: the candidate is the published state.
+  ASSERT_TRUE(dir.deliver());
+  dir.defer = false;
+  test::expectValidInventory(dir, *test::readDurableIndexInfo(dir));
+  auto committed = writer.commit();
+  ASSERT_TRUE(committed);
+  EXPECT_EQ(generation + 1, committed->index_gen);
+  EXPECT_EQ(0, IndexReader(dir).liveDocs());
+}
+
+TEST_F(IndexWriterTest, lateStateRequestAndReplayApplyOnlyOnce) {
+  for (bool firstWins : {false, true}) {
+    SCOPED_TRACE(firstWins);
+    PendingStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    dir.defer = true;
+    dir.replay = [&](const auto& swap) {
+      if (firstWins) { EXPECT_TRUE(dir.deliver()); }
+      auto applied = dir.apply(swap);
+      if (!firstWins) { EXPECT_FALSE(dir.deliver()); }
+      EXPECT_EQ(!firstWins, applied.has_value());
+      return applied;
+    };
+    addDoc(writer);
+    auto committed = writer.commit();
+    ASSERT_TRUE(committed);
+    EXPECT_EQ(2, dir.sends);
+    EXPECT_EQ(1, dir.applications);
+    IndexReader reader(dir);
+    EXPECT_EQ(committed->index_gen, reader.commitId());
+    EXPECT_EQ(1, reader.liveDocs());
+  }
+}
+
+TEST_F(IndexWriterTest, takeoverBetweenStateObservationAndReplayFencesWriter) {
+  PendingStateDirectory dir;
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(dir.underlying());
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  auto before = IncarnationState::read(dir).value();
+  dir.defer = true;
+  int reads = 0;
+  dir.afterRead = [&] { ++reads; };
+  dir.replay = [&](const auto& swap) {
+    EXPECT_EQ(1, reads);
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+    EXPECT_FALSE(dir.deliver());
+    return dir.apply(swap);
+  };
+  addDoc(first);
+  EXPECT_THROW(first.commit(), WriterSupersededError);
+  EXPECT_TRUE(first.isClosed());
+  EXPECT_EQ(2, dir.sends);
+  EXPECT_EQ(0, dir.applications);
+  auto current = IncarnationState::read(dir.underlying()).value();
+  EXPECT_EQ(before.value.epoch + 1, current.value.epoch);
+  EXPECT_EQ(before.value.tip, current.value.tip);
+}
+
+TEST_F(IndexWriterTest, invalidOrConflictingStateStopsRecovery) {
+  for (bool invalid : {false, true}) {
+    SCOPED_TRACE(invalid);
+    PendingStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    auto before = IncarnationState::read(dir).value();
+    auto generation = test::readDurableIndexInfo(dir)->index_gen;
+    dir.defer = true;
+    dir.queued = [&] {
+      auto changed = before.value;
+      ++changed.rev;
+      changed.tip = Manifest::tip(generation + 2, changed.epoch);
+      auto bytes = invalid ? "{" : glz::write_json(changed).value();
+      EXPECT_TRUE(dir.underlying().publishFile("STATE", std::as_bytes(std::span(bytes)),
+          Directory::PublishCondition::match(before.version)));
+    };
+    addDoc(writer);
+    try {
+      writer.commit();
+      ADD_FAILURE() << "claimed success against invalid or conflicting STATE";
+    } catch (const std::runtime_error& e) {
+      EXPECT_STREQ(invalid ? "first STATE request timed out" : "STATE publication conflict within one writer epoch", e.what());
+    }
+    EXPECT_EQ(1, dir.sends);
+    EXPECT_TRUE(writer.isClosed());
+  }
+}
+
+TEST_F(IndexWriterTest, firstStateObservationConfirmsTipRetainedByNewOwner) {
+  PendingStateDirectory dir;
+  auto& store = dir.underlying();
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(store);
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  std::optional<CommitId> later;
+  dir.defer = true;
+  dir.queued = [&] {
+    EXPECT_TRUE(dir.deliver());
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+  };
+  int reads = 0;
+  dir.afterRead = [&] {
+    if (++reads != 1) return;
+    ASSERT_TRUE(second);
+    addDoc(*second);
+    later = second->commit();
+  };
+  addDoc(first);
+  auto committed = first.commit();
+  ASSERT_TRUE(committed);
+  ASSERT_TRUE(later);
+  EXPECT_EQ(1, reads);
+  EXPECT_EQ(1, dir.sends);
+  EXPECT_EQ(1, dir.applications);
+  EXPECT_EQ(committed->index_gen + 1, later->index_gen);
+  EXPECT_EQ(later->index_gen, IndexReader(store).commitId());
+
+  EXPECT_TRUE(first.isClosed());
+  EXPECT_THROW(first.commit(), IndexWriterClosedError);
+  EXPECT_EQ(2, IndexReader(store).liveDocs());
+}
+
+TEST_F(IndexWriterTest, observedTakeoverFencesAddsWhileSupersededCallbackIsBlocked) {
+  for (bool applied : {false, true}) {
+    SCOPED_TRACE(applied);
+    PendingStateDirectory dir;
+    auto& store = dir.underlying();
+    CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(store);
+    IndexWriter first(firstSnapshots);
+    std::unique_ptr<IndexWriter> second;
+    dir.defer = true;
+    dir.queued = [&] {
+      if (applied) { EXPECT_TRUE(dir.deliver()); }
+      second = std::make_unique<IndexWriter>(secondSnapshots);
+    };
+    std::promise<void> atCallback, released;
+    auto callback = atCallback.get_future();
+    auto release = released.get_future();
+    first.onSuperseded = [&] { atCallback.set_value(); release.wait(); };
+    addDoc(first);
+    auto commit = std::async(std::launch::async, [&] { return first.commit(); });
+    {
+      auto unblock = scope_guard([&] { released.set_value(); });
+      ASSERT_EQ(std::future_status::ready, callback.wait_for(std::chrono::seconds(10)));
+      ProbeUpdate add;
+      add.body = [&] { ADD_FAILURE() << "fenced writer handled an add"; addDoc(first); };
+      ASSERT_TRUE(completes(add, first));
+      EXPECT_TRUE(add.result.errored());
+    }
+    if (applied) {
+      auto token = commit.get();
+      ASSERT_TRUE(token);
+      EXPECT_EQ(Manifest::load(store).generation, token->index_gen);
+    } else {
+      EXPECT_THROW(commit.get(), WriterSupersededError);
+    }
+  }
+}
+
+TEST_F(IndexWriterTest, retainedTipFencesTheOldWriterImmediately) {
+  PendingStateDirectory dir;
+  auto& store = dir.underlying();
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(store);
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  dir.defer = true;
+  dir.queued = [&] {
+    EXPECT_TRUE(dir.deliver());
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+  };
+  addDoc(first);
+  auto committed = first.commit();
+  ASSERT_TRUE(committed);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(committed->index_gen, Manifest::load(store).generation);
+  auto retained = store.readPublished("STATE");
+  ASSERT_TRUE(retained);
+
+  EXPECT_TRUE(first.isClosed());
+  EXPECT_THROW(first.commit(), IndexWriterClosedError);
+  auto after = store.readPublished("STATE");
+  ASSERT_TRUE(after);
+  EXPECT_EQ(retained->bytes, after->bytes);
+  EXPECT_EQ(retained->version, after->version);
+}
+
+TEST_F(IndexWriterTest, failedConfirmingStateSyncRetainsTheCandidate) {
+  auto path = std::filesystem::absolute(std::filesystem::temp_directory_path()) / ("luxir-confirm-state-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  FSDirectory dir(path);
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto before = test::readDurableIndexInfo(dir);
+  bool replyLost = false;
+  int syncs = 0;
+  Signal::listen("statePublished", [&](void* source, void*, void*) -> void* {
+    if (source != &dir) return nullptr;
+    replyLost = true;
+    throw FileIOException("lost reply");
+  });
+  Signal::listen("fsDirectorySyncOpened", [&](void* directory, void*, void*) -> void* {
+    if (*(const std::filesystem::path*)directory == path && replyLost) {
+      ++syncs;
+      throw FileIOException("confirming STATE sync failed");
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("statePublished");
+    Signal::unlisten("fsDirectorySyncOpened");
+  });
+  addDoc(writer);
+  EXPECT_THROW(writer.commit(), FileIOException);
+  EXPECT_EQ(1, syncs);
+  EXPECT_TRUE(writer.isClosed());
+  auto candidate = Manifest::read(dir, before->index_gen + 1, before->writer_epoch);
+  ASSERT_TRUE(candidate);
+  std::pmr::monotonic_buffer_resource arena;
+  test::expectValidInventory(dir, Manifest::decode(candidate, arena));
+}
+
+TEST_F(IndexWriterTest, stateDirectorySyncFailureCannotAcknowledgeCommit) {
+  auto path = std::filesystem::absolute(std::filesystem::temp_directory_path()) / ("luxir-state-sync-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  FSDirectory dir(path);
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto generation = test::readDurableIndexInfo(dir)->index_gen;
+  int pipe[2];
+  ASSERT_EQ(0, ::pipe(pipe));
+  auto close = scope_guard([&] { ::close(pipe[0]); ::close(pipe[1]); });
+  bool publishingState = false;
+  int syncs = 0;
+  Signal::listen("publishSynced", [&](void* source, void* name, void*) -> void* {
+    if (source == &dir && *(std::string_view*)name == "STATE") publishingState = true;
+    return nullptr;
+  });
+  Signal::listen("fsDirectorySyncOpened", [&](void* directory, void* fd, void*) -> void* {
+    if (publishingState && *(const std::filesystem::path*)directory == path && ++syncs == 1) {
+      EXPECT_GE(::dup2(pipe[0], *(int*)fd), 0);
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("publishSynced");
+    Signal::unlisten("fsDirectorySyncOpened");
+  });
+  addDoc(writer);
+  EXPECT_THROW(writer.commit(), PublicationNotDurable);
+  EXPECT_TRUE(writer.isClosed());
+  EXPECT_EQ(1, syncs);
+  EXPECT_EQ(generation, snapshots.snapshot()->id.index_gen);
+  Signal::unlisten("fsDirectorySyncOpened");
+  EXPECT_EQ(generation + 1, test::readDurableIndexInfo(dir)->index_gen);
+  std::array<std::string, 1> names{"STATE"};
+  EXPECT_NO_THROW(dir.sync(names));
+}
+
+TEST_F(IndexWriterTest, stateTipIgnoresHigherUnpublishedCandidates) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto current = test::readDurableIndexInfo(dir);
+  auto gen = current->index_gen;
+  current.info.index_gen += 10;
+  std::vector<std::byte> bytes;
+  ASSERT_TRUE(api::encode(*current, bytes));
+  Manifest::commit(dir, current->index_gen, bytes, current->writer_epoch);
+  EXPECT_EQ(gen, Manifest::load(dir).generation);
+  EXPECT_EQ(gen, IndexReader(dir).commitId());
+}
+
+TEST_F(IndexWriterTest, failedSegmentPrefixDoesNotDeleteAnotherEpoch) {
+  RAMDir dir;
+  for (auto epoch : {3u, 108u}) {
+    auto name = Postings::getIndexFileName(Postings::segmentKey(4, epoch), 0);
+    dir.publishFile(name, {}, Directory::PublishMode::CREATE_ONLY);
+  }
+  dir.deletePrefix(Postings::getIndexFileNamePrefix(4, 3));
+  EXPECT_FALSE(dir.openFile("s04.3_00"));
+  EXPECT_TRUE(dir.openFile("s04.30_00"));
+  EXPECT_EQ(0u, Manifest::generationOf("commit_42"));
+  EXPECT_EQ(42u, Manifest::generationOf("commit_42.7"));
+  EXPECT_FALSE(Manifest::indexFile("s04_00"));
+}
+
+TEST_F(IndexWriterTest, takeoverDuringStateCasFencesCandidate) {
+  RAMDir dir;
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(dir);
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  bool takeover = false;
+  Signal::listen("publishSynced", [&](void* source, void* name, void*) -> void* {
+    if (source != &dir || *(std::string_view*)name != "STATE" || takeover) return nullptr;
+    takeover = true;
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+    addDoc(*second);
+    second->commit();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishSynced"); });
+  addDoc(first);
+  try { first.commit(); FAIL() << "stale STATE CAS applied"; }
+  catch (const std::exception& e) { EXPECT_NE(std::string::npos, std::string(e.what()).find("superseded")); }
+  EXPECT_TRUE(takeover);
+  EXPECT_TRUE(first.isClosed());
+  auto winner = test::readDurableIndexInfo(dir);
+  EXPECT_EQ(2u, winner->writer_epoch);
+  EXPECT_EQ(1, IndexReader(dir).liveDocs());
+  test::expectValidInventory(dir, *winner);
+}
+
+TEST_F(IndexWriterTest, idTypeSurvivesMergeAndReopen) {
   using namespace luxir::test;
   LuxirNode node;
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(1000);
-  // An inverter keeps one document per id, so each duplicate gets its own segment.
-  ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(helper.indexAll({flatdoc("id", "dup"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
-  auto watermark = helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).updateVersion;
-  ASSERT_TRUE(helper.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).success);
+  iw->setMergeFactor(1000);
+  ASSERT_TRUE(helper.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  auto check = [](IndexReader& reader, size_t segments) {
+    EXPECT_EQ(2, reader.liveDocs());
+    EXPECT_EQ(segments, reader.segments().size());
+    for (const auto& seg : reader.segments()) {
+      auto* field = seg.postingsReader().fieldInfo("id");
+      ASSERT_NE(nullptr, field);
+      EXPECT_EQ(FieldType::ID, field->type);
+    }
+  };
+  check(*iw->snapshots.readers.getReader(), 2);
   iw->mergeSegments();
-  ASSERT_EQ(1, iw->segInfos.size());
-  ASSERT_EQ(5, iw->snapshots.readers.getReader()->liveDocs());
-  holdDeletePasses(node);
-  iw->deleteApplyChunkEntries = 1;
-  auto& inverter = iw->obtainInverter(watermark);
-  inverter.deleteId("dup", watermark);
-  iw->releaseInverter(inverter, true);
-  helper.commit();
-  EXPECT_EQ((std::multiset<std::string>{"dup", "dup", "keep"}), publishedIds(helper));
-  EXPECT_EQ(3, iw->snapshots.readers.getReader()->liveDocs());
+  iw->commit();
+  check(*iw->snapshots.readers.getReader(), 1);
+  iw->close();
+  CommitSnapshotRegistry snapshots(iw->dir);
+  IndexWriter reopened(snapshots);
+  check(*reopened.snapshots.readers.getReader(), 1);
 }

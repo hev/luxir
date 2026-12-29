@@ -10,6 +10,7 @@
 #include "luxir/index/Inverter.h"
 #include "luxir/index/OrdCollector.h"
 #include "luxir/index/OrdColWriter.h"
+#include "luxir/index/StringDictionaryWriter.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/util/TermValHash.h"
 
@@ -19,19 +20,14 @@ namespace luxir::handler {
 
 /// Column-only strings: SET stores sorted unique normalized bytes; ARRAY keeps order and repeats.
 /// If the string is indexed and stored, see StrHandler.
-/// This class also handles binary values.
-///
-/// Layout:
-///   - column bytes: concatenated raw value bytes (no inline metadata).
-///   - endOffsetReader (mono2Loc): per-value -> byte offset. Absent when all values are the same
-///     size; in that case mono2MetaOff holds the fixed value size.
-///   - endValueRankReader (monoLoc): per-doc -> per-value rank boundary. Present only for multi-valued.
+/// Binary values use the same concatenated byte stream. Variable-width
+/// values have an end-offset index, and multi-valued fields have an end-rank index.
+/// Buffered string columns that repeat enough values are written as a sorted
+/// dictionary with an entry ordinal per value (see StringDictionary::pays).
 class StrColHandler : public Inverter::IndexHandler {
   friend Inverter;
-  StringValue stringValue;
+  StringValue<false> stringValue;
   std::vector<std::string_view> docValues;
-  std::vector<std::string> normalizedValues; // retained slots; views built after materialization
-  size_t normalizedBytes = 0;
   size_t scratchBytes = 0;
 
 protected:
@@ -41,35 +37,34 @@ protected:
   };
 
 private:
-  DocStream docsWithVal;      // set of docs that have this field
+  DocStream docs;      // set of docs that have this field
   IntStream valSizeStream;    // per-value sizes (one entry per value)
-  IntStream valCountStream;   // per-doc value counts (one entry per doc with field; only used if multi-valued)
+  IntStream valueCounts;   // per-doc value counts (one entry per doc with field; only used if multi-valued)
   // TODO: a RAMFile per field with the current buffer sizes (starting at 1K) is bad for many fields...
   // We should have initial small buffers pool allocated.
   RAMFile valuesFile;
   OutputStream bufferedValuesOut;
   ValueStorage valueStorage;
   OutputStreamPtr streamedValuesOut;
-  seg_location streamedValuesLoc;
-  int64_t streamedValuesLength = 0;
-  int64_t numDocs = 0;
-  int64_t numValuesTotal = 0;
+  field_parts::Slice streamedValues;
+  int64_t docsWithField = 0;
+  int64_t numValues = 0;
   int32_t minSize = std::numeric_limits<int32_t>::max();
   int32_t maxSize = std::numeric_limits<int32_t>::min();
 
 public:
-  StrColHandler(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType)
-    : StrColHandler(inverter, fieldName, fieldType, ValueStorage::BUFFERED) {
+  StrColHandler(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
+    : StrColHandler(inverter, fieldName, fieldType, space, ValueStorage::BUFFERED) {
   }
 
 protected:
   StrColHandler(Inverter& inverter, const std::string_view& fieldName,
-                const std::shared_ptr<FieldType>& fieldType, ValueStorage valueStorage)
-    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType),
+                const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space, ValueStorage valueStorage)
+    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType, space),
       stringValue(*fieldType),
-      docsWithVal(inverter.pool),
+      docs(inverter.pool),
       valSizeStream(inverter.pool),
-      valCountStream(inverter.pool),
+      valueCounts(inverter.pool),
       valuesFile(fieldName, {}, inverter.pool.upstream_resource()),
       bufferedValuesOut(&valuesFile),
       valueStorage(valueStorage)
@@ -80,48 +75,15 @@ public:
   ~StrColHandler() override = default;
 
   void index(Inverter& inverter, const IndexVal& val) override {
-    if (std::holds_alternative<std::string_view>(val.kind)) {
-      indexSingle(inverter, std::get<std::string_view>(val.kind));
-    }
-    else if (std::holds_alternative<::hpp_proto::bytes_view>(val.kind)) {
-      // TODO: only OK if this is a binary type, otherwise we could accept non-unicode and then attempt
-      // to return that as a string later and cause gRPC or someone else up the line to choke.
-      const auto& b = std::get<::hpp_proto::bytes_view>(val.kind);
-      indexSingle(inverter, std::string_view((const char*)b.data(), b.size()));
-    }
-    else if (std::holds_alternative<luxir::api::ArrStr>(val.kind)) {
-      const auto& arr = std::get<luxir::api::ArrStr>(val.kind).v;
-      indexMulti(inverter, std::span<const std::string_view>(arr.data(), arr.size()));
-    }
-    else if (std::holds_alternative<luxir::api::ArrBin>(val.kind)) {
-      const auto& arr = std::get<luxir::api::ArrBin>(val.kind).v;
-      docValues.clear();
-      auto account = scope_guard([&] { accountScratch(inverter); });
-      docValues.reserve(arr.size());
-      for (const auto& bin : arr) {
-        docValues.emplace_back((const char*)bin.data(), bin.size());
-      }
-      indexMulti(inverter, docValues);
-    }
-    else if (coerce::isNull(val)) {
+    if (auto s = std::get_if<std::string_view>(&val.kind)) {
+      index(inverter, *s);
       return;
     }
-    else if (coerce::isArray(val)) {
-      // Coerce and normalize once, before any column stream changes.
+    if (coerce::isNull(val)) return;
+    if (coerce::isArray(val)) {
       auto account = scope_guard([&] { accountScratch(inverter); });
-      char buf[coerce::TEXT_BUF_SIZE];
-      size_t count = 0;
-      coerce::forEachElement(val, [&](const IndexVal& elem) {
-        materialize(count++, fieldType->coerceTerm(elem, std::string_view(fieldName), buf));
-      });
-      materializedViews(count);
-      appendDocValues(inverter);
-    }
-    else {
-      // numeric scalars: store the canonical rendering
-      char buf[coerce::TEXT_BUF_SIZE];
-      indexSingle(inverter, fieldType->coerceTerm(val, std::string_view(fieldName), buf));
-    }
+      appendPrepared(inverter, stringValue.prepareMany(val, std::string_view(fieldName)));
+    } else indexSingle(inverter, val);
   }
 
   void index(Inverter& inverter, std::string_view val) override {
@@ -129,95 +91,49 @@ public:
   }
 
   void index(Inverter& inverter, std::span<const std::string_view> vals) override {
-    indexMulti(inverter, vals);
-  }
-
-  void indexSingle(Inverter& inverter, std::string_view term) {
-    if (!stringValue.hasNormalizer()) {
-      appendSingle(inverter, term);
-      return;
-    }
     auto account = scope_guard([&] { accountScratch(inverter); });
-    appendSingle(inverter, stringValue.normalize(term));
-  }
-
-  void indexMulti(Inverter& inverter, std::span<const std::string_view> vals) {
-    if (vals.empty()) return;
-    if (!fieldType->multiValued()) {
-      if (vals.size() > 1) {
-        throw DocumentError(fmt::format("Field '{}' is single-valued but received multiple values",
-                                        std::string_view(fieldName)));
-      }
-      indexSingle(inverter, vals[0]);
-      return;
-    }
-    // Validate every value before starting a column row. A later failure must
-    // not leave the row's value count or end offsets incomplete.
-    if (!stringValue.hasNormalizer() && !fieldType->multiSet()) {
-      appendMulti(inverter, vals);
-      return;
-    }
-    auto account = scope_guard([&] { accountScratch(inverter); });
-    if (stringValue.hasNormalizer()) {
-      normalizedValues.reserve(vals.size());
-      for (size_t i = 0; i < vals.size(); i++) materialize(i, vals[i]);
-      materializedViews(vals.size());
-    } else if (vals.data() != docValues.data()) {
-      docValues.assign(vals.begin(), vals.end());
-    }
-    appendDocValues(inverter);
+    appendPrepared(inverter, stringValue.prepareMany(vals, std::string_view(fieldName)));
   }
 
 private:
-  static size_t heapBytes(const std::string& value) {
-    return value.capacity() > std::string{}.capacity() ? value.capacity() + 1 : 0;
-  }
-
-  void materialize(size_t index, std::string_view value) {
-    if (index == normalizedValues.size()) normalizedValues.emplace_back();
-    auto& target = normalizedValues[index];
-    size_t before = heapBytes(target);
-    auto account = scope_guard([&] { normalizedBytes = normalizedBytes - before + heapBytes(target); });
-    target.assign(value);
-    stringValue.normalizeInPlace(target);
-  }
-
-  void materializedViews(size_t count) {
-    docValues.clear();
-    docValues.reserve(count);
-    for (size_t i = 0; i < count; i++) docValues.emplace_back(normalizedValues[i]);
-  }
-
-  void appendDocValues(Inverter& inverter) {
-    if (docValues.empty()) return;
-    if (!fieldType->multiValued()) {
-      if (docValues.size() > 1) throw DocumentError(fmt::format(
-          "Field '{}' is single-valued but received multiple values", std::string_view(fieldName)));
-      appendSingle(inverter, docValues[0]);
+  template <typename T>
+  void indexSingle(Inverter& inverter, const T& val) {
+    if (!stringValue.hasNormalizer()) {
+      appendSingle(inverter, stringValue.prepare(val, std::string_view(fieldName)));
       return;
     }
-    if (fieldType->multiSet()) {
+    auto account = scope_guard([&] { accountScratch(inverter); });
+    appendSingle(inverter, stringValue.prepare(val, std::string_view(fieldName)));
+  }
+
+  void appendPrepared(Inverter& inverter, std::span<const std::string_view> vals) {
+    if (vals.empty()) return;
+    if (!fieldType->multiValued()) {
+      if (vals.size() > 1) throw DocumentError(fmt::format(
+          "Field '{}' is single-valued but received multiple values", std::string_view(fieldName)));
+      appendSingle(inverter, vals[0]);
+    } else if (fieldType->multiSet()) {
+      docValues.assign(vals.begin(), vals.end());
       std::ranges::sort(docValues);
       docValues.erase(std::unique(docValues.begin(), docValues.end()), docValues.end());
-    }
-    appendMulti(inverter, docValues);
+      appendMulti(inverter, docValues);
+    } else appendMulti(inverter, vals);
   }
 
   void accountScratch(Inverter& inverter) {
     scratchBytes = docValues.capacity() * sizeof(std::string_view)
-        + normalizedValues.capacity() * sizeof(std::string)
-        + normalizedBytes + stringValue.retainedBytes();
+        + stringValue.retainedBytes();
     accountExtraRam(inverter, valuesFile.size() + scratchBytes);
   }
 
 protected:
   // Raw column appends are also used by VectorHandler after vector validation.
   void appendSingle(Inverter& inverter, std::string_view term) {
-    numDocs++;
-    docsWithVal.addDoc(inverter.pool, inverter.getDoc());
+    docsWithField++;
+    docs.addDoc(inverter.pool, inverter.getDoc());
     addValue(inverter, term);
     if (fieldType->flags_ & FieldType::MULTI_VALUED) {
-      valCountStream.addVal(inverter.pool, 1);
+      valueCounts.addVal(inverter.pool, 1);
     }
     // Buffered column bytes accumulate outside inverter.pool. Streamed columns
     // leave valuesFile empty; their OutputStream storage is owned by Directory.
@@ -233,24 +149,30 @@ protected:
     }
     if (vals.empty()) return;
 
-    numDocs++;
-    docsWithVal.addDoc(inverter.pool, inverter.getDoc());
+    docsWithField++;
+    docs.addDoc(inverter.pool, inverter.getDoc());
     for (const auto& val : vals) {
       addValue(inverter, val);
     }
-    valCountStream.addVal(inverter.pool, (int64_t)vals.size());
+    valueCounts.addVal(inverter.pool, (int64_t)vals.size());
     if (valueStorage == ValueStorage::BUFFERED) {
       accountExtraRam(inverter, valuesFile.size() + scratchBytes);
     }
   }
 
 protected:
-  /// Whether to persist a per-value-rank -> owning-docId monotonic column (the
-  /// reverse of endValueRankReader).  Only written for multi-valued columns whose
+  /// Whether to persist a monotonic map from value ranks to owner docs, the
+  /// reverse of end value ranks. Only written for multi-valued columns whose
   /// consumers need vector-rank -> doc resolution; VectorHandler overrides this to
   /// true so multi-valued kNN hits can be grouped back to their document.  For
   /// single-valued fields valueRank == docRank, so no map is ever written.
-  virtual bool writesValueDocMap() const { return false; }
+  virtual bool writesOwners() const { return false; }
+
+  /// Lets a subclass record type-specific column metadata (the vector
+  /// encoding) on the descriptor written at flush.
+  virtual void describeColumn(field_parts::BytesColumn& column) const {
+    unused(column);
+  }
 
 private:
   void addValue(Inverter& inverter, std::string_view val) {
@@ -259,16 +181,15 @@ private:
     maxSize = std::max(maxSize, valSize);
     valueOutput(inverter).write(val.data(), valSize);
     valSizeStream.addVal(inverter.pool, valSize);
-    numValuesTotal++;
+    numValues++;
   }
 
   OutputStream& valueOutput(Inverter& inverter) {
     if (valueStorage == ValueStorage::BUFFERED) {
       return bufferedValuesOut;
     }
-    if (streamedValuesOut == nullptr) {
+    if (!streamedValuesOut) {
       streamedValuesOut = inverter.getPostingsWriter().getOutputStream();
-      streamedValuesLoc = streamedValuesOut->slocation();
     }
     return *streamedValuesOut;
   }
@@ -276,56 +197,46 @@ private:
 public:
 
   void finishIndexing(Inverter& inverter) override {
-    unused(inverter);
-    if (streamedValuesOut != nullptr) {
-      streamedValuesLength = (int64_t)streamedValuesOut->size()
-          - (int64_t)streamedValuesLoc.offset();
-      streamedValuesOut.reset();
+    if (streamedValuesOut) {
+      streamedValues = inverter.getPostingsWriter().finishStream(std::move(streamedValuesOut));
     }
   }
 
   void flush(Inverter& inverter) override {
-    if (numDocs == 0) {
+    if (docsWithField == 0) {
       return; // drop the field.
     }
+    auto& postingsWriter = inverter.getPostingsWriter();
+    auto& fieldInfo = postingsWriter.addField(space, fieldName);
+    fieldInfo.header.type = fieldType->type();
+    fieldInfo.header.flags = fieldType->segmentFlags();
+    fieldInfo.header.typeParameters = fieldType->segmentTypeParameters();
+    auto column = writeColumn(inverter);
+    describeColumn(column.column);
+    fieldInfo.setColumn(std::move(column));
+  }
+
+  [[nodiscard]] WrittenColumn<field_parts::BytesColumn> writeColumn(Inverter& inverter) {
+    auto& postingsWriter = inverter.getPostingsWriter();
     auto& tmpPool = MemPool::threadLocal();
-
-    PostingsWriter& postingsWriter = inverter.getPostingsWriter();
-    PostingsWriter::IndexFieldInfo& fieldInfo = postingsWriter.addField(fieldName);
-    fieldInfo.type = fieldType->type();
-    fieldInfo.flags = fieldType->segmentFlags();
-    fieldInfo.typeFlags = fieldType->segmentTypeFlags();
-    fieldInfo.numValues = numValuesTotal;
-
-    auto maxDoc = inverter.getMaxDoc();
-    bool full = numDocs == maxDoc;
-    bool multiValued = (fieldInfo.flags & FieldType::MULTI_VALUED) != 0;
+    // The layout follows the values: a field declared multi-valued whose docs
+    // hold one value each is written, and read, as a single-valued column.
+    // Vector columns keep the declared layout, which their owners map needs.
+    bool multiValued = (fieldType->flags_ & FieldType::MULTI_VALUED) != 0
+        && (writesOwners() || numValues != docsWithField);
     // When there are no values (e.g., multi-valued field with only empty arrays),
     // minSize was never updated.  Treat that as fixed-size 0.
-    bool fixedSize = (numValuesTotal == 0) || (minSize == maxSize);
+    bool fixedSize = (numValues == 0) || (minSize == maxSize);
 
-    // Buffered string/binary columns are copied to a segment output now.
-    // Streamed columns already wrote their bytes during indexing and released
-    // the output in finishIndexing(), before any field flush began.
-    if (valueStorage == ValueStorage::BUFFERED) {
-      bufferedValuesOut.flush(true);
-      OutputStreamPtr out = postingsWriter.getOutputStream();
-      fieldInfo.columnLoc = out->slocation();
-      out->appendFile(valuesFile);
-      // no metadata for the raw value bytes; columnMetaOff is the size of the column.
-      fieldInfo.columnMetaOff = out->size() - fieldInfo.columnLoc.offset();
+    field_parts::BytesColumn bytes;
+    if (auto dictionary = writeDictionary(inverter)) {
+      bytes = *dictionary;
     } else {
-      assert(streamedValuesOut == nullptr);
-      assert(numValuesTotal > 0);
-      assert(!streamedValuesLoc.isNull());
-      fieldInfo.columnLoc = streamedValuesLoc;
-      fieldInfo.columnMetaOff = streamedValuesLength;
+      bytes.values = writeValues(postingsWriter);
     }
 
-    // Write endOffsetReader (mono2) if variable-size; otherwise record the fixed value size.
-    if (fixedSize) {
-      fieldInfo.mono2MetaOff = (numValuesTotal == 0) ? 0 : minSize;
-    } else {
+    // A variable-width plain column needs an offset for each value.
+    if (!fixedSize && !bytes.dictionary()) {
       auto guard = tmpPool.rewindScopeGuard();
       OutputStreamPtr out = postingsWriter.getOutputStream();
       MonoWriter endOffsetWriter(tmpPool, *out);
@@ -334,64 +245,160 @@ public:
         endOffset += val;
         endOffsetWriter.addInt64(endOffset);
       });
-      endOffsetWriter.finish();
-      fieldInfo.mono2Loc = endOffsetWriter.blockLoc;
-      fieldInfo.mono2MetaOff = endOffsetWriter.metaOff;
+      bytes.endOffsets = endOffsetWriter.finish(postingsWriter, std::move(out));
     }
 
-    // Write endValueRankReader (mono) if multi-valued.  Single-valued fields don't need one
-    // because value rank == doc rank.
+    // Single-valued fields use the row rank as the value rank.
+    field_parts::Slice endValueRanks;
     if (multiValued) {
       auto guard = tmpPool.rewindScopeGuard();
       OutputStreamPtr out = postingsWriter.getOutputStream();
       MonoWriter endValueRankWriter(tmpPool, *out);
       int64_t endValueRank = 0;
-      valCountStream.visitValues(inverter.pool, [&endValueRank, &endValueRankWriter](auto val) {
+      valueCounts.visitValues(inverter.pool, [&endValueRank, &endValueRankWriter](auto val) {
         endValueRank += val;
         endValueRankWriter.addInt64(endValueRank);
       });
-      endValueRankWriter.finish();
-      fieldInfo.monoLoc = endValueRankWriter.blockLoc;
-      fieldInfo.monoMetaOff = endValueRankWriter.metaOff;
+      endValueRanks = endValueRankWriter.finish(postingsWriter, std::move(out));
     }
 
-    // Write the per-value-rank -> docId map (valDoc) when a multi-valued consumer
+    // Write the per-value-rank -> docId map (owners) when a multi-valued consumer
     // needs the reverse lookup (vectors).  We emit each doc's id once per value it
     // owns, in doc order, so the array is monotonic non-decreasing.  Single-valued
     // fields never need it (valueRank == docRank) and string columns opt out.
-    if (multiValued && numValuesTotal > 0 && writesValueDocMap()) {
+    field_parts::Slice owners;
+    if (multiValued && numValues > 0 && writesOwners()) {
       auto guard = tmpPool.rewindScopeGuard();
-      // doc ids of docs-with-value, in increasing order (one per valCountStream entry).
+      // doc ids of docs with the field, in increasing order (one per valueCounts entry).
       std::vector<int32_t> docids;
-      docids.reserve((size_t)numDocs);
-      docsWithVal.forEachDoc(inverter.pool, [&docids](int d) { docids.push_back(d); });
+      docids.reserve((size_t)docsWithField);
+      docs.forEachDoc(inverter.pool, [&docids](int d) { docids.push_back(d); });
 
       OutputStreamPtr out = postingsWriter.getOutputStream();
-      MonoWriter valDocWriter(tmpPool, *out);
+      MonoWriter ownerWriter(tmpPool, *out);
       size_t docIdx = 0;
-      valCountStream.visitValues(inverter.pool, [&](int32_t count) {
+      valueCounts.visitValues(inverter.pool, [&](int32_t count) {
         int32_t docid = docids[docIdx++];
-        for (int32_t v = 0; v < count; v++) valDocWriter.addInt64(docid);
+        for (int32_t v = 0; v < count; v++) ownerWriter.addInt64(docid);
       });
       assert(docIdx == docids.size());
-      valDocWriter.finish();
-      fieldInfo.valDocLoc = valDocWriter.blockLoc;
-      fieldInfo.valDocMetaOff = valDocWriter.metaOff;
+      owners = ownerWriter.finish(postingsWriter, std::move(out));
     }
 
-    // Write docs-with-value.
-    {
-      auto guard = tmpPool.rewindScopeGuard();
-      // TODO: when things go parallel, we don't want to reserve an OutputStream if this is dense.
-      DocsWithValWriter docsWriter(tmpPool, postingsWriter, fieldInfo);
-      if (!full) {
-        docsWithVal.pushDocs(inverter.pool, docsWriter);
-        docsWriter.finish();
+    auto presence = PresenceWriter::write(tmpPool, postingsWriter, space, docsWithField,
+        [&](auto&& accept) { docs.forEachDoc(inverter.pool, accept); });
+    return {bytes, numValues, presence, endValueRanks, owners, {}};
+  }
+
+private:
+  // Writes the buffered values as a sorted dictionary and entry ordinals when
+  // that pays (StringDictionary::pays); otherwise writes nothing. Vectors,
+  // which stream their values, always stay plain.
+  std::optional<field_parts::BytesColumn> writeDictionary(Inverter& inverter) {
+    if (valueStorage != ValueStorage::BUFFERED || fieldType->type() == FieldType::VECTOR || numValues < 2) {
+      return std::nullopt;
+    }
+    bufferedValuesOut.flush(true);
+    uint64_t plainBytes = valuesFile.size();
+    std::vector<std::string_view> buffers;
+    valuesFile.forEachBuffer([&](std::string_view buffer) { buffers.push_back(buffer); });
+    size_t buffer = 0;
+    size_t pos = 0;
+    std::string spanning;  // A value split across buffers.
+    auto next = [&](size_t size) -> std::string_view {
+      if (size == 0) return {};
+      while (pos == buffers[buffer].size()) {
+        buffer++;
+        pos = 0;
       }
-      else {
-        docsWriter.finishDense(maxDoc);
+      if (buffers[buffer].size() - pos >= size) {
+        pos += size;
+        return buffers[buffer].substr(pos - size, size);
+      }
+      spanning.clear();
+      while (spanning.size() < size) {
+        if (pos == buffers[buffer].size()) {
+          buffer++;
+          pos = 0;
+        }
+        size_t take = std::min(size - spanning.size(), buffers[buffer].size() - pos);
+        spanning.append(buffers[buffer].substr(pos, take));
+        pos += take;
+      }
+      return spanning;
+    };
+    auto rewind = [&] {
+      buffer = 0;
+      pos = 0;
+    };
+    // Skips a value without reading it.
+    auto skip = [&](size_t size) {
+      while (size > 0) {
+        if (pos == buffers[buffer].size()) {
+          buffer++;
+          pos = 0;
+        }
+        size_t take = std::min(size, buffers[buffer].size() - pos);
+        pos += take;
+        size -= take;
+      }
+    };
+    {
+      // The sample is released before the dictionary is built.
+      DictionarySample sample((uint64_t)numValues, plainBytes);
+      if (sample.active()) {
+        uint64_t rank = 0;
+        bool sampling = true;
+        valSizeStream.visitValues(inverter.pool, [&](auto size) {
+          if (!sampling) return;
+          if (sample.sampled(rank++)) {
+            sampling = sample.add(next((size_t)size));
+          } else {
+            skip((size_t)size);
+          }
+        });
+        inverter.noteFlushWorkspace(sample.buildBytes() + spanning.capacity());
+        if (sample.rejects()) return std::nullopt;
+        rewind();
       }
     }
+    StringDictionary dictionary(StringDictionary::budget(plainBytes));
+    bool stopped = false;
+    std::vector<uint32_t> ids;
+    ids.reserve((size_t)numValues);
+    valSizeStream.visitValues(inverter.pool, [&](auto size) {
+      if (stopped) return;
+      auto id = dictionary.add(next((size_t)size));
+      if (id) ids.push_back(*id);
+      stopped = !id;
+    });
+    // Ids are reserved for every value, but a build that overflows early touches
+    // few. Writing the ordinals then holds one block descriptor per block.
+    inverter.noteFlushWorkspace(ids.size() * sizeof(uint32_t) + dictionary.buildBytes() + spanning.capacity()
+                                + PredictedOrdsWriter::workspaceBytes((uint64_t)numValues));
+    if (stopped ||
+        !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)numValues, plainBytes)) {
+      return std::nullopt;
+    }
+    dictionary.finish();
+    return writeStringDictionary(inverter.getPostingsWriter(), MemPool::threadLocal(), dictionary, plainBytes,
+                                 [&](auto&& add) {
+                                   for (uint32_t id : ids) add(dictionary.ord(id));
+                                 });
+  }
+
+  field_parts::Slice writeValues(PostingsWriter& postingsWriter) {
+    if (valueStorage == ValueStorage::BUFFERED) {
+      bufferedValuesOut.flush(true);
+      auto out = postingsWriter.getOutputStream();
+      out->appendFile(valuesFile);
+      return postingsWriter.finishStream(std::move(out));
+    }
+    // Streamed values were finalized in finishIndexing().
+    assert(!streamedValuesOut);
+    assert(numValues > 0);
+    assert(!streamedValues.location.isNull());
+    return streamedValues;
   }
 
 };

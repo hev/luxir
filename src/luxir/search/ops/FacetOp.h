@@ -3,9 +3,12 @@
 
 #pragma once
 #include <atomic>
+#include <functional>
+#include <set>
 #include <string_view>
 #include <vector>
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/search/DocSet.h"
@@ -13,6 +16,7 @@
 #include "FacetEmit.h"
 #include "FacetExecution.h"
 #include "DistinctFacetCounts.h"
+#include "FacetTermFilter.h"
 #include "SearchOp.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/DocsReader.h"
@@ -32,6 +36,8 @@
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/SegmentMergeDriver.h"
 #include "luxir/search/ops/DomainIter.h"
+#include "luxir/search/ops/FacetKeyWalk.h"
+#include "luxir/search/ops/StrFacetReplay.h"
 
 namespace luxir {
 
@@ -45,13 +51,25 @@ public:
     return (needsStructuralScope && !subOps.empty()) || SearchOp::needsCompleteBucketInput();
   }
 
+  // A leaf facet counts each segment into its own merged state, as at the
+  // top level, and its counts merge exactly in any order. Its segment pass
+  // may run query state (bucket weights, group keys) that only one task may
+  // use per segment, so bindings never share a segment.
+  FacetBucketConcurrency facetBucketConcurrency() const override {
+    return facetBucketSegmentLocal() ? FacetBucketConcurrency::SEGMENTS
+                                     : FacetBucketConcurrency::SERIAL;
+  }
+
   const CollapsePlan* countDistinct = nullptr;
   std::shared_ptr<const FacetGroupPlan> groupPlan;
   // RUN requires every group's matching docs to form one run in exactly one
   // segment. Index sorting alone is insufficient: it also needs ownership or
   // a key-ordered merge across segments.
   static constexpr bool isContiguous = false;
-  FacetDimension groupDimension() const { return groupPlan->dimension; }
+  FacetDimension groupDimension() const {
+    assert(groupPlan->bound);
+    return groupPlan->dimension;
+  }
 
   template <bool Growing = false, typename Visit>
   void collectGroups(DistinctFacetCounts& data, int32_t segnum, DocSet* domain, Visit&& visit) {
@@ -81,31 +99,57 @@ public:
   std::string_view facetName;
   IndexReader::FieldSegments segInfos;
   ValueNature outputNature = ValueNature::NUMBER;
+  FieldType::Type valueType = FieldType::NONE;
+
+  // Hands `emit` the decoder from an encoded column value to its output:
+  // sortable bits back to float/double, date ticks in the request's date
+  // mode, integers as stored.
+  template <typename Emit>
+  void withValueOutput(std::pmr::memory_resource& mr, Emit emit) const {
+    switch (valueType) {
+      case FieldType::FLOAT:
+        emit([](int64_t value) { return sortableInt32ToFloat((int32_t)value); });
+        break;
+      case FieldType::DOUBLE:
+        emit([](int64_t value) { return sortableInt64ToDouble(value); });
+        break;
+      default:
+        withNatureOutput<int64_t>(outputNature, flags, mr, [this] { return fieldName; }, emit);
+        break;
+    }
+  }
 
   template <typename Label>
   void emitFieldBuckets(api::FacetResult& result,
                         const std::vector<std::pair<Label, int64_t>>& buckets,
                         std::pmr::memory_resource& mr) const {
     if constexpr (std::is_same_v<Label, int64_t>) {
-      withDateOutput(outputNature, flags, mr, [this] { return fieldName; }, [&](auto output) {
+      withValueOutput(mr, [&](auto output) {
         emitBuckets(result, buckets, mr, output);
       });
-    } else emitBuckets(result, buckets, mr);
+    } else withNatureOutput<std::string_view>(outputNature, flags, mr, [this] { return fieldName; }, [&](auto output) {
+      emitBuckets(result, buckets, mr, output);
+    });
   }
 
-  const SegFieldInfo* fieldInfo(int32_t segnum) const {
-    return segInfos.at((size_t)segnum);
+  const DecodedFieldRecord* numberFieldInfo(int32_t segnum) const {
+    const auto* info = segInfos.at((size_t)segnum);
+    return info && info->numberColumn() ? info : nullptr;
   }
 
-  FacetReq(SearchRequest& req, std::string_view fieldName, std::string_view facetName,
+  const DecodedFieldRecord* ordFieldInfo(int32_t segnum) const {
+    const auto* info = segInfos.at((size_t)segnum);
+    return info && info->ordColumn() ? info : nullptr;
+  }
+
+  FacetReq(SearchRequest& req, const std::shared_ptr<IndexReader>& view, std::string_view fieldName, std::string_view facetName,
     int64_t limit, int64_t minCount, bool missing)
-    : SearchOp(req, facetName), reader(*req.reader), fieldName(fieldName), limit(limit), minCount(minCount), missing(missing),
+    : SearchOp(req, view, facetName), reader(*view), fieldName(fieldName), limit(limit), minCount(minCount), missing(missing),
       facetName(facetName), segInfos(fieldName.empty() ? IndexReader::FieldSegments{} : reader.field(fieldName)) {
     if (!fieldName.empty()) {
       auto& type = *req.schema->getFieldTypeEx(fieldName);
-      if (type.type() == FieldType::DATE) {
-        outputNature = dateValueNature(DateFieldType::unitOf(type));
-      }
+      valueType = type.type();
+      outputNature = type.valueNature();
     }
   }
 
@@ -126,14 +170,17 @@ public:
 
   // Distinct missing counts need document identities, not a scalar missing
   // total. The column presence set is independent of bucket/range predicates.
-  void forEachMissing(DocSet* domain, int32_t segnum, auto&& accept) {
-    auto& postings = reader.segments()[(size_t)segnum].postingsReader();
-    auto* info = fieldInfo(segnum);
-    if (info == nullptr) { forEachDomainDoc(domain, postings.maxDoc(), accept); return; }
-    DocsReader docs(postings, *info);
-    if (!docs.hasBitset()) return;
-    screaming::BitSet::Iterator values(docs.bitset());
-    forEachDomainDoc(domain, postings.maxDoc(), [&](int32_t doc) {
+  void forEachMissing(DocSet* domain, int32_t segnum, const DecodedFieldRecord* info, auto&& accept) {
+    auto& segment = reader.segments()[(size_t)segnum];
+    if (!info) {
+      forEachDomainDoc(domain, segment.maxDoc(), accept);
+      return;
+    }
+    DocsReader docs(segment.postingsReader(), *info);
+    const auto* bitmap = docs.bitset();
+    if (!bitmap) return;
+    screaming::BitSet::Iterator values(*bitmap);
+    forEachDomainDoc(domain, segment.maxDoc(), [&](int32_t doc) {
       if (values.val() < doc) values.advance(doc);
       if (values.val() != doc) accept(doc);
     });
@@ -152,22 +199,19 @@ public:
 
   // The points format here is the same one-dimensional numeric format used
   // by range counts. Other points shapes must use the column predicate.
-  static bool numericIdentityPoints(const SegFieldInfo& info) {
-    return info.pointsMetaOff != 0 && (info.type == FieldType::INT
-        || info.type == FieldType::FLOAT || info.type == FieldType::DOUBLE
-        || info.type == FieldType::DATE);
+  static bool numericIdentityPoints(const DecodedFieldRecord& info) {
+    return info.points() && FieldType::isNumericColumn(info.type);
   }
 
   // Value counts are document counts when every present doc has one value,
   // even if the segment uses the multi-valued column representation.
-  static bool valuesAreDocuments(const SegFieldInfo& info) {
-    return !(info.flags & FieldType::MULTI_VALUED)
-        || info.numValues == info.docsWithField;
+  static bool valuesAreDocuments(const DecodedFieldRecord& info) {
+    return info.numValues == info.docsWithField;
   }
 
   // Compare a block's shared column pass with its points fences before
   // constructing one predicate supplier per bucket.
-  bool numericIdentitiesLead(size_t segment, const SegFieldInfo& info, DocSet* eligibility,
+  bool numericIdentitiesLead(size_t segment, const DecodedFieldRecord& info, DocSet* eligibility,
       size_t count, std::function_ref<PointsReader::ValueRange(size_t)> bounds);
 
   // Uncached predicate execution owns the indexed representation choice.
@@ -178,17 +222,15 @@ public:
   // whole domain to missing_num; otherwise the visitor owns the column walk.
   bool withIntColumn(DocSet* domain, int32_t segnum, int64_t& missing_num,
                      auto&& visitColumn) {
-    auto& postingsReader = reader.segments()[segnum].postingsReader();
-    int32_t maxDoc = postingsReader.maxDoc();
-    auto* info = fieldInfo(segnum);
-    bool found = info != nullptr;
-    if (!found) {
+    auto& segment = reader.segments()[segnum];
+    int32_t maxDoc = segment.maxDoc();
+    auto* info = numberFieldInfo(segnum);
+    if (!info) {
       // field absent in this segment: every in-domain doc is missing.
       missing_num += domain ? domain->card() : maxDoc;
       return false;
     }
-    const auto& segFieldInfo = *info;
-    IntColReader intColReader(postingsReader, segFieldInfo);
+    IntColReader intColReader(segment.postingsReader(), *info);
     visitColumn(intColReader, maxDoc);
     return true;
   }
@@ -198,20 +240,18 @@ public:
   // missing is an out parameter that is incremented for every domain doc that does not have the field.
   // The value returned is if the field exists in the segment.
   bool facetSegIntCol(DocSet* domain, int32_t segnum, int64_t& missing_num, auto&& callback) {
-    auto& postingsReader = reader.segments()[segnum].postingsReader();
-    int32_t maxDoc = postingsReader.maxDoc();
-    auto* info = fieldInfo(segnum);
-    bool found = info != nullptr;
-    if (!found) {
+    auto& segment = reader.segments()[segnum];
+    int32_t maxDoc = segment.maxDoc();
+    auto* info = numberFieldInfo(segnum);
+    if (!info) {
       // field absent in this segment: every in-domain doc is missing.
       missing_num += domain ? domain->card() : maxDoc;
       return false;
     }
-    const auto& segFieldInfo = *info;
     // Walk the domain over the int column.  forEachIntColValue owns the
     // domain-type x single/multi x dense/sparse dispatch (and the one
     // (BitDocSet*)/(ArrDocSet*) cast); callback is per value.
-    IntColReader intColReader(postingsReader, segFieldInfo);
+    IntColReader intColReader(segment.postingsReader(), *info);
     forEachIntColValue(domain, intColReader, maxDoc, missing_num, callback);
     return true;
   }
@@ -224,7 +264,7 @@ public:
   // callback to the plain walk unchanged.
   bool facetSegIntDistinct(DocSet* domain, int32_t segnum, int64_t& missing_num,
                            auto&& callback) {
-    auto* info = fieldInfo(segnum);
+    auto* info = numberFieldInfo(segnum);
     if (!info || valuesAreDocuments(*info) || !(info->flags & FieldType::MULTI_ARRAY)) {
       return facetSegIntCol(domain, segnum, missing_num,
                             std::forward<decltype(callback)>(callback));
@@ -239,7 +279,7 @@ public:
   // no dedup state; ARRAY scratch is reused per doc and charged to the request.
   bool facetSegIntBuckets(DocSet* domain, int32_t segnum, int64_t& missing_num,
                           auto&& bucketOf, auto&& callback) {
-    auto* info = fieldInfo(segnum);
+    auto* info = numberFieldInfo(segnum);
     if (!info || valuesAreDocuments(*info)) {
       return facetSegIntCol(domain, segnum, missing_num,
           [&](int32_t doc, int64_t value) LUXIR_INLINE {
@@ -289,26 +329,116 @@ public:
   // (forEachOrdValue).
   bool facetSegOrdCol(DocSet* domain, int32_t segnum, int64_t& missing_num,
                       const OrdMap::SegToGlobal& ordSpace, auto&& callback) {
-    auto& postingsReader = reader.segments()[segnum].postingsReader();
-    int32_t maxDoc = postingsReader.maxDoc();
-    auto* info = fieldInfo(segnum);
+    auto& segment = reader.segments()[segnum];
+    int32_t maxDoc = segment.maxDoc();
+    auto* info = ordFieldInfo(segnum);
     if (!info) {
       missing_num += domain ? domain->card() : maxDoc;
       return false;
     }
-    const auto& segFieldInfo = *info;
-    OrdColReader ordColReader(postingsReader, segFieldInfo);
+    OrdColReader ordColReader(segment.postingsReader(), *info);
     forEachOrdDocument(domain, ordColReader, ordSpace, maxDoc, missing_num,
                     req.memoryTracker, facetName, callback);
     return true;
   }
+
+  // facetSegOrdCol, a run at a time on a run-encoded column (forEachOrdRun):
+  // perRun(ord, const OrdRun&) once per run, else perValue(docid, ord).
+  bool facetSegOrdRuns(DocSet* domain, int32_t segnum, int64_t& missing_num,
+                       const OrdMap::SegToGlobal& ordSpace, auto&& perValue,
+                       auto&& perRun) {
+    auto& segment = reader.segments()[segnum];
+    int32_t maxDoc = segment.maxDoc();
+    auto* info = ordFieldInfo(segnum);
+    if (!info) {
+      missing_num += domain ? domain->card() : maxDoc;
+      return false;
+    }
+    OrdColReader ordColReader(segment.postingsReader(), *info);
+    if (!forEachOrdRun(domain, ordColReader, ordSpace, maxDoc, missing_num, perRun)) {
+      forEachOrdDocument(domain, ordColReader, ordSpace, maxDoc, missing_num,
+                         req.memoryTracker, facetName, perValue);
+    }
+    return true;
+  }
 };
+
+// inlineResult's default key filter: every key may be an ordinary bucket.
+struct AcceptAnyFacetKey {
+  constexpr bool operator()(int64_t) const { return true; }
+};
+
+// inlineResult's zero-count source for mincount 0: pad(descending, need,
+// emit) calls emit(key) on keys no document reached that the facet accepts,
+// at least the first `need` of them in key order (descending or not). This
+// default is for facets that never take mincount 0.
+struct NoFacetZeroCounts {
+  template <typename Emit>
+  void operator()(bool, size_t, Emit&&) const {}
+};
+
+// Feeds a count page's finalizer the keys `accept` keeps, summing their counts
+// for sum_other_counts when asked.
+template <typename Finalizer, typename Accept>
+struct FacetPageSink {
+  Finalizer& finalizer;
+  Accept accept;
+  bool countOther;
+  int64_t total = 0;
+
+  void add(FacetCandidate<int64_t> candidate) {
+    if (!accept(candidate.key)) return;
+    if (countOther) total += candidate.count;
+    finalizer.add(candidate);
+  }
+};
+
+// The summed counts of a finished page's buckets, before pins are merged in.
+template <typename Bucket>
+int64_t facetPageCount(const std::vector<Bucket>& page) {
+  int64_t sum = 0;
+  for (const auto& bucket : page) sum += bucket.count;
+  return sum;
+}
 
 class FieldFacetReq : public FacetReq {
 public:
   const ReqFieldFacet& fieldFacet;
   std::span<const int64_t> selectedInts;
   std::span<const std::string_view> selectedStrings;
+  // Which global ords may be ordinary buckets: a string facet's term_filter,
+  // owned by StrFacetOp. Null keeps every key.
+  const FacetOrdFilter* termFilter = nullptr;
+
+  // FieldFacet.sort, resolved by init(). Empty for the default order.
+  struct SortKey {
+    enum Kind : uint8_t { COUNT, KEY, METRIC };
+    Kind kind;
+    bool descending;
+    std::string_view metric;  // METRIC: the sub-operation name
+  };
+  std::vector<SortKey> sortKeys;
+  // The order when no key is a metric; count pages select with it.
+  FacetCountOrder countOrder;
+  // Numeric term_filter and after over INT64 keys; unset keeps every key.
+  std::optional<FacetIntKeyFilter> intKeyFilter;
+  // FieldFacet.sum_other_counts: report the counts left off the ordinary page.
+  bool otherCount = false;
+
+  // The default order without sum_other_counts: pages may stop counting once the
+  // highest counts are in hand.
+  bool pageFloorShortcuts() const {
+    return countOrder.countDescending() && !otherCount;
+  }
+
+  // A count-only page in key order (the sort begins with `val`), which the
+  // term dictionaries can produce without counting the domain (FacetKeyWalk).
+  // Read once init() has placed the sub-ops.
+  bool keyWalkCandidate() const {
+    return !sortKeys.empty() && sortKeys[0].kind == SortKey::KEY && !otherCount
+        && countDistinct == nullptr && inlineSubOps.empty() && limit >= 0
+        && forcedFacetKeyWalk != FacetKeyWalkMode::NEVER;
+  }
 
 protected:
   std::vector<std::pair<const std::string_view, SearchOp*>> inlineSubOps;
@@ -324,38 +454,108 @@ protected:
     for (auto& name : moved) subOps.erase(name);
   }
 
+  // FieldFacet.sort keys: `count`, `val`, or a metric sub-operation, each
+  // at most once.
+  void resolveSortKeys() {
+    bool metric = false;
+    // Values are unique, so keys after a value key never decide: they are
+    // checked, not kept.
+    bool decided = false;
+    for (size_t i = 0; i < fieldFacet.sort.size(); i++) {
+      const auto& sort = fieldFacet.sort[i];
+      if (sort.missing.has_value()
+          || sort.mode != luxir::api::SortSpec_::SortMode::MODE_UNSET) {
+        throw RequestError("facet '" + std::string(facetName)
+            + "': sort mode and missing apply to document sorts, not bucket sorts");
+      }
+      for (size_t j = 0; j < i; j++) {
+        if (fieldFacet.sort[j].expr == sort.expr) {
+          throw RequestError("facet '" + std::string(facetName)
+              + "': duplicate sort key '" + std::string(sort.expr) + "'");
+        }
+      }
+      if (sort.expr == "_count" || sort.expr == "_key") {
+        throw RequestError("facet '" + std::string(facetName) + "': unknown sort key '"
+            + std::string(sort.expr) + "'; bucket sort keys are count, val, or a metric name");
+      }
+      if (decided) continue;
+      bool descending = sort.dir == luxir::api::SortSpec_::SortDir::DESC;
+      SortKey key{SortKey::METRIC, descending, sort.expr};
+      if (sort.expr == "count") key.kind = SortKey::COUNT;
+      else if (sort.expr == "val") key.kind = SortKey::KEY;
+      metric |= key.kind == SortKey::METRIC;
+      sortKeys.push_back(key);
+      decided = key.kind == SortKey::KEY;
+    }
+    if (metric || sortKeys.empty()) return;
+    // Count and value keys only. Values are unique, so a value key decides.
+    countOrder.count = 0;
+    for (const auto& key : sortKeys) {
+      if (key.kind == SortKey::KEY) {
+        countOrder.keyDescending = key.descending;
+        break;
+      }
+      countOrder.count = key.descending ? -1 : 1;
+    }
+  }
+
+  bool metricSort() const {
+    return std::ranges::any_of(sortKeys, [](const auto& key) { return key.kind == SortKey::METRIC; });
+  }
+
+  // FacetResult.next_after for a page in key order: the last ordinary
+  // bucket's id as emitted, ahead of any appended selections. Unset when the
+  // ordinary page is empty, so a client knows the walk is done.
+  template <typename Bucket>
+  void setNextAfter(api::FacetResult& out, const std::vector<Bucket>& page,
+                    std::pmr::memory_resource& mr) const {
+    if (sortKeys.empty() || sortKeys[0].kind != SortKey::KEY || !out.bucket_ids) return;
+    size_t ordinary = page.size();
+    while (ordinary > 0 && page[ordinary - 1].appended) ordinary--;
+    if (ordinary == 0) return;
+    size_t i = ordinary - 1;
+    auto* value = api::build::allocMessage<api::Val>(mr);
+    std::visit([&](const auto& column) {
+      using Column = std::decay_t<decltype(column)>;
+      if constexpr (std::is_same_v<Column, api::ColVal>) *value = column.v[i];
+      else if constexpr (std::is_same_v<Column, api::ColStr> || std::is_same_v<Column, api::ColInt>
+                         || std::is_same_v<Column, api::ColFloat> || std::is_same_v<Column, api::ColDouble>) {
+        value->kind = column.v[i];
+      } else {
+        assert(false);
+      }
+    }, out.bucket_ids->kind);
+    out.next_after = value;
+  }
+
 public:
   void init() override {
     FacetReq::init();
+    otherCount = fieldFacet.sum_other_counts;
+    resolveSortKeys();
     if (countDistinct != nullptr) {
       // Distinct counting feeds result children with ordinary bucket document
       // domains. Metrics fold those documents, never one witness per key.
-      if (!fieldFacet.sort.empty()) {
+      if (metricSort()) {
         throw RequestError("facet '" + std::string(facetName)
             + "': metric sort with count_distinct is not supported yet");
       }
       return;
     }
-    auto sorts = fieldFacet.sort;
-    if (!sorts.empty()) {
-      if (sorts.size() > 1) {
+    for (const auto& key : sortKeys) {
+      if (key.kind != SortKey::METRIC) continue;
+      auto iter = subOps.find(key.metric);
+      if (iter == subOps.end()) {
         throw std::runtime_error("facet '" + std::string(facetName)
-            + "': multiple sort fields are not yet supported");
+            + "': unknown sort field '" + std::string(key.metric) + "'");
       }
-      for (auto& sort : sorts) {
-        auto iter = subOps.find(sort.expr);
-        if (iter == subOps.end()) {
-          throw std::runtime_error("facet '" + std::string(facetName)
-              + "': unknown sort field '" + std::string(sort.expr) + "'");
-        }
-        if (!iter->second->canInlineInBucket()) {
-          throw std::runtime_error("facet '" + std::string(facetName)
-              + "': cannot sort by a subop without inline support: "
-              + std::string(iter->second->name));
-        }
-        inlineSubOps.push_back(*iter);
-        subOps.erase(iter);
+      if (!iter->second->canInlineInBucket()) {
+        throw std::runtime_error("facet '" + std::string(facetName)
+            + "': cannot sort by a subop without inline support: "
+            + std::string(iter->second->name));
       }
+      inlineSubOps.push_back(*iter);
+      subOps.erase(iter);
     }
 
     bool inlineAll = limit == -1;
@@ -426,15 +626,13 @@ public:
 
     template <bool Identity = false>
     DomainHandle materializeTermDomain(
-        int32_t segnum, std::string_view term, DocSet* inputDomain) {
-      auto& postingsReader =
-          fieldOp().reader.segments()[(size_t)segnum].postingsReader();
-      int32_t maxDoc = postingsReader.maxDoc();
+        int32_t segnum, const DecodedFieldRecord* info, std::string_view term, DocSet* inputDomain) {
+      auto& segment = fieldOp().reader.segments()[(size_t)segnum];
+      int32_t maxDoc = segment.maxDoc();
       auto poolGuard = MemPool::threadLocalPoolGuard();
       std::unique_ptr<DocSet> domain;
-      if (auto* info = fieldOp().fieldInfo(segnum)) {
-        const auto& segFieldInfo = *info;
-        TermsEnum terms(poolGuard.pool(), postingsReader, segFieldInfo);
+      if (info && info->terms()) {
+        TermsEnum terms(poolGuard.pool(), segment.postingsReader(), *info);
         if (terms.seek(term)) {
           int32_t docFreq = terms.docFreq();
           DocsOnlyEnum postings(terms);
@@ -450,7 +648,7 @@ public:
         DocSetBuilder empty(maxDoc);
         domain = empty.build();
       }
-      return DomainHandle(std::move(domain));
+      return DomainHandle(std::move(domain)).scoped(segment);
     }
 
     template <typename Key>
@@ -458,34 +656,30 @@ public:
                          DomainHandle eligibility, FacetBucketFeed feed,
                          const std::shared_ptr<OrdMap>& ordMap = {}) {
       auto& facet = fieldOp();
-      auto& postings = facet.reader.segments()[segnum].postingsReader();
-      auto* info = facet.fieldInfo((int32_t)segnum);
-      bool identityLeads = false;
-      if (info) {
-        if constexpr (std::is_same_v<Key, std::string_view>) {
-          // materializePostingsIntersection chooses postings or its sparse
-          // eligibility as the lead, using docFreq and eligibility cardinality.
-          identityLeads = (info->flags & FieldType::INDEX_DOCS) != 0;
-        } else {
-          identityLeads = numericIdentityPoints(*info)
-              && facet.numericIdentitiesLead(segnum, *info, eligibility.get(), buckets.size(),
-                  [&](size_t i) -> PointsReader::ValueRange {
-                    return {buckets[i].key, buckets[i].key};
-                  });
+      int32_t maxDoc = facet.reader.segments()[segnum].maxDoc();
+      if constexpr (std::is_same_v<Key, std::string_view>) {
+        // Text buckets and ordinal buckets both have a postings identity.
+        if (auto* info = facet.segInfos.at(segnum); info && info->terms()) {
+          for (size_t i = 0; i < buckets.size(); i++) {
+            feed(i, materializeTermDomain<true>((int32_t)segnum, info, buckets[i].key, eligibility.get()));
+          }
+          return;
         }
-      }
-      if (identityLeads) {
-        for (size_t i = 0; i < buckets.size(); i++) {
-          if constexpr (std::is_same_v<Key, std::string_view>) {
-            feed(i, materializeTermDomain<true>((int32_t)segnum, buckets[i].key, eligibility.get()));
-          } else {
+      } else {
+        const auto* info = facet.numberFieldInfo((int32_t)segnum);
+        if (info && numericIdentityPoints(*info)
+            && facet.numericIdentitiesLead(segnum, *info, eligibility.get(), buckets.size(),
+                [&](size_t i) -> PointsReader::ValueRange {
+                  return {buckets[i].key, buckets[i].key};
+                })) {
+          for (size_t i = 0; i < buckets.size(); i++) {
             feed(i, facet.numericPredicateIdentity(
                 segnum, buckets[i].key, buckets[i].key, eligibility.get()));
           }
+          return;
         }
-        return;
       }
-      feedFacetBucketDomainChunks(postings.maxDoc(), buckets,
+      feedFacetBucketDomainChunks(maxDoc, buckets,
           forcedFacetBucketDomainByteBudget ? forcedFacetBucketDomainByteBudget
               : FACET_BUCKET_DOMAIN_BYTES, feed,
           [&](auto chunk) {
@@ -495,10 +689,9 @@ public:
                 if (chunk[i].id) owner.emplace(chunk[i].id->value, (int32_t)i);
               } else owner.emplace(chunk[i].key, (int32_t)i);
             }
-            return buildFacetBucketDomains(postings.maxDoc(), chunk.size(), [&](auto&& accept) {
+            return buildFacetBucketDomains(facet.reader.segments()[segnum], chunk.size(), [&](auto&& accept) {
               int64_t missing = 0;
               if constexpr (std::is_same_v<Key, std::string_view>) {
-                assert(ordMap || !info);
                 if (ordMap) facet.facetSegOrdCol(eligibility.get(), (int32_t)segnum, missing,
                     ordMap->getSegToGlobal((int32_t)segnum), accept);
               } else facet.facetSegIntCol(eligibility.get(), (int32_t)segnum, missing, accept);
@@ -518,8 +711,11 @@ public:
       std::vector<SearchOp*> children;
       children.reserve(fieldOp().subOps.size());
       for (auto& [name, child] : fieldOp().subOps) children.push_back(child);
+      // Term postings and column passes read immutable segment data into
+      // call-local builders, so any calls may run at once.
       FacetBucketBlockExecutor::execute<Key>(
-          *this, children, buckets, fieldOp().reader, producer, source,
+          *this, children, buckets, fieldOp().reader,
+          {producer, FacetBucketConcurrency::ANY}, source,
           FacetBucketBlockExecutor::BINDING_BYTES,
           input, [this, &ordMap](size_t segnum, auto block, DomainHandle eligibility,
                                FacetBucketFeed feed) {
@@ -540,13 +736,28 @@ public:
       return buckets;
     }
 
+    // Selects a count page in the facet's order: enumerate(sink) adds every
+    // counted key, and keys the facet's INT64 key filter refuses never reach
+    // the page or sum_other_counts, which is set when the facet asks for it.
     template <typename Enumerate, typename Lookup>
     auto finishCountBuckets(Enumerate&& enumerate,
-                            std::span<const std::optional<int64_t>> pins, Lookup&& count) {
-      FieldBucketFinalizer<int64_t, std::monostate, decltype(countFieldBucketOrder)> finalizer(
-          fieldOp().minCount, 0, fieldOp().limit, countFieldBucketOrder);
-      enumerate(finalizer);
-      auto finalized = finalizer.finish();
+                            std::span<const std::optional<int64_t>> pins, Lookup&& count,
+                            std::optional<int64_t>& other) {
+      auto& facet = fieldOp();
+      const FacetIntKeyFilter* keys = facet.intKeyFilter ? &*facet.intKeyFilter : nullptr;
+      auto select = [&](auto order) {
+        FieldBucketFinalizer<int64_t, std::monostate, decltype(order)> finalizer(
+            facet.minCount, 0, facet.limit, order);
+        FacetPageSink sink{finalizer,
+            [keys](int64_t key) { return keys == nullptr || keys->accepts(key); },
+            facet.otherCount};
+        enumerate(sink);
+        auto page = finalizer.finish();
+        if (facet.otherCount) other = sink.total - facetPageCount(page);
+        return page;
+      };
+      auto finalized = facet.countOrder.countDescending() ? select(countFieldBucketOrder)
+          : select(CountKeyBucketOrder<std::less<int64_t>>{facet.countOrder, {}});
       std::vector<PinnedBucketValue<>> pinValues;
       for (auto key : pins) pinValues.push_back({key ? count(*key) : 0, {}});
       mergePinnedBuckets<int64_t, std::monostate>(finalized, pins, pinValues);
@@ -557,13 +768,16 @@ public:
     // routing. Their counter enumeration/lookup and domain producers differ.
     template <typename Label, typename ResolveLabel, typename ExecuteChildren>
     void emitCountPage(const std::vector<FinalizedFacetBucket<int64_t>>& finalized,
-                       int64_t missing, ResolveLabel&& label, ExecuteChildren&& executeChildren) {
+                       int64_t missing, std::optional<int64_t> other,
+                       ResolveLabel&& label, ExecuteChildren&& executeChildren) {
       std::vector<std::pair<Label, int64_t>> emitted;
       emitted.reserve(finalized.size());
       for (const auto& bucket : finalized) emitted.emplace_back(label(bucket), bucket.count);
       auto& out = *slotArm<luxir::api::FacetResult>(nullptr);
       fieldOp().emitFieldBuckets(out, emitted, op.req.lastResponse->mr);
+      fieldOp().setNextAfter(out, finalized, op.req.lastResponse->mr);
       if (fieldOp().missing) out.missing = missing;
+      out.sum_other_counts = other;
       using ChildKey = std::conditional_t<std::is_same_v<Label, std::string>, std::string_view, Label>;
       auto buckets = selectedBuckets<ChildKey>(finalized,
           [&](size_t i) -> ChildKey { return emitted[i].first; },
@@ -593,18 +807,27 @@ public:
       return data.release();
     }
 
+    // `accept` picks which keys may join the ordinary page; selected values
+    // are captured regardless.
+    // With mincount 0, `zeroCounts` adds the buckets no document reached.
+    // They tie on count and on every metric, sharing one finalized empty
+    // slot, so only key order separates them.
     template <typename Label, typename Data, typename ResolveLabel, typename ExecuteChildren,
-              typename KeyLess = std::less<int64_t>>
+              typename KeyLess = std::less<int64_t>, typename Accept = AcceptAnyFacetKey,
+              typename ZeroCounts = NoFacetZeroCounts>
     void inlineResult(std::unique_ptr<Data> mergedData,
                       std::span<const std::optional<int64_t>> pinKeys,
                       ResolveLabel&& resolveLabel, ExecuteChildren&& executeChildren,
-                      KeyLess keyLess = {}) {
+                      KeyLess keyLess = {}, Accept accept = {}, ZeroCounts zeroCounts = {}) {
       auto& mr = op.req.lastResponse->mr;  // arena for this leaf result (getTarget(nullptr) builds here)
       auto& facetResultProto = *slotArm<luxir::api::FacetResult>(nullptr);
       auto minCount = fieldOp().minCount;
       auto limit = fieldOp().limit;
       auto missing = fieldOp().missing;
-      mergedData->counts.finalize();
+      const bool padZeros = minCount == 0 && limit != 0
+          && !std::is_same_v<ZeroCounts, NoFacetZeroCounts>;
+      mergedData->counts.finalize(padZeros);
+      const size_t emptySlot = mergedData->counts.size();
 
       struct InlinePayload {
         char* entry;
@@ -613,35 +836,53 @@ public:
       auto& counts = mergedData->counts;
       auto missing_count = mergedData->missing_num;
 
-      // Count and bucket-value sorts are future work; sub-op sort is supported.
-      SearchOp::InlineCalculator* sortCalc = nullptr;
-      bool reversed = false;
-      if (!fieldOp().fieldFacet.sort.empty()) {
-        std::string_view field = fieldOp().fieldFacet.sort[0].expr;
-        for (auto* candidate : mergedData->inlineCalcs) {
-          if (candidate->getOp().name == field) {
-            sortCalc = candidate;
-            break;
+      // The sort keys, metric keys bound to their calculators. Empty for the
+      // default order. A bucket whose metric is missing sorts after one that
+      // has it in either direction; value ascending breaks any tie left.
+      struct BoundKey {
+        typename FieldFacetReq::SortKey::Kind kind;
+        bool descending;
+        SearchOp::InlineCalculator* calc;
+      };
+      std::vector<BoundKey> sortKeys;
+      for (const auto& key : fieldOp().sortKeys) {
+        BoundKey bound{key.kind, key.descending, nullptr};
+        if (key.kind == FieldFacetReq::SortKey::METRIC) {
+          for (auto* candidate : mergedData->inlineCalcs) {
+            if (candidate->getOp().name == key.metric) {
+              bound.calc = candidate;
+              break;
+            }
           }
+          assert(bound.calc != nullptr);
         }
-        assert(sortCalc != nullptr);
-        reversed =
-            fieldOp().fieldFacet.sort[0].dir == luxir::api::SortSpec_::SortDir::DESC;
+        sortKeys.push_back(bound);
       }
 
-      auto better = [sortCalc, reversed, keyLess](const auto& a, const auto& b) {
-        if (sortCalc == nullptr) {
+      auto better = [&sortKeys, keyLess](const auto& a, const auto& b) {
+        if (sortKeys.empty()) {
           if (a.count != b.count) return a.count > b.count;
           return keyLess(a.key, b.key);
         }
-        bool aMissing = sortCalc->isMissing(a.payload.finalizedSlot);
-        bool bMissing = sortCalc->isMissing(b.payload.finalizedSlot);
-        if (aMissing != bMissing) return !aMissing;
-        if (aMissing) return keyLess(a.key, b.key);
-        int cmp = sortCalc->compare(a.payload.finalizedSlot,
-                                    b.payload.finalizedSlot);
-        if (cmp == 0) return keyLess(a.key, b.key);
-        return reversed ? cmp > 0 : cmp < 0;
+        for (const auto& key : sortKeys) {
+          switch (key.kind) {
+            case FieldFacetReq::SortKey::COUNT:
+              if (a.count != b.count) return key.descending ? a.count > b.count : a.count < b.count;
+              break;
+            case FieldFacetReq::SortKey::KEY:
+              return key.descending ? keyLess(b.key, a.key) : keyLess(a.key, b.key);
+            case FieldFacetReq::SortKey::METRIC: {
+              bool aMissing = key.calc->isMissing(a.payload.finalizedSlot);
+              bool bMissing = key.calc->isMissing(b.payload.finalizedSlot);
+              if (aMissing != bMissing) return !aMissing;
+              if (aMissing) break;
+              int cmp = key.calc->compare(a.payload.finalizedSlot, b.payload.finalizedSlot);
+              if (cmp != 0) return key.descending ? cmp > 0 : cmp < 0;
+              break;
+            }
+          }
+        }
+        return keyLess(a.key, b.key);
       };
 
       FieldBucketFinalizer<int64_t, InlinePayload, decltype(better)> finalizer(
@@ -659,10 +900,15 @@ public:
       const bool capturePins = !pinByKey.empty();
 
       size_t finalizedSlot = 0;
-      if (finalizer.needsCandidates() || capturePins) {
+      const bool countOther = fieldOp().otherCount;
+      int64_t total = 0;
+      if (finalizer.needsCandidates() || capturePins || countOther) {
         counts.forEachEntry([&](int64_t key, char* entry) {
           int64_t count = loadUnaligned<int64_t>(entry);
-          finalizer.add({key, count, {entry, finalizedSlot}});
+          if (accept(key)) {
+            if (countOther) total += count;
+            finalizer.add({key, count, {entry, finalizedSlot}});
+          }
           if (capturePins) {
             auto pin = pinByKey.find(key);
             if (pin != pinByKey.end()) {
@@ -674,7 +920,36 @@ public:
         });
         assert(finalizedSlot == counts.size());
       }
+      // An unbounded page keeps every padded bucket: request memory.
+      struct PadCharge {
+        RequestMemTracker& tracker;
+        size_t bytes = 0;
+        ~PadCharge() { tracker.release(bytes); }
+      } padCharge{op.req.memoryTracker};
+      if (padZeros) {
+        // The first key in the sort decides among zero counts; without one,
+        // value ascending breaks the tie.
+        bool descending = false;
+        for (const auto& key : sortKeys) {
+          if (key.kind == FieldFacetReq::SortKey::KEY) {
+            descending = key.descending;
+            break;
+          }
+        }
+        size_t padded = 0;
+        size_t need = limit < 0 ? std::numeric_limits<size_t>::max() : (size_t)limit;
+        zeroCounts(descending, need, [&](int64_t key) {
+          if (limit < 0 && padded++ % 256 == 0) {
+            size_t bytes = 256 * sizeof(FacetCandidate<int64_t, InlinePayload>);
+            op.req.memoryTracker.charge(bytes, "facet zero-count padding",
+                std::format("facet '{}'", fieldOp().facetName));
+            padCharge.bytes += bytes;
+          }
+          finalizer.add({key, 0, {nullptr, emptySlot}});
+        });
+      }
       auto finalized = finalizer.finish();
+      if (countOther) facetResultProto.sum_other_counts = total - facetPageCount(finalized);
       mergePinnedBuckets<int64_t, InlinePayload>(finalized, pinKeys, pinValues);
 
       // Resolve labels only for selected buckets. Owning strings, if needed,
@@ -685,6 +960,7 @@ public:
         emitted.emplace_back(resolveLabel(bucket), bucket.count);
       }
       fieldOp().emitFieldBuckets(facetResultProto, emitted, mr);
+      fieldOp().setNextAfter(facetResultProto, finalized, mr);
       if (missing) {
         facetResultProto.missing = missing_count;
       }
@@ -695,10 +971,9 @@ public:
       results.reserve(finalized.size());
       resultCounts.reserve(finalized.size());
       for (const auto& bucket : finalized) {
-        results.push_back(bucket.payload.has_value()
-            ? bucket.payload->entry + sizeof(int64_t) : nullptr);
-        resultCounts.push_back(bucket.payload.has_value()
-            ? loadUnaligned<int64_t>(bucket.payload->entry) : 0);
+        bool reached = bucket.payload.has_value() && bucket.payload->entry != nullptr;
+        results.push_back(reached ? bucket.payload->entry + sizeof(int64_t) : nullptr);
+        resultCounts.push_back(reached ? loadUnaligned<int64_t>(bucket.payload->entry) : 0);
       }
       for (auto calc : mergedData->inlineCalcs) {
         calc->fillResult(results, resultCounts);
@@ -761,27 +1036,53 @@ public:
     void collect(DistinctFacetCounts& data, int32_t segnum, DocSet* domain) {
       auto& facet = this->fieldOp();
       auto pool = MemPool::threadLocalPoolGuard();
-      auto& postings = facet.reader.segments()[(size_t)segnum].postingsReader();
-      auto* info = facet.fieldInfo(segnum);
+      auto& segment = facet.reader.segments()[(size_t)segnum];
+      auto* info = Ordinal ? facet.ordFieldInfo(segnum) : facet.numberFieldInfo(segnum);
       int64_t missing = 0;
       facet.collectGroups(data, segnum, domain, [&](auto group, auto add, auto) {
-        if (!info) { missing = domain ? domain->card() : postings.maxDoc(); return; }
+        if (!info) { missing = domain ? domain->card() : segment.maxDoc(); return; }
+        auto& postings = segment.postingsReader();
         if constexpr (Ordinal) {
           OrdColReader column(postings, *info);
-          forEachOrdValue(domain, column, ordMap->getSegToGlobal(segnum), postings.maxDoc(), missing,
+          forEachOrdValue(domain, column, ordMap->getSegToGlobal(segnum), segment.maxDoc(), missing,
               [&](int32_t doc, int64_t value) LUXIR_INLINE { add(value, group(doc)); });
         } else {
           IntColReader column(postings, *info);
-          forEachIntColValue(domain, column, postings.maxDoc(), missing,
+          forEachIntColValue(domain, column, segment.maxDoc(), missing,
               [&](int32_t doc, int64_t value) LUXIR_INLINE { add(value, group(doc)); });
         }
       });
       if (facet.missing && missing != 0) {
         facet.collectGroups(data, segnum, domain, [&](auto group, auto, auto missingBucket) {
-          facet.forEachMissing(domain, segnum,
+          facet.forEachMissing(domain, segnum, info,
               [&](int32_t doc) { missingBucket(group(doc)); });
         });
       }
+    }
+
+    // term_filter selection: the distinct counter has no page floor, so the
+    // term tier runs once over the counted ords; zero-count padding walks
+    // the accepted ords only.
+    template <typename Finalizer>
+    LUXIR_NOINLINE void selectFiltered(const DistinctFacetCounts& data, const FacetOrdFilter& filter,
+                                       OrdMapStr& labels, Finalizer& finalizer) {
+      auto& facet = this->fieldOp();
+      auto accept = filter.select([&](auto&& visit) {
+        for (auto [value, count] : data.counts) if (count > 0) visit(value);
+      }, labels);
+      for (auto [value, count] : data.counts) {
+        if (count > 0 && accept(value)) finalizer.add({value, count, {}});
+      }
+      if (facet.minCount != 0) return;
+      FacetOrdFilter::Terms terms(filter, filter.hasTermTier() ? &labels : nullptr);
+      int64_t padded = 0;
+      terms.forEachAccepted([&](int64_t ord) {
+        if (data.count(ord) != 0) return true;
+        finalizer.add({ord, 0, {}});
+        // Zero counts tie, and with value ascending the smaller ord wins a
+        // tie, so later ones lose.
+        return facet.limit < 0 || facet.countOrder.keyDescending || ++padded < facet.limit;
+      });
     }
 
     void result(std::unique_ptr<DistinctFacetCounts> data) {
@@ -796,14 +1097,19 @@ public:
           pins.push_back(labels->termStats(selected).globalOrd);
         }
       } else for (int64_t selected : facet.selectedInts) pins.push_back(selected);
+      std::optional<int64_t> other;
       auto finalized = this->finishCountBuckets([&](auto& finalizer) {
+        if constexpr (Ordinal) if (facet.termFilter != nullptr) {
+          selectFiltered(*data, *facet.termFilter, *labels, finalizer);
+          return;
+        }
         for (auto [value, count] : data->counts) if (count > 0) finalizer.add({value, count, {}});
         if constexpr (Ordinal) if (facet.minCount == 0) {
           for (uint64_t value = 0; value < valueDimension.size; value++) {
             if (data->count((int64_t)value) == 0) finalizer.add({(int64_t)value, 0, {}});
           }
         }
-      }, pins, [&](int64_t key) { return data->count(key); });
+      }, pins, [&](int64_t key) { return data->count(key); }, other);
       int64_t missingCount = data->missing();
       data.reset();
       auto children = [&](auto& buckets) {
@@ -816,7 +1122,7 @@ public:
                   for (size_t i = 0; i < chunk.size(); i++) {
                     if (chunk[i].id) bucketOf.emplace(chunk[i].id->value, (int32_t)i);
                   }
-                  return buildFacetBucketDomains(facet.reader.segments()[segnum].maxDoc(), chunk.size(),
+                  return buildFacetBucketDomains(facet.reader.segments()[segnum], chunk.size(),
                       [&](auto&& accept) {
                         int64_t missing = 0;
                         if constexpr (Ordinal) facet.facetSegOrdCol(input[segnum].get(), (int32_t)segnum,
@@ -829,10 +1135,10 @@ public:
                 });
           }, ordMap);
       };
-      if constexpr (Ordinal) this->template emitCountPage<std::string>(finalized, missingCount,
+      if constexpr (Ordinal) this->template emitCountPage<std::string>(finalized, missingCount, other,
           [&](const auto& bucket) { return std::string(bucket.pinned() ? facet.selectedStrings[bucket.pinIndex]
               : labels->ordToStr(*bucket.key)); }, children);
-      else this->template emitCountPage<int64_t>(finalized, missingCount,
+      else this->template emitCountPage<int64_t>(finalized, missingCount, other,
           [](const auto& bucket) { return *bucket.key; }, children);
     }
 
@@ -841,7 +1147,7 @@ public:
                  std::shared_ptr<OrdMap> ordMap = {}, FacetDimension values = {},
                  const StructuralConstraint* structural = nullptr)
         : Calc(op, parent, slot, numSlots, structural), ordMap(std::move(ordMap)),
-          driver(op.req.reader->segments().size(),
+          driver(op.view->segments().size(),
               [this](std::unique_ptr<DistinctFacetCounts> data) { result(std::move(data)); }),
           domainResource(op.req.memoryTracker, std::format("facet '{}' domains", op.name)), input(&domainResource) {
       driver.setCreator([this]() { return new DistinctFacetCounts(this->op.req.memoryTracker,
@@ -849,13 +1155,13 @@ public:
       if constexpr (Ordinal) valueDimension = {true, 0, (uint64_t)(this->ordMap ? this->ordMap->numOrds() : 0)};
       else valueDimension = values;
       mode = DistinctFacetCounts::select(valueDimension, this->fieldOp().groupDimension(), FacetReq::isContiguous);
-      if (!this->fieldOp().subOps.empty()) input.resize(op.req.reader->segments().size());
+      if (!this->fieldOp().subOps.empty()) input.resize(op.view->segments().size());
     }
 
-    void calc(oneapi::tbb::task_group* tg, int32_t segnum, DomainHandle domain) override {
+    void calc(FanoutScope* tg, int32_t segnum, DomainHandle domain) override {
       unused(tg);
       if (segnum == -1) { driver.completeEmpty(); return; }
-      DocSet* docs = domain.get();
+      DocSet* docs = domain.get(op.view->segments()[(size_t)segnum]);
       if (!input.empty()) input[(size_t)segnum] = std::move(domain);
       driver.contribute([&](DistinctFacetCounts& data) { collect(data, segnum, docs); });
     }
@@ -864,11 +1170,11 @@ public:
   };
 
 public:
-  FieldFacetReq(SearchRequest& req, const ReqFieldFacet& fieldFacet,
+  FieldFacetReq(SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqFieldFacet& fieldFacet,
     std::string_view fieldName, std::string_view facetName, int64_t limit,
     int64_t minCount, bool missing, std::span<const int64_t> selectedInts,
     std::span<const std::string_view> selectedStrings) :
-  FacetReq(req, fieldName, facetName, limit, minCount, missing),
+  FacetReq(req, view, fieldName, facetName, limit, minCount, missing),
   fieldFacet(fieldFacet), selectedInts(selectedInts),
   selectedStrings(selectedStrings) {}
 
@@ -881,6 +1187,9 @@ class IntFacetReq : public FieldFacetReq {
   int64_t globalMax = std::numeric_limits<int64_t>::min();
   bool useVector = false;
 public:
+  // Tests compare the zone walk of a column-domain count with the doc walk.
+  static inline bool disableZoneTermFacetForTests = false;
+
   class MergeableIntFacet : public MergeableData {
   public:
     using IntHash = BigFlatMap<int64_t, int64_t>;
@@ -907,6 +1216,13 @@ public:
             std::swap(a, b);
             std::swap(amap, bmap);
           }
+          // Reserve for the union first. b's iteration order is a's probe
+          // order (same hash, position from its high bits), so keys new to
+          // a arrive one table region at a time; until the size check
+          // rehashes, each region overflows into the next and probe runs
+          // grow along the sweep. Keys shared by both sides over-reserve
+          // at most one doubling.
+          amap->reserve(amap->size() + bmap->size());
           for (auto [val, count] : *bmap) {
             (*amap)[val] += count;
           }
@@ -947,19 +1263,54 @@ public:
     bool useVector = false;
   };
 
-  IntFacetReq(SearchRequest& req, const ReqFieldFacet& fieldFacet, std::string_view fieldName,
+  IntFacetReq(SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqFieldFacet& fieldFacet, std::string_view fieldName,
     std::string_view facetName, int64_t limit, int64_t minCount, bool missing,
-    std::span<const int64_t> selected) :
-  FieldFacetReq(req, fieldFacet, fieldName, facetName, limit, minCount, missing,
+    std::span<const int64_t> selected, std::optional<FacetIntKeyFilter> keyFilter = std::nullopt) :
+  FieldFacetReq(req, view, fieldFacet, fieldName, facetName, limit, minCount, missing,
                 selected, {}) {
+    intKeyFilter = std::move(keyFilter);
     auto range = scanGlobalRange(reader, segInfos);
     globalMin = range.min;
     globalMax = range.max;
     useVector = range.useVector;
+    enableExecutionProfile();
   }
 
   FacetDimension valueDimension() const {
     return {useVector, globalMin, useVector ? (uint64_t)globalMax - (uint64_t)globalMin + 1 : 0};
+  }
+
+  // Fused column metrics: bare-column metrics join the count pass, read once
+  // per batch of documents for all of them (InlineColumnBatch), instead of a
+  // domain per returned bucket that each metric walks again. That pays when
+  // the returned buckets hold much of the domain: every bucket (no limit),
+  // a value range within a few pages of the limit, or a sort by a metric,
+  // which already folds that metric in the count pass. Refittable.
+  static constexpr int64_t FUSED_METRICS_MAX_PAGES = 4;
+
+  void init() override {
+    FieldFacetReq::init();
+    if (countDistinct != nullptr || subOps.empty()
+        || forcedFacetSubOpInline != FacetSubOpInlineMode::AUTO) {
+      return;
+    }
+    auto batched = [](const auto& subOp) {
+      return subOp.second->canInlineInBucket() && (subOp.second->inlinesAsColumnBatch()
+          || subOp.second->inlinesAsSegmentColumnBatch());
+    };
+    // An inline op that cannot take batches turns the walk per document.
+    if (!std::ranges::all_of(inlineSubOps, batched)) return;
+    int64_t width = useVector ? globalMax - globalMin + 1 : 0;
+    bool pays = limit < 0 || !inlineSubOps.empty()
+        || (useVector && width <= FUSED_METRICS_MAX_PAGES * limit);
+    if (!pays) return;
+    std::vector<std::string_view> moved;
+    for (auto& subOp : subOps) {
+      if (!batched(subOp)) continue;
+      inlineSubOps.push_back(subOp);
+      moved.push_back(subOp.first);
+    }
+    for (auto name : moved) subOps.erase(name);
   }
 
   bool canEmitAsBucketChild() const override {
@@ -972,13 +1323,10 @@ public:
     GlobalRange r;
     for (size_t segnum = 0; segnum < reader.segments().size(); segnum++) {
       auto* info = infos.at(segnum);
-      if (!info) continue;
-      const auto& segFieldInfo = *info;
-      if (segFieldInfo.numValues == 0) continue;
-
-      assert(info->columnBounds);
-      r.min = std::min(r.min, info->columnBounds->min);
-      r.max = std::max(r.max, info->columnBounds->max);
+      const auto* bounds = info ? info->scalarBounds() : nullptr;
+      if (!bounds) continue;
+      r.min = std::min(r.min, bounds->min);
+      r.max = std::max(r.max, bounds->max);
     }
     if (r.min <= r.max) {
       // width = (#distinct values) - 1, computed unsigned: max-min can exceed
@@ -994,18 +1342,124 @@ public:
   }
 
   class Calc : public FieldFacetReq::Calc {
+    ExecutionProfileRun* profileRun;
     SegmentMergeDriver<MergeableIntFacet> driver;
     std::optional<SegmentMergeDriver<MergeableFieldFacetInline>> inlineDriver;
     std::vector<DomainHandle> input;
+    // A page in key order, gathered across segments and read from the term
+    // dictionaries (walkKeys) when every segment has them.
+    bool keyWalk = false;
+    std::atomic<int32_t> gatheredDomainsSeen{0};
+
+    // A key walk needs every segment holding the field to index its terms.
+    bool keyWalkable() {
+      if (!thisOp().keyWalkCandidate()) return false;
+      for (size_t segnum = 0; segnum < thisOp().reader.segments().size(); segnum++) {
+        const auto* info = thisOp().numberFieldInfo((int32_t)segnum);
+        if (info != nullptr && info->terms() == nullptr) return false;
+      }
+      return true;
+    }
+
+    // The walk's cost bound, as StrFacetOp's: about what counting the domain
+    // would cost, in FacetKeyWalk's units.
+    double keyWalkBudget(std::span<const DomainHandle> domains) {
+      if (forcedFacetKeyWalk == FacetKeyWalkMode::ALWAYS) return -1;
+      auto& facet = thisOp();
+      double budget = 1024;
+      double values = 0, terms = 0;
+      for (size_t segnum = 0; segnum < domains.size(); segnum++) {
+        const auto* info = facet.numberFieldInfo((int32_t)segnum);
+        if (info == nullptr) continue;
+        auto& segment = facet.reader.segments()[segnum];
+        int32_t maxDoc = segment.maxDoc();
+        DocSet* domain = domains[segnum].get(segment);
+        int64_t card = domain != nullptr ? domain->card() : maxDoc;
+        double segmentValues = (double)card * (double)info->numValues / std::max<int32_t>(maxDoc, 1);
+        values += segmentValues;
+        terms = std::max(terms, (double)info->indexedTotals().numTerms);
+        budget += card == maxDoc ? (double)info->indexedTotals().numTerms : segmentValues;
+      }
+      // A page needs about limit * terms / values terms walked when values
+      // spread evenly over the terms; past the bound, skip the walk's setup.
+      double expected = (double)facet.limit * terms / std::max(values, 1.0);
+      return expected > budget ? 0 : budget;
+    }
+
+    // The key-ordered page from the term dictionaries; false when the walk
+    // would cost more than counting.
+    bool walkKeys(std::span<const DomainHandle> domains) {
+      auto& facet = thisOp();
+      const FacetIntKeyFilter* keys = facet.intKeyFilter ? &*facet.intKeyFilter : nullptr;
+      bool descending = facet.countOrder.keyDescending;
+      double budget = keyWalkBudget(domains);
+      if (budget == 0) return false;
+      auto poolGuard = MemPool::threadLocalPoolGuard();
+      FacetKeyWalk walk(facet.reader, poolGuard.pool(), facet.segInfos, domains, facet.minCount == 0,
+          facet.req.memoryTracker, std::format("facet '{}'", facet.facetName));
+      std::vector<FacetCandidate<int64_t>> page;
+      if (keys == nullptr || !keys->none()) {
+        std::optional<std::string> from;
+        auto term = [](int64_t value) {
+          auto bytes = encodeNumericTerm(value);
+          return std::string(bytes.data(), bytes.size());
+        };
+        if (keys != nullptr && !descending && keys->lower() != std::numeric_limits<int64_t>::min()) {
+          from = term(keys->lower());
+        } else if (keys != nullptr && descending && keys->upper() != std::numeric_limits<int64_t>::max()) {
+          from = term(keys->upper() + 1);
+        }
+        auto walked = walk.page(std::move(from), descending, facet.limit, facet.minCount, budget,
+            [](int32_t, int64_t, std::string_view term) { return decodeNumericTerm(term); },
+            [keys](int64_t value, std::string_view) { return keys == nullptr || keys->accepts(value); });
+        if (!walked) {
+          if (profileRun != nullptr) {
+            for (auto& piece : profileRun->pieces) {
+              piece.details.emplace_back(std::format("key walk over budget {:.0f}, counting", budget));
+            }
+          }
+          return false;
+        }
+        page = std::move(*walked);
+      }
+      if (profileRun != nullptr) {
+        for (size_t segnum = 0; segnum < profileRun->pieces.size(); segnum++) {
+          auto& piece = profileRun->pieces[segnum];
+          ExecutionProfileScope scope(&piece, (int32_t)segnum);
+          piece.wire.strategy = "key-walk";
+          piece.details.emplace_back("parent-count=key-walk");
+          piece.details.emplace_back(std::format("walk cost {:.0f}", walk.cost()));
+        }
+      }
+      std::vector<FinalizedFacetBucket<int64_t>> finalized;
+      finalized.reserve(page.size());
+      for (const auto& bucket : page) finalized.push_back({.key = bucket.key, .count = bucket.count, .payload = {}});
+      std::vector<std::optional<int64_t>> pins;
+      std::vector<PinnedBucketValue<>> pinValues;
+      for (int64_t selected : facet.selectedInts) {
+        auto bytes = encodeNumericTerm(selected);
+        pins.push_back(selected);
+        pinValues.push_back({walk.countTerm(std::string_view(bytes.data(), bytes.size())), {}});
+      }
+      mergePinnedBuckets<int64_t, std::monostate>(finalized, pins, pinValues);
+      int64_t missing = facet.missing ? walk.missing(facet.segInfos, domains) : 0;
+      emitCountPage<int64_t>(finalized, missing, std::nullopt,
+          [](const auto& bucket) { return *bucket.key; },
+          [this](auto& buckets) { executeResultChildren(buckets); });
+      return true;
+    }
+
   public:
     Calc(SearchOp& op, Calculator* parent, int64_t slot, int64_t numSlots,
         const StructuralConstraint* structural = nullptr)
       : FieldFacetReq::Calc(op, parent, slot, numSlots, structural),
-        driver(op.req.reader->segments().size(),
+        profileRun(op.addExecutionProfileRun()),
+        driver(op.view->segments().size(),
                [this](std::unique_ptr<MergeableIntFacet> m){ facetResult(*m); }) {
-      if (!thisOp().subOps.empty()) input.resize(op.req.reader->segments().size());
+      keyWalk = keyWalkable();
+      if (!thisOp().subOps.empty() || keyWalk) input.resize(op.view->segments().size());
       if (!thisOp().inlineSubOps.empty()) {
-        inlineDriver.emplace(op.req.reader->segments().size(),
+        inlineDriver.emplace(op.view->segments().size(),
             [this](std::unique_ptr<MergeableFieldFacetInline> m) {
               facetInlineResult(std::move(m));
             });
@@ -1019,9 +1473,29 @@ public:
       return (IntFacetReq&)getOp();
     }
 
-    void calc(oneapi::tbb::task_group* tg, int32_t segnum,
+    // A key walk answers from the term dictionaries.
+    IndexReader::FieldSegments wholeColumn() override {
+      return keyWalk ? IndexReader::FieldSegments() : thisOp().segInfos;
+    }
+
+    void calc(FanoutScope* tg, int32_t segnum,
               DomainHandle domainHandle) override {
       assert(domainHandle.isDeliverable());
+      if (segnum >= 0) domainHandle.assertScope(op.view->segments()[(size_t)segnum]);
+      if (keyWalk && segnum >= 0) {
+        input[(size_t)segnum] = std::move(domainHandle);
+        int32_t seen = gatheredDomainsSeen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (seen < (int32_t)input.size()) return;
+        if (walkKeys(input)) return;
+        // Count the gathered domains the ordinary way.
+        for (size_t i = 0; i < input.size(); i++) {
+          auto profile = profilePiece(profileRun, (int32_t)i);
+          driver.contribute([&](MergeableIntFacet& data) {
+            countSegment(data, (int32_t)i, input[i].get(), profile.get());
+          });
+        }
+        return;
+      }
       DocSet* domain = domainHandle.get();
       if (!thisOp().inlineSubOps.empty()) {
         if (segnum == -1) {
@@ -1029,17 +1503,26 @@ public:
           return;
         }
         if (!input.empty()) input[(size_t)segnum] = std::move(domainHandle);
+        auto profile = profilePiece(profileRun, segnum);
         inlineDriver->contribute([&](MergeableFieldFacetInline& data) {
           InlineSegmentScope scope(data.inlineCalcs, segnum);
           int64_t expectedValues = domain ? domain->card()
               : thisOp().reader.segments()[(size_t)segnum].maxDoc();
+          if (auto* piece = profile.get()) {
+            piece->wire.max_doc = thisOp().reader.segments()[(size_t)segnum].maxDoc();
+            piece->wire.domain_size = expectedValues;
+            piece->wire.strategy = "inline";
+            piece->details.emplace_back(domainDesc(domain));
+          }
           data.counts.initialize(expectedValues,
               forcedInlineFacetEntryMode == InlineFacetEntryMode::FORCE_DENSE,
               forcedInlineFacetEntryMode == InlineFacetEntryMode::FORCE_SPARSE);
           int64_t keyBase = thisOp().useVector ? thisOp().globalMin : 0;
           thisOp().withIntColumn(domain, segnum, data.missing_num,
               [&](IntColReader& column, int32_t maxDoc) {
-                if (!column.multiValued() || column.multiSet()) {
+                if (!column.multiValued() && data.counts.acceptsKeyedBatches()) {
+                  addKeyedValues(data, domain, column, maxDoc, keyBase);
+                } else if (!column.multiValued() || column.multiSet()) {
                   forEachIntColValue(domain, column, maxDoc, data.missing_num,
                       [&](int32_t docid, int64_t value) LUXIR_INLINE {
                         data.counts.add(value - keyBase, docid);
@@ -1070,35 +1553,37 @@ public:
         return;
       }
       if (!input.empty()) input[(size_t)segnum] = std::move(domainHandle);
+      auto profile = profilePiece(profileRun, segnum);
       driver.contribute([&](MergeableIntFacet& data) {
-        auto& facetReq = (FacetReq&)getOp();
-        // Initialize storage based on the pre-determined type (first segment).
-        if (std::holds_alternative<std::monostate>(data.counts)) {
-          if (thisOp().useVector) {
-            int64_t range = thisOp().globalMax - thisOp().globalMin + 1;
-            data.counts = MergeableIntFacet::CountVector(range, 0);
-            data.minValue = thisOp().globalMin;
-          } else {
-            data.counts = MergeableIntFacet::IntHash();
-          }
-        }
-        if (auto* countVec = std::get_if<MergeableIntFacet::CountVector>(&data.counts)) {
-          int64_t minVal = data.minValue;
-          facetReq.facetSegIntDistinct(domain, segnum, data.missing_num,
-            [countVec, minVal](int32_t docid, int64_t val) LUXIR_INLINE {
-              unused(docid);
-              (*countVec)[val - minVal]++;
-            });
-        } else {
-          auto* countMap = &std::get<MergeableIntFacet::IntHash>(data.counts);
-          facetReq.facetSegIntDistinct(domain, segnum, data.missing_num,
-            [countMap](int32_t docid, int64_t val) LUXIR_INLINE {
-              unused(docid);
-              (*countMap)[val]++;
-            });
-        }
+        countSegment(data, segnum, domain, profile.get());
       });
     };
+
+    void countSegment(MergeableIntFacet& data, int32_t segnum, DocSet* domain,
+                      ExecutionProfilePieceState* profile);
+
+    // The count pass as keyed batches: each batch of (value key, doc) goes to
+    // the inline calculators whole, which share one read per metric column.
+    LUXIR_NOINLINE void addKeyedValues(MergeableFieldFacetInline& data, DocSet* domain,
+                                       IntColReader& column, int32_t maxDoc, int64_t keyBase) {
+      static constexpr size_t BATCH = InlineColumnBatch::MAX_DOCS;
+      std::array<int64_t, BATCH> keys;
+      std::array<int32_t, BATCH> docs;
+      size_t count = 0;
+      forEachIntColValue(domain, column, maxDoc, data.missing_num,
+          [&](int32_t docid, int64_t value) LUXIR_INLINE {
+            keys[count] = value - keyBase;
+            docs[count++] = docid;
+            if (count == BATCH) {
+              data.counts.addKeyedBatch(keys, docs);
+              count = 0;
+            }
+          });
+      if (count != 0) {
+        data.counts.addKeyedBatch(std::span<const int64_t>(keys.data(), count),
+                                  std::span<const int32_t>(docs.data(), count));
+      }
+    }
 
     void facetResult(MergeableIntFacet& merged) {
       auto lookup = [&](int64_t selected) -> int64_t {
@@ -1114,6 +1599,7 @@ public:
       };
       std::vector<std::optional<int64_t>> pins;
       for (int64_t selected : thisOp().selectedInts) pins.push_back(selected);
+      std::optional<int64_t> other;
       auto finalized = finishCountBuckets([&](auto& finalizer) {
         if (auto* counts = std::get_if<MergeableIntFacet::IntHash>(&merged.counts)) {
           for (auto [value, count] : *counts) finalizer.add({value, count, {}});
@@ -1122,8 +1608,8 @@ public:
             finalizer.add({(int64_t)((uint64_t)merged.minValue + i), (*counts)[i], {}});
           }
         }
-      }, pins, lookup);
-      emitCountPage<int64_t>(finalized, merged.missing_num,
+      }, pins, lookup, other);
+      emitCountPage<int64_t>(finalized, merged.missing_num, other,
           [](const auto& bucket) { return *bucket.key; },
           [this](auto& buckets) { executeResultChildren(buckets); });
     }
@@ -1140,11 +1626,17 @@ public:
           pins.emplace_back(std::nullopt);
         }
       }
-      inlineResult<int64_t>(std::move(data), pins,
-          [this, keyBase](const auto& bucket) {
-            if (bucket.pinned()) return thisOp().selectedInts[bucket.pinIndex];
-            return *bucket.key + keyBase;
-          }, [this](auto& buckets) { executeResultChildren(buckets); });
+      auto label = [this, keyBase](const auto& bucket) {
+        if (bucket.pinned()) return thisOp().selectedInts[bucket.pinIndex];
+        return *bucket.key + keyBase;
+      };
+      auto children = [this](auto& buckets) { executeResultChildren(buckets); };
+      if (const auto* keys = thisOp().intKeyFilter ? &*thisOp().intKeyFilter : nullptr) {
+        inlineResult<int64_t>(std::move(data), pins, label, children, std::less<int64_t>{},
+            [keys, keyBase](int64_t key) { return keys->accepts(key + keyBase); });
+      } else {
+        inlineResult<int64_t>(std::move(data), pins, label, children);
+      }
     }
 
     std::vector<DomainHandle> bucketDomains(
@@ -1155,7 +1647,7 @@ public:
         builderOfValue.emplace(buckets[i].key, (int32_t)i);
       }
       return buildFacetBucketDomains(
-          thisOp().reader.segments()[segnum].maxDoc(), buckets.size(),
+          thisOp().reader.segments()[segnum], buckets.size(),
           [&](auto&& accept) {
             int64_t missing = 0;
             thisOp().facetSegIntCol(eligibility, (int32_t)segnum,
@@ -1166,7 +1658,75 @@ public:
           });
     }
 
+    // Bucket domains come from the term postings, one bucket at a time, when
+    // every segment holding the field has them and they read less than the
+    // column pass (StrFacetBucketDomainPlan's rule for string facets).
+    bool postingsBucketDomains(std::span<const SelectedFacetBucket<int64_t>> buckets) {
+      if (forcedFacetBucketDomainSource == FacetBucketDomainSource::ORD_COLUMN) return false;
+      int64_t domainDocs = 0, maxDocs = 0, selectedDocs = 0;
+      for (size_t segnum = 0; segnum < input.size(); segnum++) {
+        auto* info = thisOp().numberFieldInfo((int32_t)segnum);
+        if (info != nullptr && !(info->flags & FieldType::INDEX_DOCS)) return false;
+        int32_t segmentMax = thisOp().reader.segments()[segnum].maxDoc();
+        maxDocs += segmentMax;
+        DocSet* domain = input[segnum].get();
+        domainDocs += domain != nullptr ? domain->card() : segmentMax;
+      }
+      if (forcedFacetBucketDomainSource == FacetBucketDomainSource::POSTINGS) return true;
+      for (const auto& bucket : buckets) selectedDocs += bucket.count;
+      return !StrFacetBucketDomainPlan::columnFaster(
+          domainDocs, selectedDocs, maxDocs, (int64_t)buckets.size());
+    }
+
+    // Result children that walk the facet's column themselves, every bucket
+    // in one pass (FacetChildExecutor), instead of bucket domains: taken when
+    // every child binds and either column replay is forced or, with one
+    // child, its binding dominates the bucket domains.
+    bool replayResultChildren(std::span<const SelectedFacetBucket<int64_t>> buckets) {
+      bool forced = forcedFacetFeedStrategy == FacetFeedStrategy::STRING_COLUMN_REPLAY;
+      if (!forced && (forcedFacetFeedStrategy != FacetFeedStrategy::AUTO || thisOp().subOps.size() != 1)) {
+        return false;
+      }
+      NumericFacetColumnSource source{.segInfos = thisOp().segInfos, .domains = input, .buckets = buckets};
+      FacetChildContext context{.parent = *this, .numericColumn = &source};
+      std::vector<std::unique_ptr<FacetChildExecutor>> bindings;
+      bindings.reserve(thisOp().subOps.size());
+      for (auto& [name, child] : thisOp().subOps) {
+        unused(name);
+        std::unique_ptr<FacetChildExecutor> binding(child->bindFacetChild(context));
+        if (binding == nullptr || binding->feedKind() != FacetFeedKind::NUMERIC_COLUMN_REPLAY) return false;
+        if (!forced && !binding->dominatesBucketDomains()) return false;
+        bindings.push_back(std::move(binding));
+      }
+      if (profileRun) {
+        for (auto& piece : profileRun->pieces) piece.details.emplace_back("result-feed=numeric-column-replay");
+      }
+      for (auto& binding : bindings) binding->execute();
+      return true;
+    }
+
     void executeResultChildren(std::span<const SelectedFacetBucket<int64_t>> buckets) {
+      if (thisOp().subOps.empty() || buckets.empty()) return;
+      if (replayResultChildren(buckets)) return;
+      bool postings = postingsBucketDomains(buckets);
+      if (profileRun) {
+        for (auto& piece : profileRun->pieces) {
+          piece.details.emplace_back("result-feed=bucket-domains");
+          piece.details.emplace_back(postings ? "bucket-domain-source=postings" : "bucket-domain-source=column");
+        }
+      }
+      if (postings) {
+        executeBucketChildren<int64_t>(buckets, FacetBucketProducer::INDEPENDENT, input,
+            [this](size_t segnum, auto block, FacetBucketFeed feed) {
+              const auto* info = thisOp().numberFieldInfo((int32_t)segnum);
+              for (size_t i = 0; i < block.size(); i++) {
+                auto term = encodeNumericTerm(block[i].key);
+                feed(i, materializeTermDomain((int32_t)segnum, info,
+                    std::string_view(term.data(), term.size()), input[segnum].get()));
+              }
+            });
+        return;
+      }
       executeBucketChildren<int64_t>(buckets, FacetBucketProducer::JOINT, input,
           [this](size_t segnum, auto block, FacetBucketFeed feed) {
             feedFacetBucketDomainChunks(
@@ -1227,6 +1787,8 @@ class FullTextFacetReq : public FieldFacetReq {
         std::swap(a,b);
       }
 
+      // Reserve for the union first; see MergeableIntFacet::merge.
+      a->counts.reserve(a->counts.size() + b->counts.size());
       for (auto [val, count] : b->counts) {
         a->counts[val] += count;
       }
@@ -1277,13 +1839,24 @@ class FullTextFacetReq : public FieldFacetReq {
     }
   };
 
+  // FieldFacet.after, an indexed term as given, and its direction.
+  std::optional<std::string> afterTerm;
+  bool afterDescending = false;
+
+  bool acceptsTerm(std::string_view term) const {
+    if (!afterTerm) return true;
+    return afterDescending ? term < *afterTerm : term > *afterTerm;
+  }
+
 public:
-  FullTextFacetReq(SearchRequest& req, const ReqFieldFacet& fieldFacet,
+  FullTextFacetReq(SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqFieldFacet& fieldFacet,
     std::string_view fieldName, std::string_view facetName, int64_t limit,
     int64_t minCount, bool missing,
-    std::span<const std::string_view> selected) :
-  FieldFacetReq(req, fieldFacet, fieldName, facetName, limit, minCount, missing,
-                {}, selected) {}
+    std::span<const std::string_view> selected,
+    std::optional<std::string> afterTerm = std::nullopt, bool afterDescending = false) :
+  FieldFacetReq(req, view, fieldFacet, fieldName, facetName, limit, minCount, missing,
+                {}, selected),
+  afterTerm(std::move(afterTerm)), afterDescending(afterDescending) {}
 
   bool canEmitAsBucketChild() const override {
     return true;
@@ -1297,11 +1870,11 @@ public:
     Calc(SearchOp& op, Calculator* parent, int64_t slot, int64_t numSlots,
         const StructuralConstraint* structural = nullptr)
       : FieldFacetReq::Calc(op, parent, slot, numSlots, structural),
-        driver(op.req.reader->segments().size(),
+        driver(op.view->segments().size(),
                [this](std::unique_ptr<MergeableStrFacet> m){ facetResult(*m); }) {
-      if (!thisOp().subOps.empty()) input.resize(op.req.reader->segments().size());
+      if (!thisOp().subOps.empty()) input.resize(op.view->segments().size());
       if (!thisOp().inlineSubOps.empty()) {
-        inlineDriver.emplace(op.req.reader->segments().size(),
+        inlineDriver.emplace(op.view->segments().size(),
             [this](std::unique_ptr<MergeableTextInline> m) {
               facetInlineResult(std::move(m));
             });
@@ -1318,9 +1891,10 @@ public:
       return (FullTextFacetReq&)getOp();
     }
 
-    void calc(oneapi::tbb::task_group* tg, int32_t segnum,
+    void calc(FanoutScope* tg, int32_t segnum,
               DomainHandle domainHandle) override {
       assert(domainHandle.isDeliverable());
+      if (segnum >= 0) domainHandle.assertScope(op.view->segments()[(size_t)segnum]);
       DocSet* domain = domainHandle.get();
       if (inlineDriver.has_value()) {
         if (segnum == -1) {
@@ -1338,21 +1912,22 @@ public:
       if (!input.empty()) input[(size_t)segnum] = std::move(domainHandle);
       driver.contribute([&](MergeableStrFacet& data) {
         boost::unordered_flat_map<std::string, int64_t>& counts = data.counts;
-        auto& postingsReader = thisOp().reader.segments()[segnum].postingsReader();
-        int32_t maxDoc = postingsReader.maxDoc();
+        auto& segment = thisOp().reader.segments()[segnum];
+        int32_t maxDoc = segment.maxDoc();
         DomainView domainView(domain, maxDoc);
         auto poolGuard = MemPool::threadLocalPoolGuard();
-        auto* info = thisOp().fieldInfo(segnum);
+        auto* info = thisOp().segInfos.at((size_t)segnum);
         if (!info) {
           // field absent in this segment: all in-domain docs are missing
           data.missing_num += domainView.card;
           return;
         }
-        const auto& segFieldInfo = *info;
+        auto& postingsReader = segment.postingsReader();
+        const auto& fieldInfo = *info;
         if (domainView.compCard != 0) {
           domainView.materializeBits(poolGuard.pool());
         }
-        TermsEnum tenum(poolGuard.pool(), postingsReader, segFieldInfo);
+        TermsEnum tenum(poolGuard.pool(), postingsReader, fieldInfo);
         while (tenum.nextTerm()) {
           int32_t docFreq = tenum.docFreq();
           int64_t count;
@@ -1369,7 +1944,7 @@ public:
           }
         }
         if (thisOp().missing) {
-          DocsReader docsReader(postingsReader, segFieldInfo);
+          DocsReader docsReader(postingsReader, fieldInfo);
           data.missing_num += countMissingInDomain(domainView, docsReader);
         }
       });
@@ -1379,13 +1954,14 @@ public:
       inlineDriver->contribute([&](MergeableTextInline& data) {
         InlineSegmentScope scope(data.inlineCalcs, segnum);
         data.counts.initialize(0, false, true);
-        auto& postings = thisOp().reader.segments()[(size_t)segnum].postingsReader();
-        DomainView view(domain, postings.maxDoc());
-        auto* field = thisOp().fieldInfo(segnum);
+        auto& segment = thisOp().reader.segments()[(size_t)segnum];
+        DomainView view(domain, segment.maxDoc());
+        auto* field = thisOp().segInfos.at((size_t)segnum);
         if (!field) {
           data.missing_num += view.card;
           return;
         }
+        auto& postings = segment.postingsReader();
         const auto& info = *field;
         TermsEnum terms(MemPool::threadLocal(), postings, info);
         int32_t lastDoc = -1;
@@ -1415,20 +1991,86 @@ public:
       });
     }
 
+    // mincount 0: the terms of the segment dictionaries no document in the
+    // domain reached, which calcInline leaves out. An unbounded page takes
+    // all of them; otherwise only the best `need` in key order can reach the
+    // page, held aside (request memory) until every segment has offered its
+    // own.
+    void textZeroCounts(MergeableTextInline& data, bool descending, size_t need,
+                        const std::function<void(int64_t)>& emit) {
+      auto& facet = thisOp();
+      struct Charge {
+        RequestMemTracker& tracker;
+        size_t bytes = 0;
+        ~Charge() { tracker.release(bytes); }
+      } charge{facet.req.memoryTracker};
+      std::string detail = std::format("facet '{}'", facet.facetName);
+      constexpr size_t SET_NODE_BYTES = 64;
+      std::set<std::string> best;
+      boost::unordered_flat_set<int64_t> padded;  // unbounded: ids emitted
+      const bool bounded = need != std::numeric_limits<size_t>::max();
+      for (size_t segnum = 0; segnum < facet.reader.segments().size(); segnum++) {
+        auto* info = facet.segInfos.at(segnum);
+        if (!info) continue;
+        auto pool = MemPool::threadLocalPoolGuard();
+        TermsEnum terms(pool.pool(), facet.reader.segments()[segnum].postingsReader(), *info);
+        size_t offered = 0;
+        while (terms.nextTerm()) {
+          auto term = (std::string_view)terms.term();
+          if (!facet.acceptsTerm(term)) continue;
+          // Reached terms have an entry; an id without one is a selected term
+          // or one an earlier segment padded.
+          auto known = data.termIds.find(term);
+          if (known != data.termIds.end() && data.counts.contains(known->second)) continue;
+          if (!bounded) {
+            if (known == data.termIds.end() || padded.insert(known->second).second) {
+              int64_t id = data.termId(term);
+              padded.insert(id);
+              emit(id);
+            }
+            continue;
+          }
+          if (best.size() == need) {
+            // Ascending, this segment's later terms lose too.
+            if (!descending && term >= *best.rbegin()) break;
+            if (descending && term <= *best.begin()) continue;
+          }
+          if (!best.emplace(term).second) continue;
+          charge.tracker.charge(term.size() + SET_NODE_BYTES, "facet zero-count padding", detail);
+          charge.bytes += term.size() + SET_NODE_BYTES;
+          if (best.size() > need) {
+            auto worst = descending ? best.begin() : std::prev(best.end());
+            charge.tracker.release(worst->size() + SET_NODE_BYTES);
+            charge.bytes -= worst->size() + SET_NODE_BYTES;
+            best.erase(worst);
+          }
+          // Ascending, a segment's first `need` offers are its best.
+          if (!descending && ++offered == need) break;
+        }
+      }
+      for (const auto& term : best) emit(data.termId(term));
+    }
+
     void facetInlineResult(std::unique_ptr<MergeableTextInline> data) {
+      auto* raw = data.get();
       auto* terms = &data->terms;
       std::vector<std::optional<int64_t>> pins;
       pins.reserve(thisOp().selectedStrings.size());
       for (std::string_view pin : thisOp().selectedStrings) {
-        auto it = data->termIds.find(pin);
-        pins.push_back(it == data->termIds.end() ? std::nullopt : std::optional(it->second));
+        // Every selected term gets an id, so a zero-count bucket padded for
+        // it is the same key and merges with the pin.
+        pins.push_back(data->termId(pin));
       }
       inlineResult<std::string>(std::move(data), pins,
           [this, terms](const auto& bucket) {
             return std::string(bucket.pinned()
                 ? thisOp().selectedStrings[bucket.pinIndex] : (*terms)[(size_t)*bucket.key]);
           }, [this](auto& buckets) { executeResultChildren(buckets); },
-          [terms](int64_t a, int64_t b) { return (*terms)[(size_t)a] < (*terms)[(size_t)b]; });
+          [terms](int64_t a, int64_t b) { return (*terms)[(size_t)a] < (*terms)[(size_t)b]; },
+          [this, terms](int64_t key) { return thisOp().acceptsTerm((*terms)[(size_t)key]); },
+          [this, raw](bool descending, size_t need, auto&& emit) {
+            textZeroCounts(*raw, descending, need, emit);
+          });
     }
 
     void executeResultChildren(
@@ -1436,8 +2078,9 @@ public:
       executeBucketChildren<std::string_view>(buckets,
           FacetBucketProducer::INDEPENDENT, input,
           [this](size_t segnum, auto block, FacetBucketFeed feed) {
+            auto* info = thisOp().segInfos.at(segnum);
             for (size_t i = 0; i < block.size(); i++) {
-              feed(i, materializeTermDomain((int32_t)segnum, block[i].key,
+              feed(i, materializeTermDomain((int32_t)segnum, info, block[i].key,
                                             input[segnum].get()));
             }
           });
@@ -1453,7 +2096,10 @@ public:
       // TODO: stream into FieldBucketFinalizer instead of collecting every
       // counted value (see finalizeFieldBuckets in FacetEmit.h).
       std::vector<FacetCandidate<std::string>> candidates;
+      int64_t total = 0;
       for (auto [val, count] : merged.counts) {
+        if (!thisOp().acceptsTerm(val)) continue;
+        total += count;
         candidates.push_back({std::move(val), count, {}});
       }
       std::vector<std::optional<std::string>> pins;
@@ -1467,8 +2113,11 @@ public:
         if (it != merged.counts.end()) count = it->second;
         pinValues.push_back({count, {}});
       }
-      auto finalized = finalizeCountFieldBuckets(
-          std::move(candidates), minCount, 0, limit);
+      auto finalized = thisOp().countOrder.countDescending()
+          ? finalizeCountFieldBuckets(std::move(candidates), minCount, 0, limit)
+          : finalizeFieldBuckets(std::move(candidates), minCount, 0, limit,
+                CountKeyBucketOrder<std::less<std::string>>{thisOp().countOrder, {}});
+      if (thisOp().otherCount) facetResultProto.sum_other_counts = total - facetPageCount(finalized);
       mergePinnedBuckets<std::string, std::monostate>(finalized, pins, pinValues);
       std::vector<std::pair<std::string, int64_t>> countVec;
       countVec.reserve(finalized.size());
@@ -1476,7 +2125,8 @@ public:
         assert(bucket.key.has_value());
         countVec.emplace_back(std::move(*bucket.key), bucket.count);
       }
-      emitBuckets(facetResultProto, countVec, mr);
+      thisOp().emitFieldBuckets(facetResultProto, countVec, mr);
+      thisOp().setNextAfter(facetResultProto, finalized, mr);
       if (missing) {
         facetResultProto.missing = merged.missing_num;
       }
@@ -1506,12 +2156,30 @@ class FixedBucketFacetReq : public FacetReq {
   size_t numBuckets;
   std::span<const size_t> selectedBuckets;
 
+protected:
+  // Sub-ops folded in the count pass, into an entry per bucket (init()),
+  // instead of run over a domain per emitted bucket.
+  std::vector<std::pair<const std::string_view, SearchOp*>> inlineSubOps;
+
 public:
+  using InlineData = FieldFacetReq::MergeableFieldFacetInline;
   struct CountView { std::span<const int64_t> counts; int64_t missing_num; };
+
+  // Merges b's inline entries into a's, keeping the result in a.
+  static void mergeInlineData(std::unique_ptr<InlineData>& a, std::unique_ptr<InlineData>& b) {
+    if (a && b) {
+      InlineData* kept = InlineData::merge(a.get(), b.get());
+      if (kept != a.get()) std::swap(a, b);
+    } else if (b) {
+      std::swap(a, b);
+    }
+  }
+
   class MergeableFixedBuckets : public MergeableData {
   public:
     std::vector<int64_t> counts;
     int64_t missing_num = 0;
+    std::unique_ptr<InlineData> inlineData;
 
     static MergeableFixedBuckets* merge(
         MergeableFixedBuckets* a, MergeableFixedBuckets* b) {
@@ -1524,16 +2192,85 @@ public:
         }
       }
       a->missing_num += b->missing_num;
+      mergeInlineData(a->inlineData, b->inlineData);
       return a;
     }
   };
 
+  // Buffers a facet walk's (key, doc) pairs into keyed batches for an inline
+  // entry table, and feeds whole zones (all their docs in one bucket) as
+  // runs. Without keyed batches, each doc goes to the table on its own.
+  class InlineFeed {
+    static constexpr size_t BATCH = InlineColumnBatch::MAX_DOCS;
+    FacetEntryTable& table;
+    std::array<int64_t, BATCH> keys;
+    std::array<int32_t, BATCH> docs;
+    size_t count = 0;
+
+  public:
+    const bool keyed;
+    explicit InlineFeed(FacetEntryTable& table) : table(table), keyed(table.acceptsKeyedBatches()) {}
+
+    LUXIR_INLINE void add(int64_t key, int32_t doc) {
+      if (!keyed) {
+        table.add(key, doc);
+        return;
+      }
+      keys[count] = key;
+      docs[count++] = doc;
+      if (count == BATCH) flush();
+    }
+
+    void flush() {
+      if (count == 0) return;
+      table.addKeyedBatch(std::span<const int64_t>(keys.data(), count),
+                          std::span<const int32_t>(docs.data(), count));
+      count = 0;
+    }
+
+    // The in-domain docs of a WHOLE zone over a leafBounded() column, where
+    // value ranks are docs; keyed feeds only.
+    LUXIR_NOINLINE void run(int64_t key, const IntZoneRun& run) {
+      assert(keyed);
+      flush();
+      std::array<int32_t, BATCH> runDocs;
+      size_t n = 0;
+      auto emit = [&](int32_t doc) LUXIR_INLINE {
+        runDocs[n++] = doc;
+        if (n == BATCH) {
+          table.addRun(key, runDocs);
+          n = 0;
+        }
+      };
+      switch (run.kind) {
+        case IntZoneRun::Kind::ALL:
+          for (int64_t doc = run.begin; doc < run.end; doc++) emit((int32_t)doc);
+          break;
+        case IntZoneRun::Kind::BITS:
+          // run.words bit 0 is doc run.begin, which a run of a run-shaped block
+          // need not align to a word.
+          for (int64_t base = run.begin; base < run.end; base += 64) {
+            uint64_t word = run.words[(base - run.begin) / 64];
+            if (run.end - base < 64) word &= (1ULL << (run.end - base)) - 1;
+            for (; word != 0; word &= word - 1) {
+              emit((int32_t)(base + std::countr_zero(word)));
+            }
+          }
+          break;
+        case IntZoneRun::Kind::ARRAY:
+          for (int32_t doc : run.docs) emit(doc);
+          break;
+      }
+      if (n != 0) table.addRun(key, std::span<const int32_t>(runDocs.data(), n));
+    }
+  };
+
   FixedBucketFacetReq(
-      SearchRequest& req, std::string_view fieldName,
+      SearchRequest& req, const std::shared_ptr<IndexReader>& view, std::string_view fieldName,
       std::string_view facetName, int64_t minCount, bool missing,
       size_t numBuckets,
       std::span<const size_t> selectedBuckets)
-    : FacetReq(req, fieldName, facetName, -1, minCount, missing),
+    : FacetReq(req, view, fieldName, facetName, -1, minCount, missing),
       numBuckets(numBuckets), selectedBuckets(selectedBuckets) {}
 
   size_t bucketCount() const { return numBuckets; }
@@ -1545,6 +2282,13 @@ public:
             distinctBindingBytes({true, 0, (uint64_t)numBuckets}));
     if (!subOps.empty() || requiresWholeReaderDomain()) {
       bytes = saturatingAdd(bytes, FacetBucketBlockExecutor::inputDomainBytes(reader).wholeReader);
+    }
+    if (!inlineSubOps.empty()) {
+      size_t stride = sizeof(int64_t);
+      for (auto& [name, child] : inlineSubOps) {
+        stride = saturatingAdd(stride, child->inlineEntryBytes());
+      }
+      bytes = saturatingAdd(bytes, FacetEntryTable::residentBytes(stride, (int64_t)numBuckets));
     }
     return bytes;
   }
@@ -1558,6 +2302,11 @@ public:
     return FacetBucketBlockExecutor::BINDING_BYTES;
   }
   virtual FacetBucketProducer bucketProducer() const = 0;
+  // How a parallel block may call feedBucketDomains. A range pass reads the
+  // immutable column into call-local builders, so any calls may run at once.
+  virtual FacetBucketConcurrency bucketProducerConcurrency() const {
+    return FacetBucketConcurrency::ANY;
+  }
 
   virtual bool requiresWholeReaderDomain() const { return false; }
 
@@ -1624,6 +2373,8 @@ public:
     SegmentMergeDriver<Data> driver;
     DistinctFacetMode mode = DistinctFacetMode::AUTO;
     std::atomic<int32_t> gatheredDomainsSeen{0};
+    // The merged inline entries while the result is built.
+    InlineData* inlineResult = nullptr;
 
   protected:
     // Per-segment incoming domains, kept only while something later reads
@@ -1638,7 +2389,7 @@ public:
     }
 
     virtual void collectSegment(
-        Data& data, int32_t segnum, DocSet* domain) = 0;
+        Data& data, int32_t segnum, const DomainHandle& domain) = 0;
     // The FacetBucketBlockExecutor domain source for result children.
     virtual void feedBucketDomains(
         size_t segnum, std::span<const SelectedFacetBucket<size_t>> block,
@@ -1647,11 +2398,23 @@ public:
         std::span<const SelectedFacetBucket<size_t>> block, DomainHandle eligibility,
         FacetBucketFeed feed) = 0;
     virtual Query::Weight* bucketSelection(size_t) { return nullptr; }
-    virtual void prepareGatheredDomains(oneapi::tbb::task_group* tg) {
+    // A segment whose domain is a range of this facet's own column.
+    virtual bool collectsColumnRange(int32_t segnum) {
+      unused(segnum);
+      return false;
+    }
+    virtual void collectColumnRange(Data& data, int32_t segnum, const PointsReader::ValueRange& range) {
+      unused(data);
+      unused(segnum);
+      unused(range);
+      assert(false);
+      std::unreachable();
+    }
+    virtual void prepareGatheredDomains(FanoutScope* tg) {
       unused(tg);
     }
 
-    void collectInputSegment(int32_t segnum, DocSet* domain) {
+    void collectInputSegment(int32_t segnum, const DomainHandle& domain) {
       driver.contribute([&](Data& data) {
         storage.initialize(fixedOp(), data);
         collectSegment(data, segnum, domain);
@@ -1659,11 +2422,13 @@ public:
       });
     }
 
-    void prepareAndDispatch(oneapi::tbb::task_group* tg) {
+    void prepareAndDispatch(FanoutScope* tg) {
       prepareGatheredDomains(tg);
-      task_group_fanout(tg, input.size(), [&](size_t segnum) {
+      task_group_fanout(tg, input.size(), FanoutKind::EXHAUSTIVE, [&](size_t segnum) {
+        return FanoutSize{fanoutDomainUnits(fixedOp().reader.segments()[segnum], input[segnum]), 0};
+      }, [&](size_t segnum) {
         return [this, segnum, domain = input[segnum]]() {
-          collectInputSegment((int32_t)segnum, domain.get());
+          collectInputSegment((int32_t)segnum, domain);
         };
       });
     }
@@ -1679,7 +2444,80 @@ public:
       fixedOp().checkEmittedBucketCount(emitted.size());
       auto* result = slotArm<luxir::api::FacetResult>(nullptr);
       storage.emit(fixedOp(), *result, merged, emitted, mr);
+      fillInlineResults(emitted);
       executeResultChildren(merged, emitted, pinned);
+    }
+
+    // The emitted buckets' inline sub-op values, from the merged entries; a
+    // bucket no document reached has no entry, and its metrics are null.
+    void fillInlineResults(std::span<const size_t> emitted) {
+      if (fixedOp().inlineSubOps.empty() || emitted.empty()) return;
+      std::unique_ptr<InlineData> empty;
+      InlineData* data = inlineResult;
+      if (data == nullptr) {
+        empty.reset(createInlineData());
+        data = empty.get();
+      }
+      boost::unordered_flat_map<int64_t, char*> entries;
+      entries.reserve(data->counts.size());
+      data->counts.forEachEntry([&](int64_t key, char* entry) { entries.emplace(key, entry); });
+      std::vector<char*> states;
+      std::vector<int64_t> counts;
+      states.reserve(emitted.size());
+      counts.reserve(emitted.size());
+      for (size_t bucket : emitted) {
+        // A growing layout keys entries by the bucket's lower fence, which
+        // stays put while the directory grows; a fixed one by bucket index.
+        int64_t key;
+        if constexpr (Storage::growing) key = storage.layout[bucket];
+        else key = (int64_t)bucket;
+        auto found = entries.find(key);
+        char* entry = found == entries.end() ? nullptr : found->second;
+        states.push_back(entry ? FacetEntryTable::metricState(entry) : nullptr);
+        counts.push_back(entry ? loadUnaligned<int64_t>(entry) : 0);
+      }
+      for (auto* calc : data->inlineCalcs) calc->fillResult(states, counts);
+    }
+
+    InlineData* createInlineData() {
+      auto data = std::make_unique<InlineData>();
+      auto& ops = fixedOp().inlineSubOps;
+      data->inlineCalcs.reserve(ops.size());
+      for (auto& [key, subop] : ops) {
+        data->inlineCalcs.push_back(subop->createInlineCalculator(this, -1, -1));
+      }
+      std::string detail = data->inlineCalcs.size() == 1
+          ? std::format("facet '{}' metric '{}'", fixedOp().facetName,
+                        data->inlineCalcs.front()->getOp().name)
+          : std::format("facet '{}' inline metrics", fixedOp().facetName);
+      // A growing layout's cells key by lower fence: sparse entries.
+      int64_t keySpace = Storage::growing ? 0 : (int64_t)fixedOp().bucketCount();
+      data->counts.configure(data->inlineCalcs, op.req.memoryTracker, keySpace,
+                             std::move(detail), inlineFacetEntryStatsForTests);
+      return data.release();
+    }
+
+    // Runs walk(inlineData, feed) with the inline calculators bound to the
+    // segment, then flushes the feed.
+    template <typename Walk>
+    void withInlineSegment(std::unique_ptr<InlineData>& slot, int32_t segnum,
+                           DocSet* domain, Walk&& walk) {
+      if (!slot) slot.reset(createInlineData());
+      InlineData& data = *slot;
+      int32_t maxDoc = fixedOp().reader.segments()[(size_t)segnum].maxDoc();
+      data.counts.initialize(domain ? domain->card() : maxDoc,
+          forcedInlineFacetEntryMode == InlineFacetEntryMode::FORCE_DENSE,
+          forcedInlineFacetEntryMode == InlineFacetEntryMode::FORCE_SPARSE);
+      auto poolGuard = MemPool::threadLocalPoolGuard();
+      auto& calcs = data.inlineCalcs;
+      size_t started = 0;
+      auto endSegments = scope_guard([&]() noexcept {
+        for (size_t i = 0; i < started; i++) calcs[i]->endSeg(segnum);
+      });
+      for (; started < calcs.size(); started++) calcs[started]->startSeg(segnum);
+      InlineFeed feed(data.counts);
+      walk(data, feed);
+      feed.flush();
     }
 
     // Post-selection sub-op execution sizes each bucket block from the child
@@ -1715,7 +2553,7 @@ public:
 
       FacetBucketBlockExecutor::execute<size_t>(
           *this, children, buckets, fixedOp().reader,
-          fixedOp().bucketProducer(),
+          {fixedOp().bucketProducer(), fixedOp().bucketProducerConcurrency()},
           [this](size_t segnum, auto block, FacetBucketFeed feed) {
             feedBucketDomains(segnum, block, feed);
           },
@@ -1729,8 +2567,11 @@ public:
     Calc(SearchOp& op, Calculator* parent, int64_t slot, int64_t numSlots,
         const StructuralConstraint* structural = nullptr)
       : Calculator(op, parent, slot, numSlots, structural),
-        driver(op.req.reader->segments().size(),
+        driver(op.view->segments().size(),
                [this](std::unique_ptr<Data> merged) {
+                 if constexpr (requires { merged->inlineData; }) {
+                   inlineResult = merged->inlineData.get();
+                 }
                  if constexpr (Storage::growing) {
                    auto release = scope_guard([&]() noexcept { input.clear(); });
                    storage.finish(fixedOp(), *merged, [this](CountView counts) { facetResult(counts); });
@@ -1744,7 +2585,7 @@ public:
         }
       }
       if (!fixedOp().subOps.empty() || fixedOp().requiresWholeReaderDomain()) {
-        input.resize(op.req.reader->segments().size());
+        input.resize(op.view->segments().size());
       }
     }
 
@@ -1766,30 +2607,30 @@ public:
       routeTarget<luxir::api::ArrVal>(*ourVal, resp->mr,
           [&](luxir::api::Val& val) { target = &val; });
       auto& result = oneofMut<luxir::api::FacetResult>(*target);
-      return build::opsSlot(
-          result.ops, fixedOp().subOps.size(), sub.name, resp->mr);
+      return build::opsSlot(result.ops,
+          fixedOp().subOps.size() + fixedOp().inlineSubOps.size(), sub.name, resp->mr);
     }
 
-    void calc(oneapi::tbb::task_group* tg, int32_t segnum,
+    void calc(FanoutScope* tg, int32_t segnum,
               DomainHandle domainHandle) final {
       assert(domainHandle.isDeliverable());
       if (segnum == -1) {
         driver.completeEmpty();
         return;
       }
-      DocSet* domain = domainHandle.get();
+      if (segnum >= 0) domainHandle.assertScope(op.view->segments()[(size_t)segnum]);
       if (!input.empty()) {
         if constexpr (Storage::growing) {
           if (domainHandle.ownsStorage()) domainHandle = DomainVariantPlan::account(
               std::move(domainHandle), op.req.memoryTracker, "retained range bucket inputs");
-          domain = domainHandle.get();
+          auto* domain = domainHandle.get(op.view->segments()[(size_t)segnum]);
           if (domain && domainHandle.isCharged()) storage.retainedInputs.fetch_add(
               domain->ramBytesUsed(), std::memory_order_relaxed);
         }
         input[(size_t)segnum] = std::move(domainHandle);
       }
       if (!fixedOp().requiresWholeReaderDomain()) {
-        collectInputSegment(segnum, domain);
+        collectInputSegment(segnum, input.empty() ? domainHandle : input[(size_t)segnum]);
         return;
       }
       int32_t seen = gatheredDomainsSeen.fetch_add(
@@ -1798,7 +2639,20 @@ public:
       if (seen == (int32_t)input.size()) prepareAndDispatch(tg);
     }
 
-    void calcAll(oneapi::tbb::task_group* tg,
+    bool takesColumnRange(int32_t segnum, const SearchOp::ColumnRange& range) final {
+      return op.inputDomain == nullptr && input.empty() && range.field == fixedOp().fieldName
+          && collectsColumnRange(segnum);
+    }
+
+    void calcColumnRange(int32_t segnum, const SearchOp::ColumnRange& range) final {
+      driver.contribute([&](Data& data) {
+        storage.initialize(fixedOp(), data);
+        collectColumnRange(data, segnum, range.values);
+        if constexpr (Storage::growing) storage.observe(data);
+      });
+    }
+
+    void calcAll(FanoutScope* tg,
                  std::span<const DomainHandle> domains) final {
       if (!fixedOp().requiresWholeReaderDomain()) {
         Calculator::calcAll(tg, domains);
@@ -1810,8 +2664,12 @@ public:
         return;
       }
       std::copy(domains.begin(), domains.end(), input.begin());
-      for ([[maybe_unused]] const DomainHandle& domain : input) {
-        assert(domain.isDeliverable());
+      for (size_t i = 0; i < input.size(); i++) {
+        assert(input[i].isDeliverable());
+        input[i].assertScope(op.view->segments()[i]);
+      }
+      if (auto column = this->wholeColumn(); column.exists()) {
+        readColumnsAhead(op.req, *op.view, {&column, 1}, domains);
       }
       prepareAndDispatch(tg);
     }
@@ -1821,7 +2679,6 @@ public:
 class IntFacetRangeReq : public FixedBucketFacetReq {
   std::span<const int64_t> fences;
   int64_t affineGap;
-  FieldType::Type valueType;
   bool affine;
   std::optional<RangeFacetGrid> grid;
   std::optional<int64_t> wideningStart, wideningEnd;
@@ -1892,7 +2749,7 @@ class IntFacetRangeReq : public FixedBucketFacetReq {
     if (auto domains = zoneBucketDomains(segnum, buckets, builderOfBucket, eligibility, layout)) {
       return std::move(*domains);
     }
-    return buildFacetBucketDomains(reader.segments()[segnum].maxDoc(), buckets.size(),
+    return buildFacetBucketDomains(reader.segments()[segnum], buckets.size(),
         [&](auto&& accept) {
           int64_t missing = 0;
           facetSegIntCol(eligibility, (int32_t)segnum, missing, accept);
@@ -1903,7 +2760,7 @@ class IntFacetRangeReq : public FixedBucketFacetReq {
 
   void feedRangeDomains(size_t segnum, std::span<const SelectedFacetBucket<size_t>> block,
       DomainHandle eligibility, FacetBucketFeed feed, BucketLayout layout, bool identity) {
-    if (identity) if (auto* info = fieldInfo((int32_t)segnum)) {
+    if (identity) if (auto* info = numberFieldInfo((int32_t)segnum)) {
       if (numericIdentityPoints(*info)
           && numericIdentitiesLead(segnum, *info, eligibility.get(), block.size(),
               [&](size_t i) -> PointsReader::ValueRange {
@@ -1935,7 +2792,7 @@ class IntFacetRangeReq : public FixedBucketFacetReq {
   bool facetSegIntZones(DocSet* domain, int32_t segnum, int64_t& missing_num,
                         V& visitor) {
     if (disableZoneRangeFacetForTests) return false;
-    auto* info = fieldInfo(segnum);
+    auto* info = numberFieldInfo(segnum);
     if (info && !valuesAreDocuments(*info)) return false;
     bool walked = true;
     withIntColumn(domain, segnum, missing_num,
@@ -2014,7 +2871,7 @@ class IntFacetRangeReq : public FixedBucketFacetReq {
     }
     std::vector<DomainHandle> domains;
     domains.reserve(buckets.size());
-    for (auto& builder : visitor.builders) domains.emplace_back(builder.build());
+    for (auto& builder : visitor.builders) domains.push_back(DomainHandle(builder.build()).scoped(reader.segments()[segnum]));
     return domains;
   }
 
@@ -2024,23 +2881,23 @@ public:
 
   std::span<const int64_t> bucketFences() const { return fences; }
 
-  IntFacetRangeReq(SearchRequest& req,
+  IntFacetRangeReq(SearchRequest& req, const std::shared_ptr<IndexReader>& view,
     std::string_view fieldName, std::string_view facetName,
     std::span<const int64_t> fences, bool affine, int64_t affineGap,
-    FieldType::Type valueType, int64_t minCount, bool missing,
+    int64_t minCount, bool missing,
     std::span<const size_t> selectedBuckets, std::span<const RangeFacetRun> runs)
   : FixedBucketFacetReq(
-        req, fieldName, facetName, minCount, missing,
+        req, view, fieldName, facetName, minCount, missing,
         fences.size() - 1, selectedBuckets),
-    fences(fences), affineGap(affineGap), valueType(valueType),
+    fences(fences), affineGap(affineGap),
     affine(affine), runs(runs) {}
 
-  IntFacetRangeReq(SearchRequest& req,
+  IntFacetRangeReq(SearchRequest& req, const std::shared_ptr<IndexReader>& view,
       std::string_view fieldName, std::string_view facetName,
       RangeFacetGrid grid, std::optional<int64_t> start, std::optional<int64_t> end,
-      FieldType::Type valueType, int64_t minCount, bool missing)
-    : FixedBucketFacetReq(req, fieldName, facetName, minCount, missing, 0, {}),
-      affineGap(0), valueType(valueType), affine(false), grid(std::move(grid)),
+      int64_t minCount, bool missing)
+    : FixedBucketFacetReq(req, view, fieldName, facetName, minCount, missing, 0, {}),
+      affineGap(0), affine(false), grid(std::move(grid)),
       wideningStart(start), wideningEnd(end) {}
 
   size_t facetBucketResidentBytes() const override;
@@ -2063,8 +2920,64 @@ public:
   }
 
   void checkEmittedBucketCount(size_t count) const override {
-    if (!subOps.empty() && count > 1024) throw RequestError(
+    if ((!subOps.empty() || !inlineSubOps.empty()) && count > 1024) throw RequestError(
         "facet '" + std::string(name) + "': range facets with sub-ops are limited to 1024 buckets");
+  }
+
+  // Fused column metrics: bare-column metrics join the count pass, read once
+  // per batch of documents for all of them (InlineColumnBatch), with a zone
+  // inside one bucket fed as one run, instead of a domain per emitted bucket
+  // that each metric walks again. Entries are indexed by bucket over fixed
+  // fences, and keyed by lower fence over bounds:data, whose directory grows.
+  void init() override {
+    FixedBucketFacetReq::init();
+    if (countDistinct != nullptr || forcedFacetSubOpInline != FacetSubOpInlineMode::AUTO) return;
+    std::vector<std::string_view> moved;
+    for (auto& subOp : subOps) {
+      // A reducer over a multi-valued field (min(min(f)), sum(sum(f)), the
+      // value count of f) joins too: it takes the same batches in the
+      // segments where f holds one value per document, and folds per document
+      // where a document holds several.
+      if (!subOp.second->canInlineInBucket() || !(subOp.second->inlinesAsColumnBatch()
+          || subOp.second->inlinesAsSegmentColumnBatch())) continue;
+      inlineSubOps.push_back(subOp);
+      moved.push_back(subOp.first);
+    }
+    for (auto name : moved) subOps.erase(name);
+  }
+
+  // The column record of a segment whose buckets count from its points: no
+  // deletes, one value per document, and no sub-op that reads documents.
+  const DecodedFieldRecord* pointsFacetInfo(int32_t segnum) const {
+    if (disablePointsRangeFacetForTests || !subOps.empty() || !inlineSubOps.empty()
+        || reader.segments()[(size_t)segnum].hasDeletes()) return nullptr;
+    const auto* info = numberFieldInfo(segnum);
+    return info && numericIdentityPoints(*info) && valuesAreDocuments(*info) ? info : nullptr;
+  }
+
+  // Counts a segment's buckets from its points fences, over the documents
+  // with a value in `range` (null: every document). A document in a range has
+  // a value, so only the unclipped count has missing ones.
+  void countPoints(MergeableFixedBuckets& data, int32_t segnum, const DecodedFieldRecord& info,
+                   const PointsReader::ValueRange* range) {
+    auto& segment = reader.segments()[(size_t)segnum];
+    auto pool = MemPool::threadLocalPoolGuard();
+    IntColReader column(segment.postingsReader(), info);
+    PointsReader points(segment.postingsReader(), info);
+    if (points.pointCount() != (uint64_t)column.numValues()) {
+      throw std::runtime_error("IntFacetRangeReq: points/column value count mismatch");
+    }
+    if (!range) data.missing_num += segment.maxDoc() - column.docsWithField();
+    auto residuals = pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf());
+    auto raw = pool.pool().make_span<int64_t>(points.maxPointsPerLeaf());
+    PointsReader::OrdinalCursor ordinals(points, range, residuals, raw);
+    uint64_t ordinal = ordinals.next(fences.front());
+    for (size_t bucket = 0; bucket < bucketCount(); bucket++) {
+      uint64_t next = ordinals.next(fences[bucket + 1]);
+      data.counts[bucket] += (int64_t)(next - ordinal);
+      ordinal = next;
+    }
+    skipCount(SkipStats::rangeFacetPointsArms);
   }
 
   std::vector<size_t> emittedBuckets(
@@ -2092,41 +3005,28 @@ public:
       std::span<const size_t> emitted, std::pmr::memory_resource& mr,
       std::span<const int64_t> layout) const {
     size_t n = emitted.size();
-    auto emitBounds = [&]<typename Outer>(auto decode) {
+    withValueOutput(mr, [&](auto decode) {
+      using Outer = typename FacetOutputTypes<decltype(decode(int64_t{}))>::ArrayColumn;
       auto& bucketIds = result.bucket_ids.emplace().kind.emplace<Outer>();
       auto* pairs = build::allocArray(bucketIds.v, n, mr);
       int64_t* counts = build::allocArray(result.counts, n, mr);
       for (size_t i = 0; i < n; i++) {
         size_t bucket = emitted[i];
-        auto* bounds = build::allocArray(pairs[i].v, 2, mr);
-        bounds[0] = decode(layout[bucket]);
-        bounds[1] = decode(layout[bucket + 1]);
+        auto& pair = [&]() -> auto& {
+          if constexpr (std::is_same_v<Outer, api::ColVal>) return pairs[i].kind.template emplace<api::ArrVal>();
+          else return pairs[i];
+        }();
+        auto* bounds = build::allocArray(pair.v, 2, mr);
+        if constexpr (std::is_same_v<Outer, api::ColVal>) {
+          bounds[0].kind = decode(layout[bucket]);
+          bounds[1].kind = decode(layout[bucket + 1]);
+        } else {
+          bounds[0] = decode(layout[bucket]);
+          bounds[1] = decode(layout[bucket + 1]);
+        }
         counts[i] = merged.counts.empty() ? 0 : merged.counts[bucket];
       }
-    };
-    switch (valueType) {
-      case FieldType::Type::DATE:
-        withDateOutput(outputNature, flags, mr, [this] { return fieldName; }, [&](auto output) {
-          using Outer = std::conditional_t<std::is_same_v<decltype(output(int64_t{})), std::string_view>,
-                                            luxir::api::ArrArrStr, luxir::api::ArrArrInt>;
-          emitBounds.template operator()<Outer>(output);
-        });
-        break;
-      case FieldType::Type::FLOAT:
-        emitBounds.template operator()<luxir::api::ArrArrFloat>(
-            [](int64_t encoded) {
-              return sortableInt32ToFloat((int32_t)encoded);
-            });
-        break;
-      case FieldType::Type::DOUBLE:
-        emitBounds.template operator()<luxir::api::ArrArrDouble>(
-            [](int64_t encoded) { return sortableInt64ToDouble(encoded); });
-        break;
-      default:
-        emitBounds.template operator()<luxir::api::ArrArrInt>(
-            [](int64_t value) { return value; });
-        break;
-    }
+    });
     if (missing) result.missing = merged.missing_num;
   }
 
@@ -2137,9 +3037,22 @@ public:
       return (IntFacetRangeReq&)this->getOp();
     }
 
+    IndexReader::FieldSegments wholeColumn() override { return rangeOp().segInfos; }
+
+    bool hasBuckets() { return rangeOp().fences.front() < rangeOp().fences.back(); }
+
+    bool collectsColumnRange(int32_t segnum) override {
+      return !Distinct && hasBuckets() && rangeOp().pointsFacetInfo(segnum) != nullptr;
+    }
+
+    void collectColumnRange(typename Base::Data& data, int32_t segnum,
+                            const PointsReader::ValueRange& range) override {
+      if constexpr (!Distinct) rangeOp().countPoints(data, segnum, *rangeOp().pointsFacetInfo(segnum), &range);
+    }
+
     void collectSegment(
-        typename Base::Data& data, int32_t segnum,
-        DocSet* domain) override {
+        typename Base::Data& data, int32_t segnum, const DomainHandle& base) override {
+      auto* domain = base.get();
       if constexpr (Distinct) {
         auto& range = rangeOp();
         int64_t missing = 0;
@@ -2152,49 +3065,18 @@ public:
         });
         if (range.missing && missing != 0) range.collectGroups(data, segnum, domain,
             [&](auto group, auto, auto missingBucket) {
-              range.forEachMissing(domain, segnum,
+              range.forEachMissing(domain, segnum, range.numberFieldInfo(segnum),
                   [&](int32_t doc) { missingBucket(group(doc)); });
             });
       } else {
-      int64_t start = rangeOp().fences.front();
-      int64_t end = rangeOp().fences.back();
-      auto& segment = rangeOp().reader.segments()[segnum];
-      bool noSubOps = rangeOp().subOps.empty();
-      if (!IntFacetRangeReq::disablePointsRangeFacetForTests
-          && domain == nullptr && segment.liveDocs() == nullptr && noSubOps
-          && start < end) {
-        auto poolGuard = MemPool::threadLocalPoolGuard();
-        if (auto* info = rangeOp().fieldInfo(segnum)) {
-          const auto& segFieldInfo = *info;
-          bool oneDimensionalNumeric = segFieldInfo.type == FieldType::INT
-                                      || segFieldInfo.type == FieldType::FLOAT
-                                      || segFieldInfo.type == FieldType::DOUBLE
-                                      || segFieldInfo.type == FieldType::DATE;
-          if (segFieldInfo.pointsMetaOff != 0 && oneDimensionalNumeric
-              && valuesAreDocuments(segFieldInfo)) {
-            IntColReader column(segment.postingsReader(), segFieldInfo);
-            PointsReader points(segment.postingsReader(), segFieldInfo);
-            if (points.pointCount() != (uint64_t)column.numValues()) {
-              throw std::runtime_error(
-                  "IntFacetRangeReq: points/column value count mismatch");
-            }
-            data.missing_num += segment.maxDoc() - column.docsWithValue();
-            auto residualScratch = poolGuard.pool().make_span<uint32_t>(
-                points.maxPointsPerLeaf());
-            auto rawScratch = poolGuard.pool().make_span<int64_t>(
-                points.maxPointsPerLeaf());
-            uint64_t ordinal = points.ordinalOfFirstAtLeast(
-                start, residualScratch, rawScratch);
-            for (size_t bucket = 0; bucket < rangeOp().bucketCount(); bucket++) {
-              int64_t edge = rangeOp().fences[bucket + 1];
-              uint64_t nextOrdinal = points.ordinalOfFirstAtLeast(
-                  edge, residualScratch, rawScratch);
-              data.counts[bucket] += (int64_t)(nextOrdinal - ordinal);
-              ordinal = nextOrdinal;
-            }
-            skipCount(SkipStats::rangeFacetPointsArms);
-            return;
-          }
+      if (!rangeOp().inlineSubOps.empty()) {
+        collectInline(data, segnum, domain);
+        return;
+      }
+      if (domain == nullptr && hasBuckets()) {
+        if (const auto* info = rangeOp().pointsFacetInfo(segnum)) {
+          rangeOp().countPoints(data, segnum, *info, nullptr);
+          return;
         }
       }
       struct Counter {
@@ -2210,6 +3092,10 @@ public:
           unused(rank);
           if (layout.inRange(val)) counts[layout.zoneBucketOf(val)]++;
         }
+        // A DICT block's values, counted per dictionary value.
+        void valueCount(int64_t val, int64_t count) {
+          if (layout.inRange(val)) counts[layout.zoneBucketOf(val)] += count;
+        }
       } counter{rangeOp().fixedLayout(), data.counts};
       if (rangeOp().facetSegIntZones(domain, segnum, data.missing_num, counter)) {
         return;
@@ -2223,6 +3109,47 @@ public:
             counts[(size_t)bucket]++;
           });
       }
+    }
+
+    // Counts and inline metrics in one walk of the segment's values. Over a
+    // dense single-valued column, a zone inside one bucket counts without a
+    // decode and feeds its docs to the metrics as one run.
+    LUXIR_NOINLINE void collectInline(typename Base::Data& data, int32_t segnum, DocSet* domain) {
+      auto& range = rangeOp();
+      std::span<int64_t> counts(data.counts);
+      this->withInlineSegment(data.inlineData, segnum, domain,
+          [&](InlineData&, InlineFeed& feed) {
+            if (feed.keyed) {
+              struct Visitor {
+                static constexpr bool needsDocs() { return true; }
+                BucketLayout layout;
+                std::span<int64_t> counts;
+                InlineFeed& feed;
+                IntZoneVerdict zone(int64_t min, int64_t max) { return layout.zone(min, max); }
+                void run(const IntZoneRun& run) {
+                  counts[layout.lo] += run.count;
+                  feed.run((int64_t)layout.lo, run);
+                  skipCount(SkipStats::rangeFacetZoneRuns);
+                }
+                LUXIR_INLINE void value(int64_t doc, int64_t val) {
+                  if (!layout.inRange(val)) return;
+                  size_t bucket = layout.zoneBucketOf(val);
+                  counts[bucket]++;
+                  feed.add((int64_t)bucket, (int32_t)doc);
+                }
+              } visitor{range.fixedLayout(), counts, feed};
+              if (range.facetSegIntZones(domain, segnum, data.missing_num, visitor)) return;
+            }
+            range.facetSegIntBuckets(domain, segnum, data.missing_num,
+                [layout = range.fixedLayout()](int64_t value) mutable LUXIR_INLINE
+                    -> std::optional<int64_t> {
+                  if (!layout.inRange(value)) return std::nullopt;
+                  return (int64_t)layout.bucketOf(value);
+                }, [&](int32_t doc, int64_t bucket) LUXIR_INLINE {
+                  counts[(size_t)bucket]++;
+                  feed.add(bucket, doc);
+                });
+          });
     }
 
     void feedBucketDomains(size_t segnum,
@@ -2257,22 +3184,29 @@ public:
 class QueryFacetReq : public FixedBucketFacetReq {
   const ReqQueryFacet& queryFacet;
   std::span<Query*> bucketQueries;
+  Query::PlanningContext& planning;
+  // Bucket children can reuse predicate membership in their planning view.
+  bool bucketChildInPlanningView;
   std::span<Query::Weight*> bucketWeights;
-  bool preparedBuckets;
+  // Empty unless the facet is a bucket child in the planning view.
+  std::span<FilterCache::Use*> bucketUses;
+  bool preparedBuckets = false;
 
 public:
   QueryFacetReq(
-      SearchRequest& req, const ReqQueryFacet& queryFacet,
+      SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqQueryFacet& queryFacet,
       std::string_view facetName, std::span<Query*> bucketQueries,
-      std::span<Query::Weight*> bucketWeights)
+      Query::PlanningContext& planning, bool bucketChild)
     : FixedBucketFacetReq(
-          req, {}, facetName, 0, false, queryFacet.buckets.size(), {}),
-      queryFacet(queryFacet), bucketQueries(bucketQueries),
-      bucketWeights(bucketWeights),
-      preparedBuckets(QueryPrep::anyNeedsPrepare(bucketWeights)) {
+          req, view, {}, facetName, 0, false, queryFacet.buckets.size(), {}),
+      queryFacet(queryFacet), bucketQueries(bucketQueries), planning(planning),
+      bucketChildInPlanningView(bucketChild && &planning.topReader == view.get()) {
     assert(bucketQueries.size() == queryFacet.buckets.size());
-    assert(bucketWeights.size() == queryFacet.buckets.size());
   }
+
+  void declareReads(ReadDeclarer& reads) const override;
+  // Build the bucket context, weights, filter uses and preparation state.
+  void materialize() override;
 
   void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
     if (segmentStateRetained(segment)) return;
@@ -2289,6 +3223,21 @@ public:
 
   FacetBucketProducer bucketProducer() const override {
     return FacetBucketProducer::INDEPENDENT;
+  }
+
+  // Each bucket materializes from its own weight and filter-cache use.
+  // Weights with releasable segment state may share it (one multiterm memo
+  // per query and segment), prepared sources span segments, and a use keeps
+  // per-segment state: buckets sharing one need distinct segments.
+  FacetBucketConcurrency bucketProducerConcurrency() const override {
+    bool shared = preparedBuckets || std::ranges::any_of(bucketWeights, [](const auto* weight) {
+      return weight->hasReleasableSegmentState();
+    });
+    std::vector<const FilterCache::Use*> uses;
+    for (const auto* use : bucketUses) if (use != nullptr) uses.push_back(use);
+    std::ranges::sort(uses);
+    shared = shared || std::ranges::adjacent_find(uses) != uses.end();
+    return shared ? FacetBucketConcurrency::SEGMENTS : FacetBucketConcurrency::ANY;
   }
 
   bool needsCompleteBucketInput() const override {
@@ -2337,24 +3286,35 @@ public:
       queryOp().bucketWeights[bucket]->releaseSegmentState(segment);
     }
 
-    DomainHandle materializeBucket(size_t segnum, size_t bucket, DocSet* domain) {
-      auto& segment = queryOp().reader.segments()[segnum];
-      return DomainHandle(QueryPrep::materialize(
-          bucketSource(bucket), segment, domain,
-          Query::SupplierExecutionMode::ORDINARY,
-          QueryPrep::MaterializeMode::ORDINARY));
+    const QueryPrep::PreparedSource* preparedBucket(size_t bucket) const {
+      return preparedSources.empty() ? nullptr : &preparedSources[bucket];
     }
 
-    void prepareGatheredDomains(oneapi::tbb::task_group* tg) override {
+    DomainVariantPlan::SegmentSources segmentSources(IndexReader::Segment& segment) {
+      auto& op = queryOp();
+      return {*op.view, op.planning, segment, op.req.memoryTracker};
+    }
+
+    DomainHandle materializeBucket(IndexReader::Segment& segment, size_t bucket,
+                                   const DomainHandle& domain) {
+      auto& op = queryOp();
+      if (!op.bucketUses.empty()) {
+        return segmentSources(segment).resolve(
+            *op.bucketWeights[bucket], op.bucketUses[bucket], domain, preparedBucket(bucket));
+      }
+      return DomainHandle(QueryPrep::materialize(bucketSource(bucket), segment, domain.get())).scoped(segment);
+    }
+
+    void prepareGatheredDomains(FanoutScope* tg) override {
       std::vector<DocSet*> domains;
       domains.reserve(this->input.size());
       for (const DomainHandle& domain : this->input) {
         domains.push_back(domain.get());
       }
       Query::Weight::PrepareContext context{
-        *queryOp().req.reader,
+        *queryOp().view,
         std::span<DocSet* const>(domains.data(), domains.size()),
-        tg != nullptr, &queryOp().req};
+        tg, &queryOp().record};
       preparedSources = QueryPrep::prepareSources(
           queryOp().bucketWeights, context);
       assert(preparedSources.size() == queryOp().bucketCount());
@@ -2377,66 +3337,69 @@ public:
           ? weight : nullptr;
     }
 
-    DomainHandle identityDomain(size_t segnum, size_t bucket, DocSet* eligibility) {
+    DomainHandle identityDomain(size_t segnum, size_t bucket, const DomainHandle& eligibility) {
       // A mixed block can memoize predicate rows beside staged rows. The
       // latter are applied by StructuralConstraint::finish, never replayed
       // from this placeholder or from the bucket's original selected window.
       if (bucketSelection(bucket)) return DomainHandle(std::make_unique<ArrDocSet>(
-          std::vector<int32_t>{}));
+          std::vector<int32_t>{})).scoped(queryOp().reader.segments()[segnum]);
       auto& segment = queryOp().reader.segments()[segnum];
       auto release = scope_guard([&]() noexcept { releaseBucketState(segment, bucket); });
-      return DomainHandle(QueryPrep::materialize(
-          *queryOp().bucketWeights[bucket], nullptr, segment, eligibility));
+      auto& op = queryOp();
+      if (!op.bucketUses.empty()) {
+        // The identity is recovered against this eligibility, independently
+        // of the incoming domain used by the bucket's count pass.
+        return segmentSources(segment).resolve(*op.bucketWeights[bucket], op.bucketUses[bucket], eligibility);
+      }
+      return DomainHandle(QueryPrep::materialize(*op.bucketWeights[bucket], nullptr,
+                                                segment, eligibility.get())).scoped(segment);
     }
 
     void collectSegment(
-        typename Base::Data& data, int32_t segnum,
-        DocSet* domain) override {
-      if constexpr (Distinct) {
-        auto& segment = queryOp().reader.segments()[(size_t)segnum];
-        for (size_t bucket = 0; bucket < queryOp().bucketCount(); bucket++) {
-          auto release = scope_guard([&]() noexcept { releaseBucketState(segment, bucket); });
-          DomainHandle matches = materializeBucket((size_t)segnum, bucket, domain);
-          queryOp().collectGroups(data, segnum, matches.get(), [&](auto group, auto add, auto) {
+        typename Base::Data& data, int32_t segnum, const DomainHandle& base) override {
+      auto& op = queryOp();
+      auto& segment = op.reader.segments()[(size_t)segnum];
+      for (size_t bucket = 0; bucket < op.bucketCount(); bucket++) {
+        auto release = scope_guard([&]() noexcept { releaseBucketState(segment, bucket); });
+        if constexpr (Distinct) {
+          DomainHandle matches = materializeBucket(segment, bucket, base);
+          op.collectGroups(data, segnum, matches.get(), [&](auto group, auto add, auto) {
             forEachDomainDoc(matches.get(), segment.maxDoc(), [&](int32_t doc) { add((int64_t)bucket, group(doc)); });
           });
-        }
-      } else {
-      auto& segment = queryOp().reader.segments()[(size_t)segnum];
-      // The count pass never retains matches (result children re-materialize
-      // their selected buckets), so the direct count is eligible whenever the
-      // whole segment is the domain.
-      bool countOnly = domain == nullptr;
-      for (size_t bucket = 0; bucket < queryOp().bucketCount(); bucket++) {
-        auto release = scope_guard([&]() noexcept { releaseBucketState(segment, bucket); });
-        auto guard = MemPool::threadLocalPoolGuard();
-        Query::ScorerSupplier* supplier = nullptr;
-        bool supplierBuilt = false;
-        auto obtainSupplier = [&]() {
-          if (!supplierBuilt) {
-            supplier = bucketSource(bucket).scorerSupplier(guard.pool(), segment);
-            supplierBuilt = true;
-          }
-          return supplier;
-        };
-        if (countOnly && !queryOp().bucketWeights[bucket]->needsPrepare()) {
-          auto* weight = queryOp().bucketWeights[bucket];
-          auto count = QueryPrep::resolveCount(weight->countShortcut(segment, domain),
-              [&](Query::Weight& resolver) {
-                return &resolver == weight ? obtainSupplier()
-                    : resolver.scorerSupplier(guard.pool(), segment);
-              }, Query::COUNT_EXECUTION_LIMIT);
-          if (!count) count = QueryPrep::supplierCount(obtainSupplier());
-          if (count) {
-            data.counts[bucket] += *count;
+        } else {
+          if (!op.bucketUses.empty()) {
+            data.counts[bucket] += segmentSources(segment).count(
+                *op.bucketWeights[bucket], op.bucketUses[bucket], base, preparedBucket(bucket));
             continue;
           }
+
+          auto guard = MemPool::threadLocalPoolGuard();
+          auto* domain = base.get();
+          auto* weight = op.bucketWeights[bucket];
+          Query::ScorerSupplier* supplier = nullptr;
+          bool supplierBuilt = false;
+          auto obtainSupplier = [&]() {
+            if (!supplierBuilt) {
+              supplier = bucketSource(bucket).scorerSupplier(guard.pool(), segment);
+              supplierBuilt = true;
+            }
+            return supplier;
+          };
+          if (domain == nullptr && !weight->needsPrepare()) {
+            auto count = QueryPrep::resolveCount(weight->countShortcut(segment, domain),
+                [&](Query::Weight& resolver) {
+                  return &resolver == weight ? obtainSupplier() : resolver.scorerSupplier(guard.pool(), segment);
+                }, Query::COUNT_EXECUTION_LIMIT);
+            if (!count) count = QueryPrep::supplierCount(obtainSupplier());
+            if (count) {
+              data.counts[bucket] += *count;
+              continue;
+            }
+          }
+          if (auto* scorerSupplier = obtainSupplier()) {
+            data.counts[bucket] += QueryPrep::materialize(scorerSupplier, guard.pool(), segment, domain)->card();
+          }
         }
-        supplier = obtainSupplier();
-        if (supplier == nullptr) continue;
-        DomainHandle matches(QueryPrep::materialize(supplier, guard.pool(), segment, domain));
-        data.counts[bucket] += matches.get()->card();
-      }
       }
     }
 
@@ -2452,8 +3415,7 @@ public:
           auto release = scope_guard([&]() noexcept {
             releaseBucketState(segment, block[i].key);
           });
-          domain = materializeBucket(
-              segnum, block[i].key, this->input[segnum].get());
+          domain = materializeBucket(segment, block[i].key, this->input[segnum]);
         }
         feed(i, std::move(domain));
       }
@@ -2464,7 +3426,7 @@ public:
         FacetBucketFeed feed) override {
       for (size_t i = 0; i < block.size(); i++) {
         if (queryOp().bucketWeights[block[i].key]->matchesAllDocs()) feed(i, eligibility);
-        else feed(i, identityDomain(segnum, block[i].key, eligibility.get()));
+        else feed(i, identityDomain(segnum, block[i].key, eligibility));
       }
     }
 

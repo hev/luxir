@@ -9,7 +9,21 @@ namespace luxir {
 
 void resolveMetricGroupOrder(TopDocsReq& op) {
   auto* plan = arenaCreate<MetricGroupPlan>(op.req.arena);
+  // Group best members keep one comparator slot per group; a string missing
+  // literal needs per-segment ords and a term copy per slot, which this
+  // exhaustive fold does not account for.
+  for (const auto& clause : op.sortPlan.clauses) {
+    if (clause.getKind() == SortClause::COLUMN && clause.getSortField().getMissingString()) {
+      throw RequestError("sort '" + clause.getSortField().getFieldName()
+          + "': a string missing literal is not supported with collapse.sort; use "
+          "\"_first\" or \"_last\"");
+    }
+  }
   for (const auto& clause : op.topDocsProto.collapse->sort) {
+    if (clause.missing.has_value() || clause.mode != api::SortSpec_::SortMode::MODE_UNSET) {
+      throw RequestError("collapse.sort '" + std::string(clause.expr)
+          + "': sort mode and missing apply to document sorts, not metric sorts");
+    }
     auto found = op.groupOps.find(clause.expr);
     if (found == op.groupOps.end() || dynamic_cast<ExprStatsOp*>(found->second) == nullptr) {
       throw RequestError("collapse.sort '" + std::string(clause.expr)
@@ -33,13 +47,11 @@ SearchOp::Calculator* createMetricGroupCalculator(TopDocsReq& op, SearchOp::Calc
   return new TopDocsReq::Calc<false, true>(op, parent, slot, numSlots, structural);
 }
 
-api::Val ExprStatsOp::InlineCalc::finalizedValue(size_t slot) const {
-  api::Val result;
-  if (!valid(slot)) result.kind = google::protobuf::NullValue::NULL_VALUE;
-  else if (resultType == BucketValueType::DOUBLE)
-    result.kind = std::bit_cast<double>(finalizedValues[slot]);
-  else result.kind = std::bit_cast<int64_t>(finalizedValues[slot]);
-  return result;
+BucketScalar ExprStatsOp::InlineCalc::finalizedValue(size_t slot) {
+  auto nature = thisOp().aggregate.root().nature;
+  if (!valid(slot)) return BucketScalar::missing(resultType, nature);
+  if (resultType == BucketValueType::DOUBLE) return BucketScalar::floating(finalizedDoubles[slot], nature);
+  return BucketScalar::integer(finalizedValues[slot], nature);
 }
 
 namespace {
@@ -50,11 +62,12 @@ std::vector<SortClause> memberClauses(const TopDocsReq& op) {
     if (clause.getKind() != SortClause::COLUMN) continue;
     const auto& field = clause.getSortField();
     auto& type = const_cast<FieldType&>(field.getFieldType());
-    if ((type.type() == FieldType::STRING || type.type() == FieldType::ID) && type.indexed()) {
+    if ((FieldType::storage(type.type()) == FieldType::Storage::TERMS) && type.indexed()) {
       // Exhaustive folds retain all groups. Global ords bound each slot's
-      // storage without retaining a copy of every best member's term.
-      clause = SortClause(SortField(field.getFieldName(), type, field.getOrder(),
-          field.getMissingValue(), StringSortMode::GLOBAL));
+      // storage without retaining a copy of every best member's term. A field
+      // held in both string layouts still compares per segment, retaining
+      // copies that Members charges.
+      clause = SortClause(field.withStringSortMode(StringSortMode::GLOBAL));
     }
   }
   return result;
@@ -65,7 +78,7 @@ struct Members {
   RequestMemResource resource;
   FieldSortCollector field;
   std::pmr::vector<std::optional<FieldSortCollector::SortDoc>> heads;
-  std::pmr::vector<StrColComparator*> strings;
+  std::pmr::vector<FieldComparator*> comparators;
   size_t slotStride = 0;
   size_t slotBytes = 0;
   size_t stringBytes = 0;
@@ -74,21 +87,21 @@ struct Members {
 
   explicit Members(TopDocsReq& op)
       : tracker(op.req.memoryTracker), resource(tracker, "best members", "group aggregate state"),
-        field(std::min<int64_t>(op.req.reader->maxDoc(), INT32_MAX), memberClauses(op),
-              op.req.reader.get(), op.requestNeedsScores), heads(&resource), strings(&resource) {
+        field(std::min<int64_t>(op.view->maxDoc(), INT32_MAX), memberClauses(op),
+              op.view.get(), op.requestNeedsScores), heads(&resource), comparators(&resource) {
     for (auto& clause : field.clauses) {
-      if (auto* text = dynamic_cast<StrColComparator*>(clause.comparator.get())) {
-        strings.push_back(text);
-        slotStride += sizeof(std::string) + sizeof(uint8_t); // value and missing flag
-      } else if (clause.comparator) slotStride += sizeof(int64_t);
-      else if (clause.expr) slotStride += sizeof(FieldSortCollector::RuntimeClause::ExprSlot);
+      if (clause.comparator) {
+        // String comparators may retain a copy of each slot's value.
+        slotStride += clause.comparator->slotBytes();
+        comparators.push_back(clause.comparator.get());
+      } else if (clause.expr) slotStride += sizeof(FieldSortCollector::RuntimeClause::ExprSlot);
     }
   }
   ~Members() { if (slotBytes + stringBytes) tracker.release(slotBytes + stringBytes); }
 
   size_t stringStorage(int32_t slot) const {
     size_t bytes = 0;
-    for (const auto* text : strings) bytes += text->retainedSlotBytes(slot);
+    for (const auto* comparator : comparators) bytes += comparator->retainedSlotBytes(slot);
     return bytes;
   }
   void trackStrings(int32_t slot, size_t before) {
@@ -241,7 +254,7 @@ MetricGroupData::~MetricGroupData() = default;
 void MetricGroupData::collect(int32_t segment, Query::Scorer* scorer, DocSet* filter,
     DocSetBuilder* builder, DomainBuildMode mode, DocSet* rawDomain) {
   auto& data = *impl;
-  auto& seg = data.op.req.reader->segments()[(size_t)segment];
+  auto& seg = data.op.view->segments()[(size_t)segment];
   data.members.segment = segment;
   data.members.field.setSegment(seg, &MemPool::threadLocal());
   FieldSortCollector::ExpressionBindings expressions(data.members.field, MemPool::threadLocal(), seg);
@@ -267,23 +280,20 @@ std::span<MetricGroupData::Rank> MetricGroupData::sort() { impl->finish(); retur
 const CollapseKey& MetricGroupData::key(size_t slot) const { return *impl->selected[slot].key; }
 int64_t MetricGroupData::totalHits() const { return impl->hits; }
 int64_t MetricGroupData::totalGroups() const { return (int64_t)impl->table.size(); }
-void MetricGroupData::renderRanks(std::span<const api::ArrVal> ranks, uint64_t flags,
+void MetricGroupData::renderRanks(std::span<const api::ArrVal> ranks, std::span<const Rank> order, uint64_t flags,
                                  std::pmr::memory_resource& mr) const {
-  if (RequestFlags::dateMode(flags) == RequestFlags::DateMode::NATIVE) return;
+  for (const auto& rank : ranks) build::allocArray(const_cast<api::ArrVal&>(rank).v, impl->calcs.size(), mr);
   for (size_t i = 0; i < impl->calcs.size(); i++) {
     auto& metric = (ExprStatsOp&)impl->calcs[i]->getOp();
     metric.withOutput(flags, mr, [&](auto output) {
-      if constexpr (!std::is_same_v<decltype(output), NativeDateOutput>) {
-        for (const auto& rank : ranks) renderDateValue(const_cast<api::Val&>(rank.v[i]), output);
+      for (size_t r = 0; r < ranks.size(); r++) {
+        auto value = static_cast<ExprStatsOp::InlineCalc*>(impl->calcs[i])->finalizedValue(
+            impl->selected[order[r].slot].metricSlot);
+        metric.warnFailure(value, flags);
+        ExprStatsOp::writeOutputValue(const_cast<api::Val&>(ranks[r].v[i]), value, output, mr);
       }
     });
   }
-}
-
-void MetricGroupData::emitRank(api::ArrVal& out, size_t slot, std::pmr::memory_resource& mr) const {
-  auto* values = build::allocArray(out.v, impl->calcs.size(), mr);
-  for (size_t i = 0; i < impl->calcs.size(); i++) values[i] =
-      static_cast<ExprStatsOp::InlineCalc*>(impl->calcs[i])->finalizedValue(impl->selected[slot].metricSlot);
 }
 MetricGroupState::MetricGroupState(TopDocsReq& op, SearchOp::Calculator* parent)
     : merger([&op, parent] { return new MetricGroupData(op, parent); },

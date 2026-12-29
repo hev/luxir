@@ -6,12 +6,14 @@
 #include "luxir/analysis/AsciiScan.h"
 #include "luxir/analysis/KStemmer.h"
 #include "luxir/analysis/NfkcCfData.h"
+#include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/util/log.h"
 
 #include <algorithm>
 #include <array>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -26,24 +28,140 @@
 #include <uni_algo/case.h>
 #include <uni_algo/norm.h>
 #include <uni_algo/ranges_word.h>
+#include <uni_algo/prop.h>
 #include <uni_algo/ranges_conv.h>
+#include <uni_algo/script.h>
 #include <uni_algo/version.h>
 
 // The uni-algo dependency is confined to this translation unit; the rest of the
 // codebase sees only the factory functions declared in Analyzer.h. uni-algo is
-// pinned/vendored (Unicode 15.1.0) - its version is part of the index format.
+// pinned/vendored. Its Unicode data version contributes to analysis fingerprints.
 
 namespace luxir {
+
+namespace {
+
+// The script of a code point in the common blocks that hold only letters (no
+// digits, no marks, no punctuation), without the property tables; UNKNOWN
+// anywhere else. AnalysisTest checks it against the tables for every code point.
+Script letterScript(char32_t cp) {
+  if (cp >= 0x4E00 && cp <= 0x9FFF) return Script::HAN;
+  if (cp >= 0xAC00 && cp <= 0xD7A3) return Script::HANGUL;
+  if (cp >= 0x3041 && cp <= 0x3096) return Script::HIRAGANA;
+  if (cp >= 0x30A1 && cp <= 0x30FA) return Script::KATAKANA;
+  if (cp >= 0x0410 && cp <= 0x044F) return Script::CYRILLIC;
+  if ((cp >= 0x3B1 && cp <= 0x3C9) || (cp >= 0x391 && cp <= 0x3A9 && cp != 0x3A2)) return Script::GREEK;
+  if (cp >= 0xC0 && cp <= 0x24F && cp != 0xD7 && cp != 0xF7) return Script::LATIN;
+  return Script::UNKNOWN;
+}
+
+}  // namespace
+
+Script scriptOf(char32_t cp) {
+  if (cp < 0x80) return ((cp | 0x20) >= 'a' && (cp | 0x20) <= 'z') ? Script::LATIN : Script::COMMON;
+  if (Script s = letterScript(cp); s != Script::UNKNOWN) return s;
+  static constexpr una::locale::script latin("Latn"), han("Hani"), hiragana("Hira"), katakana("Kana"),
+      hangul("Hang"), thai("Thai"), arabic("Arab"), cyrillic("Cyrl"), greek("Grek"), common("Zyyy"),
+      inherited("Zinh");
+  una::locale::script s = una::codepoint::get_script(cp);
+  if (s == latin) return Script::LATIN;
+  if (s == common || s == inherited) return Script::COMMON;
+  if (s == han) return Script::HAN;
+  if (s == hiragana) return Script::HIRAGANA;
+  if (s == katakana) return Script::KATAKANA;
+  if (s == hangul) return Script::HANGUL;
+  if (s == thai) return Script::THAI;
+  if (s == arabic) return Script::ARABIC;
+  if (s == cyrillic) return Script::CYRILLIC;
+  if (s == greek) return Script::GREEK;
+  return Script::OTHER;
+}
+
+const char* scriptName(Script script) {
+  static constexpr const char* names[] = {"unknown", "common", "latin", "han", "hiragana", "katakana",
+                                          "hangul", "thai", "arabic", "cyrillic", "greek", "other"};
+  return names[(size_t) script];
+}
+
+const char* wordClassName(WordClass wordClass) {
+  static constexpr const char* names[] = {"unknown", "alpha", "numeric", "alnum", "other"};
+  return names[(size_t) wordClass];
+}
+
+WordClassification classifyWord(std::string_view word) {
+  bool alpha = false, numeric = false;
+  Script script = Script::COMMON;
+  auto letter = [&](Script s) {
+    alpha = true;
+    if (script == Script::COMMON) script = s;  // the first letter that has a script
+  };
+  // Most words are ASCII or start with an ASCII run; only decode from the first high byte.
+  size_t ascii = 0;
+  for (; ascii < word.size() && (unsigned char) word[ascii] < 0x80; ascii++) {
+    unsigned char c = (unsigned char) word[ascii];
+    if (c >= '0' && c <= '9') {
+      numeric = true;
+    } else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') {
+      letter(Script::LATIN);
+    }
+  }
+  if (ascii < word.size()) {
+    for (char32_t cp : una::views::utf8(word.substr(ascii))) {
+      if (Script s = letterScript(cp); s != Script::UNKNOWN) {
+        letter(s);
+        continue;
+      }
+      una::codepoint::prop p(cp);
+      if (p.General_Category_L()) {
+        letter(scriptOf(cp));
+      } else if (p.Numeric()) {
+        numeric = true;
+      }
+      // anything else (marks, symbols, '_') is neither, whatever its script
+    }
+  }
+  WordClass wordClass = alpha ? (numeric ? WordClass::ALNUM : WordClass::ALPHA)
+                              : (numeric ? WordClass::NUMERIC : WordClass::OTHER);
+  return {wordClass, script};
+}
+
+void Token::classify() {
+  WordClassification c = classifyWord(inputText());
+  knownClass = c.wordClass;
+  knownScript = c.script;
+}
 
 namespace {
 
 static_assert(UNI_ALGO_UNICODE_VERSION == nfkc_cf_data::unicodeVersion,
               "Regenerate NFKC_CF tables when upgrading uni-algo's Unicode data");
 
+// Apply after word breaking: U+2018 and U+2019 are MidNumLet, so a word span
+// contains them only where they join letters or digits under UAX#29.
+std::string_view normalizeWordApostrophes(std::string_view word, std::string& buf) {
+  size_t copied = 0;
+  for (size_t i = word.find('\xe2'); i != word.npos && word.size() - i >= 3; i = word.find('\xe2', i + 1)) {
+    auto mark = word.substr(i, 3);
+    if (mark != "\u2018" && mark != "\u2019") continue;
+    if (copied == 0) buf.clear();
+    buf.append(word.substr(copied, i - copied));
+    buf.push_back('\'');
+    copied = i + 3;
+  }
+  if (copied == 0) return word;
+  buf.append(word.substr(copied));
+  return buf;
+}
+
+void normalizeWordApostrophes(std::string& term) {
+  std::string buf;
+  if (normalizeWordApostrophes(term, buf).data() != term.data()) term = std::move(buf);
+}
+
 // UAX#29 word-boundary tokenizer straight over uni-algo, codepoint by
 // codepoint. Emits word-like segments only (letters, numbers, ideographs, ...);
 // punctuation and whitespace runs are dropped, like Lucene's StandardTokenizer.
-// Each token is a string_view into the source (no copy). Chains use the
+// Tokens borrow the source unless an apostrophe is rewritten. Chains use the
 // region-dispatching StandardTokenizer below; this is the conformance oracle
 // its fast paths are tested against.
 class ReferenceWordTokenizer : public Tokenizer {
@@ -51,6 +169,7 @@ class ReferenceWordTokenizer : public Tokenizer {
   using Iter = decltype(std::declval<View&>().begin());
   std::optional<View> view;  // word_only view over the current value
   Iter it{};                 // cursor into `view`
+  std::string apostropheBuf;
 
 public:
   // setValue (run by the chain before reset) has populated start_/end_.
@@ -63,11 +182,13 @@ public:
     token.clear();
     if (!view || it == view->end()) return false;
     std::string_view w = *it;  // word_only yields a view into the source value
-    token.text = w;
+    token.text = normalizeWordApostrophes(w, apostropheBuf);
     token.setOffset((int) (w.data() - base_), (int) (w.data() + w.size() - base_));
     ++it;
     return true;
   }
+
+  void normalizeTerm(std::string& term) override { normalizeWordApostrophes(term); }
 };
 
 // Conservative NFC + stream-safe quick check. Counts use NFKD, as required
@@ -172,7 +293,8 @@ std::string_view applyNfkcCf(std::string_view in, std::string& buf) {
 // A run with no letter or digit (a bare "_") is not a word: word_only filters
 // segments by their max word-break property and ExtendNumLet < Numeric.
 enum AsciiWb : unsigned char {
-  WB_BRK = 0, WB_LET, WB_NUM, WB_ENL, WB_MID_LET, WB_MID_NUM, WB_MID_BOTH
+  // Bit flags, so a word's kinds are the OR of its bytes' classes.
+  WB_BRK = 0, WB_LET = 1, WB_NUM = 2, WB_ENL = 4, WB_MID_LET = 8, WB_MID_NUM = 16, WB_MID_BOTH = 32
 };
 
 struct AsciiWbTable {
@@ -193,7 +315,12 @@ struct AsciiWbTable {
 };
 constexpr AsciiWbTable wbTable;
 
-inline bool isWbWord(unsigned char cls) { return cls >= WB_LET && cls <= WB_ENL; }
+static_assert(offsetof(Token, knownScript) == offsetof(Token, knownClass) + 1);
+constexpr uint16_t asciiClass(WordClass wordClass, Script script) {
+  return (uint16_t) ((unsigned) wordClass | ((unsigned) script << 8));
+}
+
+inline bool isWbWord(unsigned char cls) { return (unsigned) (cls - 1) < 4u; }  // LET, NUM or ENL
 
 inline bool isAscii(std::string_view s) {
   return ascii::findNonAscii(s.data(), s.size()) == s.size();
@@ -228,10 +355,10 @@ inline bool isAsciiWs(unsigned char c) {
 // is one pure-ASCII region (usually many words) for the byte-class DFA above,
 // with no per-token fold work at all (already lowercased, NFKC is a no-op on
 // ASCII), and the region holding the high byte, up to the next safe split
-// after it, goes through uni-algo word_only + per-token NFKC_CF (+ fold), the
-// fully conformant path.
+// after it, goes through uni-algo word_only, apostrophe normalization and any
+// fused filters.
 //
-// Tokens point into the value or `lowered` (or the case / fold scratch
+// Tokens point into the value or `lowered` (or the apostrophe / case / fold scratch
 // buffers): the producer's private reusable buffers, per the borrow contract.
 class StandardTokenizer : public Tokenizer {
   using View = decltype(una::views::word_only::utf8(std::declval<std::string_view>()));
@@ -245,6 +372,7 @@ class StandardTokenizer : public Tokenizer {
   const char* dfaEnd = nullptr;
   std::optional<View> view;      // active non-ASCII region: word_only over it
   Iter it{};
+  std::string apostropheBuf;      // apostrophe normalization scratch for the current token
   std::string buf;               // case-filter scratch for the current token
   std::string foldBuf;           // accent-fold scratch for the current token
   const WordFold fold;
@@ -271,9 +399,10 @@ public:
     view.reset();
   }
 
-  // The fused filter half applies to a bare term; the segmentation half does
-  // not (see TokenStream::normalizeTerm).
+  // A bare term also gets the character rewrite and any fused filters. A
+  // prefix can end in an apostrophe that is internal to the full word.
   void normalizeTerm(std::string& term) override {
+    normalizeWordApostrophes(term);
     if (fold == WordFold::NONE) return;
     std::string scratch;
     std::string_view folded = fold == WordFold::LOWERCASE ? applyLowercase(term, scratch)
@@ -282,7 +411,9 @@ public:
     if (fold == WordFold::NFKC_CF_ACCENTS && !isAscii(term)) term = una::norm::to_unaccent_utf8(term);
   }
 
-  bool incrementToken() override {
+  // Aligned because the inlined ASCII DFA loop below is sensitive to where the
+  // linker puts it: an unlucky offset cost ~10% on the ASCII benchmarks.
+  [[gnu::aligned(64)]] bool incrementToken() override {
     token.clear();
     for (;;) {
       // Drain the active region first. The ASCII DFA is the hot path and stays
@@ -302,13 +433,16 @@ private:
   // released) when it is exhausted.
   [[gnu::noinline]] bool viewNext() {
     while (it != view->end()) {
-      // Capture the source span before the case filter repoints token.text
-      // at `buf`. `lowered` is a length-preserving ASCII-lowercased copy, so
-      // byte offsets into it equal byte offsets into the original value.
+      // Capture the source span before the spelling or case rewrite.
+      // `lowered` is a length-preserving ASCII-lowercased copy, so offsets
+      // into it index the original value in Token::inputText(). The class stays
+      // unknown: classifying here would be a second pass over every word, and
+      // Token::wordClass() does it only for a filter that asks.
       std::string_view w = *it;
       token.setOffset((int) (w.data() - textBase),
                       (int) (w.data() + w.size() - textBase));
       ++it;
+      w = normalizeWordApostrophes(w, apostropheBuf);
       if (fold == WordFold::NONE) {
         token.text = w;
         return true;
@@ -386,11 +520,11 @@ private:
         return false;
       }
       const char* w = s;
-      bool sawLetNum = false;
+      unsigned kinds = 0;  // WB_LET / WB_NUM set when the word has a letter / digit (WB_ENL too for '_')
       for (;;) {
         unsigned char k;
         while (s < e && isWbWord(k = wbTable.cls[(unsigned char) *s])) {
-          sawLetNum |= (k <= WB_NUM);  // LET or NUM
+          kinds |= k;
           s++;
         }
         // a mid char continues the word iff bracketed by kind-matched word
@@ -411,9 +545,16 @@ private:
         }
         break;
       }
-      if (sawLetNum) {
+      if (kinds & (WB_LET | WB_NUM)) {
         token.text = std::string_view(w, (size_t) (s - w));
         token.setOffset((int) (w - textBase), (int) (s - textBase));
+        // The scan already knows the class, so store it, after setOffset (which
+        // resets it). ASCII letters are Latin; a digits-only word has no script.
+        // Class and script in one 16-bit store (adjacent, little-endian: see Token).
+        static constexpr uint16_t classes[4] = {0, asciiClass(WordClass::ALPHA, Script::LATIN),
+                                                asciiClass(WordClass::NUMERIC, Script::COMMON),
+                                                asciiClass(WordClass::ALNUM, Script::LATIN)};
+        std::memcpy(&token.knownClass, &classes[kinds & 3], sizeof(uint16_t));
         dfaCur = s;
         return true;
       }
@@ -577,8 +718,9 @@ std::unique_ptr<CharFilter> makeNfkcCfCharFilter() {
 }
 
 TokenChain::TokenChain(Tokenizer& head, std::unique_ptr<TokenStream> tail, bool stateful,
-                       std::vector<CharStage> cleanups)
-    : charStages(std::move(cleanups)), head(head), tail(std::move(tail)), stateful(stateful) {}
+                       std::vector<CharStage> cleanups, bool tokenLocal)
+    : charStages(std::move(cleanups)), head(head), tail(std::move(tail)), stateful(stateful),
+      tokenLocal(tokenLocal) {}
 
 void TokenChain::setFilteredValue(std::string_view value) {
   if (value.size() > (size_t) std::numeric_limits<int>::max())
@@ -599,6 +741,17 @@ int TokenChain::sourceOffset(int offset, bool isEnd) {
   for (auto it = charStages.rbegin(); it != charStages.rend(); ++it)
     offset = it->filter->correctOffset(offset, isEnd);
   return offset;
+}
+
+int TokenChain::tokenStartBefore(size_t offset) {
+  head.reset();
+  int start = -1;
+  while (head.incrementToken()) {
+    int next = getToken().startOffset;
+    if ((size_t)sourceOffset(next, false) >= offset) break;
+    start = next;
+  }
+  return start;
 }
 
 // ---------------------------------------------------------------------------
@@ -655,7 +808,9 @@ std::unique_ptr<TokenFilterFactory> kstemFilter(const api::AnalyzerComponent& de
   };
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
+  factory->version = "1";  // Includes the KStem word list.
   factory->normalizing = false;
+  factory->tokenLocal = true;
   for (const auto& [key, value] : def.params) {
     if (key != "possessive") {
       throw std::invalid_argument("filter 'kstem': unknown parameter '" + std::string(key) +
@@ -683,20 +838,22 @@ void requireNoParams(const api::AnalyzerComponent& def, std::string_view kind) {
 // forwards to the plain constructor function Make.  Stateful marks a stage
 // that buffers across tokens (see TokenStreamFactory::stateful).
 template <std::unique_ptr<Tokenizer> (*Make)(), bool Stateful = false>
-std::unique_ptr<const TokenizerFactory> plainTokenizer(const api::AnalyzerComponent& def) {
+std::unique_ptr<const TokenizerFactory> plainTokenizer(const api::AnalyzerComponent& def, std::string version) {
   requireNoParams(def, "tokenizer");
   struct Factory : TokenizerFactory {
     std::unique_ptr<Tokenizer> create() const override { return Make(); }
   };
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
+  factory->version = std::move(version);
   factory->stateful = Stateful;
+  factory->tokenLocal = true;
   return factory;
 }
 
 template <std::unique_ptr<TokenStream> (*Make)(std::unique_ptr<TokenStream>),
           bool Normalizing = true, bool Stateful = false>
-std::unique_ptr<TokenFilterFactory> plainFilter(const api::AnalyzerComponent& def) {
+std::unique_ptr<TokenFilterFactory> plainFilter(const api::AnalyzerComponent& def, std::string version) {
   requireNoParams(def, "filter");
   struct Factory : TokenFilterFactory {
     std::unique_ptr<TokenStream> create(std::unique_ptr<TokenStream> source) const override {
@@ -705,8 +862,10 @@ std::unique_ptr<TokenFilterFactory> plainFilter(const api::AnalyzerComponent& de
   };
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
+  factory->version = std::move(version);
   factory->stateful = Stateful;
   factory->normalizing = Normalizing;
+  factory->tokenLocal = true;
   return factory;
 }
 
@@ -730,7 +889,7 @@ public:
   bool incrementToken() override {
     int skipped = 0;
     while (source().incrementToken()) {
-      if (!words->contains(token.text)) {
+      if (!words->contains(token.text) || token.startOffset == token.keepStopAt) {
         token.positionIncrement += skipped;
         return true;
       }
@@ -777,7 +936,9 @@ std::unique_ptr<TokenFilterFactory> stopFilter(const api::AnalyzerComponent& def
   };
   auto factory = std::make_unique<Factory>();
   factory->name = def.name;
+  factory->version = "1";
   factory->stateful = true;
+  factory->tokenLocal = true;
   auto add = [&](std::string_view word) {
     factory->authored.emplace_back(word);
   };
@@ -803,15 +964,29 @@ std::unique_ptr<TokenFilterFactory> stopFilter(const api::AnalyzerComponent& def
 
 }  // namespace
 
+std::string AnalysisRegistry::unicodeAnalysisVersion(std::string_view version) {
+  return fmt::format("{}/{}", version, UNI_ALGO_UNICODE_VERSION);
+}
+
 void AnalysisRegistry::registerBuiltins() {
-  // unicode_word is stateful: it carries a segmentation cursor and rebuilds it in reset().
-  addTokenizer("whitespace", plainTokenizer<makeWhitespaceTokenizer>);
-  addTokenizer("keyword", plainTokenizer<makeKeywordTokenizer>);
-  addTokenizer("unicode_word", plainTokenizer<makeUnicodeWordTokenizer, true>);
-  addFilter("lowercase", plainFilter<makeLowercaseFilter>);
-  addFilter("nfkc_cf", plainFilter<makeNfkcCasefoldFilter>);
-  addFilter("fold", plainFilter<makeAccentFoldFilter>);
-  addFilter("english_possessive", plainFilter<makeEnglishPossessiveFilter, false>);
+  addTokenizer("whitespace", [](const auto& def) { return plainTokenizer<makeWhitespaceTokenizer>(def, "1"); });
+  addTokenizer("keyword", [](const auto& def) { return plainTokenizer<makeKeywordTokenizer>(def, "1"); });
+  // unicode_word carries a segmentation cursor and rebuilds it in reset().
+  addTokenizer("unicode_word", [](const auto& def) {
+    return plainTokenizer<makeUnicodeWordTokenizer, true>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("lowercase", [](const auto& def) {
+    return plainFilter<makeLowercaseFilter>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("nfkc_cf", [](const auto& def) {
+    return plainFilter<makeNfkcCasefoldFilter>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("fold", [](const auto& def) {
+    return plainFilter<makeAccentFoldFilter>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("english_possessive", [](const auto& def) {
+    return plainFilter<makeEnglishPossessiveFilter, false>(def, "1");
+  });
   addFilter("kstem", kstemFilter);
   addFilter("stop", stopFilter);
   registerBuiltinCharFilters();
@@ -832,6 +1007,12 @@ void AnalysisRegistry::registerBuiltins() {
   std::array<api::AnalyzerComponent, 3> englishFilters{nfkc, fold, kstem};
   english.filters = englishFilters;
   addAnalyzer("english", english);
+  api::AnalyzerDef whitespace;
+  whitespace.tokenizer.emplace().name = "whitespace";
+  addAnalyzer("whitespace", whitespace);
+  api::AnalyzerDef keyword;
+  keyword.tokenizer.emplace().name = "keyword";
+  addAnalyzer("keyword", keyword);
 }
 
 std::unique_ptr<const TokenizerFactory> makeTokenizerFactory(const api::AnalyzerComponent& def) {
@@ -859,16 +1040,11 @@ std::shared_ptr<const Analyzer> Analyzer::compile(const api::AnalyzerDef& author
       throw std::invalid_argument("analyzer '" + std::string(authored.name) +
                                   "' is a named analyzer; it takes no tokenizer or filters");
     }
-    const api::AnalyzerDef* preset = registry.findAnalyzer(authored.name);
-    if (!preset) {
-      std::string valid;
-      for (const auto& name : registry.analyzerNames()) {
-        if (!valid.empty()) valid += ", ";
-        valid += name;
-      }
-      throw std::invalid_argument("unknown analyzer '" + std::string(authored.name) + "'; valid analyzers: " +
-                                  (valid.empty() ? "none" : valid));
+    if (authored.char_filters.empty()) {
+      if (const auto& compiled = registry.compiledAnalyzer(authored.name)) return compiled;
     }
+    const api::AnalyzerDef* preset = registry.findAnalyzer(authored.name);
+    if (!preset) throw std::invalid_argument(registry.unknownAnalyzerMessage(authored.name));
     // char_filters next to a name replace the preset's, as they do when a
     // field sets only char_filters under an inherited analyzer.
     def = *preset;
@@ -906,20 +1082,74 @@ std::shared_ptr<const Analyzer> Analyzer::compile(const api::AnalyzerDef& author
   if (def.char_filters.empty()) value["char_filters"] = glz::generic_sorted_u64::array_t{};
   if (glz::write_json(value, json)) throw std::runtime_error("Cannot serialize canonical analyzer");
   return std::shared_ptr<const Analyzer>(new Analyzer(std::move(tokenizer), std::move(filters), std::move(cleanups),
-                                                      std::move(json), std::move(presetName)));
+                                                      std::move(json), std::move(presetName), effective));
+}
+
+static uint64_t fingerprintComponents(const Analyzer& analyzer, const api::AnalyzerDef& def) {
+  std::string bytes;
+  auto append = [&](std::string_view part) {
+    fmt::format_to(std::back_inserter(bytes), "{}:{}", part.size(), part);
+  };
+  auto size = [&](size_t count) { fmt::format_to(std::back_inserter(bytes), "{}:", count); };
+  std::vector<std::byte> wire;
+  // JSON loses distinctions such as bytes versus strings. Sort parameter maps
+  // recursively and use the typed wire encoding for the other values.
+  auto parameter = [&](this const auto& self, const api::Val& val) -> void {
+    bytes.push_back((char)val.kind.index());
+    if (auto* object = std::get_if<api::Map>(&val.kind)) {
+      std::vector entries(object->fields.begin(), object->fields.end());
+      std::ranges::sort(entries, {}, [](const auto& entry) { return entry.first; });
+      size(entries.size());
+      for (const auto& [key, value] : entries) {
+        append(key);
+        self(*value);
+      }
+    } else if (auto* array = std::get_if<api::ArrVal>(&val.kind)) {
+      size(array->v.size());
+      for (const auto& item : array->v) self(item);
+    } else {
+      if (!api::encode(val, wire)) throw std::runtime_error("Cannot serialize analysis parameter");
+      size(wire.size());
+      if (!wire.empty()) bytes.append((const char*)wire.data(), wire.size());
+    }
+  };
+  auto component = [&](const api::AnalyzerComponent& c, const auto& factory) {
+    if (factory.version.empty()) return false;
+    append(c.name);
+    append(factory.version);
+    parameter(api::Val{api::Map{c.params}});
+    return true;
+  };
+  if (!component(*def.tokenizer, *analyzer.tokenizer)) return 0;
+  size(def.char_filters.size());
+  for (size_t i = 0; i < def.char_filters.size(); ++i)
+    if (!component(def.char_filters[i], *analyzer.charFilters[i])) return 0;
+  size(def.filters.size());
+  for (size_t i = 0; i < def.filters.size(); ++i)
+    if (!component(def.filters[i], *analyzer.filters[i])) return 0;
+  return std::max(uint64_t{1}, XXH3_64bits(bytes.data(), bytes.size()));
 }
 
 Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
                    std::vector<std::unique_ptr<const TokenFilterFactory>> fs,
                    std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
-                   std::string presetName)
+                   std::string presetName, const api::AnalyzerDef& def)
     : canonical(std::move(canonical)), tokenizer(std::move(tok)),
       filters(std::move(fs)), charFilters(std::move(cs)), presetName(std::move(presetName)),
       fusedHead(tokenizer->name == "unicode_word" && !filters.empty() && filters[0]->name == "nfkc_cf"),
       fusedFold(fusedHead && filters.size() > 1 && filters[1]->name == "fold"),
       fusedLowercase(tokenizer->name == "unicode_word" && !filters.empty() && filters[0]->name == "lowercase"),
       stateful(tokenizer->stateful ||
-               std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })) {}
+               std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })),
+      tokenLocal(charFilters.empty() && tokenizer->tokenLocal &&
+                 std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })),
+      componentFingerprint(fingerprintComponents(*this, def)) {}
+
+uint64_t Analyzer::fingerprint(TermPolicy longTerms) const {
+  if (!componentFingerprint) return 0;
+  const uint8_t walk[] = {TextTokenWalk::VERSION, (uint8_t)longTerms};
+  return std::max(uint64_t{1}, XXH3_64bits_withSeed(walk, sizeof(walk), componentFingerprint));
+}
 
 std::unique_ptr<TokenChain> Analyzer::createChain() const {
   std::unique_ptr<Tokenizer> head =
@@ -933,7 +1163,7 @@ std::unique_ptr<TokenChain> Analyzer::createChain() const {
   }
   std::vector<TokenChain::CharStage> cleanups;
   for (const auto& factory : charFilters) cleanups.push_back({factory->create(), factory->normalizing});
-  return std::make_unique<TokenChain>(headRef, std::move(tail), stateful, std::move(cleanups));
+  return std::make_unique<TokenChain>(headRef, std::move(tail), stateful, std::move(cleanups), tokenLocal);
 }
 
 }  // namespace luxir

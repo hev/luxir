@@ -167,21 +167,21 @@ on explicitly named fields.
 ## IDs and replacement
 
 `id` is the reserved unique-ID field. String and numeric values are accepted;
-numeric IDs use their canonical string rendering, so `123` and `"123"` are
-the same ID.
+numeric IDs are stored and returned as their canonical string, so `123` and
+`"123"` are the same ID.
 
-With the default `allow_dups: false`, another document with the same ID
-replaces the old document. Replacement is whole-document replacement: fields
-omitted by the new version disappear. For faster indexing when incoming IDs
-are known to be new and unique, see
-[`allow_dups`](indexing.md#ids-overwrites-and-deletes).
+Another document with the same ID replaces the old document. Replacement is
+whole-document replacement: fields omitted by the new version disappear.
 
-An ID is not required. A document with an absent or null ID can be searched,
-but it cannot be overwritten or deleted by ID and has no useful external
-identity.
+Whether a document may lack an ID is the collection's
+[`id_mode`](schema.md#document-ids): by default it is indexed without one
+(searchable, but not fetchable, replaceable or deletable by ID); `generate`
+assigns a unique ID, and `require` rejects the document. See
+[IDs, overwrites, and deletes](indexing.md#ids-overwrites-and-deletes) for
+generated IDs and for getting and deleting documents by ID.
 
 `_version_` is the update version of the request that indexed the document,
-including `allow_dups` and documents without an ID. It is assigned by the engine
+including documents without an ID. It is assigned by the engine
 and is retrieval-only: name it explicitly in the returned fields (`fl`) to read
 it. Sorting, filtering, faceting, functions, collapse and value statistics on
 `_version_` are not supported. Default and wildcard projections exclude it.
@@ -207,7 +207,7 @@ A multi-geo field uses an array of points in any
 point. A multi-vector field
 uses an array of number arrays; a bare number array is also accepted as a
 one-vector list. Enable a [multi-valued mode](schema.md#multi-valued-modes);
-the `_ss`, `_is`, `_fs`, `_ds`, `_dts`, `_ps`, and `_vs` suffixes already do.
+the `_ss`, `_is`, `_fs`, `_ds`, `_dts`, `_lds`, `_ps`, and `_vs` suffixes already do.
 
 ## What is returned
 
@@ -237,6 +237,10 @@ a field at ingest can be used to match or bound that field later.
 - Integer fields accept JSON integers, integral floating-point numbers, and
   strings that parse to an integer within the signed 64-bit range.
 - Float and double fields accept JSON numbers and numeric strings.
+- Decimal fields accept numbers and numeric strings, rounding half away from zero
+  to their declared scale; see [Decimals](schema.md#decimals).
+- Boolean fields accept JSON `true`/`false` or the strings `"true"`/`"false"`.
+  Numbers, including 0 and 1, are rejected.
 - Date fields accept epoch milliseconds, ISO-8601 strings, partial dates, and
   date math. Update messages interpret offset-less date text in UTC; search
   requests may supply a query time zone. See [Dates](dates.md).
@@ -272,17 +276,98 @@ Column retrieval follows each representation's
 [multi-valued mode](schema.md#multi-valued-modes). Stored-source retrieval
 keeps source order and repeats independently of that mode.
 
-### Multi-valued text and phrases
+### Keeping documents as submitted (`_source_`)
 
-A multi-valued text field analyzes each input value separately and inserts a
-position gap of `100` between values, so a phrase does not cross values
-unless its slop reaches that gap.
+Typed fields normalize what they index, so a collection cannot always give back
+what was sent. Declare the `_source_` stored resource to keep each document
+exactly as it was submitted (key order, duplicate keys, number spelling; only
+whitespace outside strings is dropped):
+
+```
+POST /collections/_create
+{"name": "articles", "schema": {"stored_resources": {"_source_": {}}}}
+```
+
+It is off by default and experimental. `--indexing.source-default` declares it
+in every new collection whose schema does not (`"_source_": {"enabled": false}`
+opts a collection out); the entry is stored in the collection's schema, so
+changing the flag never alters an existing collection. Enabling it applies to
+documents indexed afterwards. **Disabling it (`"enabled": false`) deletes the
+sources already stored as merges run, and enabling it again does not bring them
+back.** The settings are listed under
+[Schema](schema.md#the-_source_-resource-experimental).
+
+Request `"fields": ["_source_"]` to get a document back as raw JSON. The
+`_source` alias also works. The response uses the spelling requested; if both
+are listed, the first wins. Select the field explicitly. Column output shows
+`null` for a hit whose source is missing. Row output omits the key.
+
+Use `?format=docs&source=true` with either field spelling for NDJSON export.
+The export emits each hit's stored body and fails if any hit has no readable
+source. Bodies that NDJSON ingestion would interpret as controls are wrapped in
+an inline `_update_` document list.
+
+```
+POST /collections/articles/_search?format=docs&source=true
+{"query": {"all": true}, "fields": ["_source_"], "limit": -1}
+```
+
+Export returns captured bodies. To recreate the index, restore the schema and
+apply the original ingest options where needed. For example, a field mapping
+may be needed to reindex the original names. Filtered paths are unavailable
+from the export. A document whose ID the engine generated (`id_mode`
+`generate`) is exported as submitted, without an `id`, so re-ingesting the
+export assigns new IDs.
+
+#### Keeping only part of the source
+
+`_source_.includes` keeps only the listed paths of each document's source;
+`_source_.excludes` keeps everything but them. Set at most one. The document is
+still indexed in full: only the stored copy loses the paths. A narrowed record
+is marked as filtered in the source file, so a tool reading it can tell that it
+is not the whole document.
+
+```
+POST /collections/_create
+{"name": "users", "schema": {"stored_resources": {"_source_": {"excludes": ["password_s", "profile.ssn_s"]}}}}
+```
+
+A path joins object keys with `.` (`profile.ssn_s`) and names the keys as
+submitted, before `field_map`. Arrays add no step: `items.price_d` reaches the
+objects inside `items`. `*` matches any run of characters, dots included
+(`*_secret`, `profile.*`). A matching path keeps (includes) or drops (excludes)
+its whole value; with includes, an object or array left with nothing is dropped
+too.
+
+One update request can override the collection's lists for its own documents,
+in the body (`"source_includes": [...]` or `"source_excludes": [...]`) or the
+URL (`?source_includes=id,title_t`, comma separated, repeatable), or an NDJSON
+`_update_` group (which wins over the URL). Setting either replaces both of the collection's
+lists. A collection that does not store sources ignores them.
+
+#### Stored fields and the source
+
+Stored fields keep their physical copies by default. Set `"stored_copy": false`
+on an inline [stored resource](schema.md#stored-resources) or on a stored
+root TEXT or STRING field to read its value from the document source when it
+can supply the original value. The field's explicit or inherited setting
+takes precedence over the resource default. Documents indexed with
+`field_map` or a source filter keep their physical copies.
+
+The same field selector works either way. `"stored": false` still disables
+stored-field retrieval, and the field can still be present in the original
+document. When a merge drops source after capture is disabled, it writes any
+source-backed values into stored fields first.
+
 
 ## Limits
 
-- Nested objects and nested documents are not a field type. Model
-  relationships with IDs or flatten the fields in the producer.
-- Geo columns participate in queries but are not yet decoded by document
-  projection; see [Geo search](geo-search.md#current-limits).
+- An object value needs a [`nested`](nested.md) path or a
+  [`flattened`](schema.md#flattened-objects) field, which indexes its leaves
+  as strings under their key paths. Any other field rejects an object.
 - Binary is reserved in the wire/schema enum but is not a usable engine field
   type in the current release.
+
+IP fields accept address strings and return canonical text. IPv4 and its
+v4-mapped IPv6 spelling are equal; CIDR is a match-query literal, not an
+ingest value. See [IP addresses](schema.md#ip-addresses).

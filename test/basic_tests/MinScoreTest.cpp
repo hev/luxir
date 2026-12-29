@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <bit>
+#include <cmath>
 #include <format>
 #include <limits>
 #include <type_traits>
@@ -111,6 +112,37 @@ protected:
     b.set(col);
   }
 };
+
+TEST(MinScoreFloorTest, firstChildThatReachesTheFloor) {
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float max = std::numeric_limits<float>::max();
+  const float step = std::numeric_limits<float>::denorm_min();
+  SplitMix64 rng(17);
+  std::vector<float> floors{0.0f, max, std::nextafter(max, 0.0f), inf};
+  for (int k = 1; k <= 64; k++) floors.push_back((float)k * step);
+  for (int i = 0; i < 4000; i++) {
+    floors.push_back(std::ldexp(1.0f + (float)(rng() % 4096) / 4096.0f, (int)(rng() % 270) - 150));
+  }
+  for (double multiplier : {0.1, 0.3, 0.5, 0.75, 0.99999994, 1.0, 2.5,
+                            1e-20, 1e-40, 1e20, (double)step, (double)max}) {
+    auto scale = [&](float child) { return (float)((double)child * multiplier); };
+    for (float magnitude : floors) {
+      for (float floor : {magnitude, -magnitude}) {
+        float child = Query::unscaleScoreFloor(floor, multiplier);
+        ASSERT_GE(scale(child), floor) << "multiplier " << multiplier << " child floor " << child;
+        if (child != -inf) {
+          ASSERT_LT(scale(std::nextafter(child, -inf)), floor)
+              << "multiplier " << multiplier << " child floor " << child;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(-5.0f, MinScoreQuery::childFloor(-inf, -5.0f, 2.0f, true));
+  EXPECT_EQ(Query::unscaleScoreFloor(inf, 2.0), MinScoreQuery::childFloor(inf, -5.0f, 2.0f, true));
+  for (double invalid : {-1.0, 0.0, std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_EQ(-inf, Query::unscaleScoreFloor(1.0f, invalid));
+  }
+}
 
 TEST_F(MinScoreTest, topDocsExcludesHitsCountsAndFacets) {
   CollectionHelper h;
@@ -308,7 +340,7 @@ TEST_F(MinScoreTest, jsonShorthandAndFusionSource) {
   EXPECT_EQ(2, fused->getMatchCount());
 }
 
-// Elasticsearch-style shorthand bodies as a gateway sends them: a match query
+// Elasticsearch-style shorthand bodies as a client sends them: a match query
 // with a top-level min_score, as a float or an integer, beside ops.
 TEST_F(MinScoreTest, jsonShorthandMatchQueryWithOps) {
   CollectionHelper h;

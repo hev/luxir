@@ -220,6 +220,23 @@ TEST_F(BooleanQueryDedupTest, optionalDuplicateScoresExactlyLikeBoostTwo) {
   }
 }
 
+// The sum of two boosts can be more than a float holds. They are one clause then too.
+TEST_F(BooleanQueryDedupTest, hugeBoostsAddUpToTheLargestFloat) {
+  TestIndex testIndex;
+  const std::string_view bodies[] = {"a", "a b", "b", "a a c"};
+  buildBodyIndex(testIndex, bodies);
+  std::vector<Hit> hits[2];
+  for (bool huge : {false, true}) {
+    TermQuery once("body_w", "a", huge ? 3e38f : 1.0f), again("body_w", "a", huge ? 3e38f : 1.0f);
+    TermQuery b("body_w", "b"), c("body_w", "c");
+    std::vector<Query*> clauses = {&once, &again, &b, &c};
+    BooleanQuery query({}, clauses, {}, {}, 2);
+    hits[huge] = collectHits(*testIndex.reader, query);
+  }
+  ASSERT_EQ(2, hits[0].size());
+  assertSameDocs(hits[0], hits[1]);
+}
+
 TEST_F(BooleanQueryDedupTest, optionalTripleDuplicateScoresLikeBoostThreeWithinEpsilon) {
   TestIndex testIndex;
   const std::string_view bodies[] = {"a", "a b", "b", "a a"};
@@ -619,13 +636,12 @@ TEST_F(BooleanQueryDedupTest, scoringAndMembershipDedupStayDistinct) {
   Query::Context scoringContext(scoringPool, *testIndex.reader);
   EXPECT_EQ(2u, scoring.compiledPlanForTest(scoringContext).optional.size());
 
-  // Membership roles dedup by the same equality: differing constants stay
-  // apart, equal wrappers drop.
+  // Membership ignores constant scores, so both wrappers share one predicate.
   Query* filterClauses[] = {&score2, &score3};
   BooleanQuery membership({}, {}, {}, filterClauses);
   MemPool membershipPool;
   Query::Context membershipContext(membershipPool, *testIndex.reader);
-  EXPECT_EQ(2u,
+  EXPECT_EQ(1u,
             membership.compiledPlanForTest(membershipContext).filter.size());
   ConstantScoreQuery score2Again(&a2, 2.0f);
   Query* equalFilterClauses[] = {&score2, &score2Again};

@@ -39,13 +39,39 @@ Most of what follows depends on segments being immutable:
 
 - Writers never modify what readers are using. A search pins a consistent
   snapshot for its whole lifetime; new commits swap in atomically without
-  pausing queries.
-- Crash safety comes from the write protocol: files are written to a
-  temporary name, synced, and atomically renamed, and a commit point is
-  published only after the files it names are durable. After a crash the
-  index reopens at the previous commit.
+  pausing queries. The publisher (the commit, a schema update, a follower
+  install) opens the new reader before it advertises the snapshot, so
+  searches never reopen readers on their own threads in the normal path. A
+  writer skips that open for a collection no search used in the last minute;
+  its next search reopens.
+- Crash safety comes from the write protocol: `Directory::sync` makes both
+  file bytes and names durable before `publishFile` atomically publishes a
+  durable commit point. `deleteDurably` persists removals. After a crash the
+  index reopens at a complete commit.
 - Compaction is concurrent merging: merges produce new segments in the
   background and never stall ingest or search.
+- A merge concatenates whole source segments and keeps each source's
+  documents in arrival order, unless the schema sets an `index_sort`: then
+  the merge writes its documents in key order (up to four keys, each
+  ascending, descending or, for a geo point, along a Hilbert curve), and
+  every per-doc structure (postings with their positions, norms, stored
+  fields, every column kind, points, request-version runs) follows the new
+  doc ids. Correctness never depends on doc order: deletes resolve by
+  `_version_`, and deletes that arrive during a merge map through the
+  merge's doc map, monotone or not. Order does shape the layout (tied hit
+  order, column zones, postings and points encodings), which is why it is
+  configurable. A flush preserves arrival order and checks its finished
+  columns. A merge sorts the attainable prefix and an idle writer rewrites
+  remaining eligible segments one at a time. Readers may rely on the typed
+  prefix certified in each segment's `SegmentInfo.index_sort`. Disjoint sorted sources
+  use extents. Certified overlaps share a packed source-order tape for
+  forward emission and a compact monotone destination sequence for each
+  source. An inverted source owns its local permutation. Delete diffs use
+  the original live rank through the swap. Automatic merging reserves a
+  complete serial execution before buying parallel field lanes. A layout-only
+  publication after idle sorting replaces only matching source IDs and live
+  generations in the latest durable manifest. It preserves the update
+  watermark and unrelated segment records.
 
 ## Designed for modern hardware
 
@@ -63,6 +89,14 @@ every core busy even when work is skewed.
   Independent updates are automatically parallelized. A single HTTP NDJSON
   connection submits multiple internal batches for concurrent indexing, with
   a bounded number in flight and backpressure when that limit is reached.
+- **Blocking control work runs on dedicated threads.** Administration, schema
+  changes, replication transfer setup and expiry, and detailed stats run on a
+  node-owned pool (`--server.control-threads`, default 2). Fsync, catalog
+  writes, and writer drains can occupy those threads while search workers
+  remain available. Writer drains enter the index arena through reserved
+  seats. Bare node stats run on the connection or completion-queue thread.
+  The default `/metrics` includes collection and system stats and uses the
+  control pool.
 - **Merging** parallelizes inside a single merge, not just across merges:
   every field merges as its own task, because the segment format does not
   tie index structures to specific files - concurrent tasks write their own
@@ -84,24 +118,22 @@ response paths keep connection handling separate from long-running engine work.
   shard with the fewest live connections and the connection stays pinned to
   that shard; an idle shard parks independently and does no per-request work
   for active shards. The gRPC server runs on completion queues.
-- HTTP search work defaults to serial execution inline on the connection
-  thread that received it: cheap queries pay no scheduler handoff, and
-  request rate never wakes idle workers. A request can instead opt onto the
-  shared work-stealing scheduler (`max_parallel: 1`) so an expensive query
-  does not occupy its connection thread, or parallelize (`max_parallel:
-  -1`): it starts on the receiving thread, which enters the scheduler with
-  a slot reserved for transport threads, and idle workers steal its tasks.
-  gRPC hands every search to the scheduler instead: it offers a
-  connection's new calls to that connection's preferred completion queue
-  first, so inline execution would serialize the calls a client (a gateway,
-  say) multiplexes over one HTTP/2 connection.
+- HTTP searches with `max_parallel: 0` (the default) start inline on the
+  connection thread and adaptively publish work when credit and idle cores
+  permit. The task group and arena entry are lazy. `1` runs serially on an
+  arena worker to keep an expensive query off its connection thread. `-1`
+  publishes every sibling regardless of credit and load; `-2` runs serially
+  inline. The adaptive grain defaults to 50 us, with a 1000 us minimum share
+  when only SMT siblings are idle. `--search.fanout-grain-us=-1` pins `0` to
+  serial execution. gRPC and continuations after `min_commit` waits start on
+  arena workers for every value.
 - Ingest is streaming and incremental: NDJSON bodies are framed as bytes
   arrive and each document enters the indexing pipeline immediately - a
   document can be getting inverted while the request that carried it is
   still on the wire. The connection thread only splits records, recognizes
   control records, and cuts batches; JSON decoding of documents happens on
   the indexing workers, so one connection can keep several cores busy.
-  Buffered JSON update bodies are likewise decoded on the task arena.
+  Buffered JSON update bodies are likewise decoded on the indexing workers.
   Responses stream back the same way, a chunk at a time.
   For HTTP/JSON clients, there is no maximum stream size and no required
   user-visible bulk-request boundary.
@@ -143,6 +175,11 @@ can carry facets over the fused set. One request describes the whole page you
 want to render; the engine executes its named operations in parallel over the
 same index view.
 
+An ordinary query's per-segment prepare domain contains only live rows.
+When exact counts establish that a domain covers all live rows, producers use
+null without deletes and the segment's live docset with deletes, leaving
+unresolved child live views lazy.
+
 Execution profiling follows that tree rather than wrapping the engine in a
 black-box timer. Instrumented operations emit per-segment strategy, selection
 inputs, timing, and human-readable decisions on request. Profiling is opt-in;
@@ -165,18 +202,24 @@ inside the vector search rather than as a post-pass over a fixed unfiltered
 top-k, and hybrid ranking combines lexical and vector evidence in a single
 request.
 
-Filters are cached per collection as document sets. Entries are ranked by
-how expensive they are to rebuild per byte, so under pressure a cheap
-single-term filter is evicted before a compound boolean or a kNN membership
-set. Cached sets are consumed in
-bulk windows, which is faster than re-decoding postings even for a filter that
-is a single term.
+Filters are cached per collection as document sets. Eviction ranks recent
+charged and credited work per effective residency byte. Slot ledgers retain
+that work across production and eviction; whole-reader values are ranked and
+evicted as one unit. A lazy refresh under pressure rolls a common activity
+interval of at least 4,096 cache epochs. Epochs count cache activity, including
+uses constructed during planning, rather than requests or wall time. Ties
+evict older publications. Payload sweeps free only enough to fit the budget;
+metadata has a separate recency policy and low watermark. The two bounded
+admission histories still track sightings. Cached sets are consumed in bulk
+windows, avoiding repeated postings decoding.
+Whole-reader filter values own the warnings emitted while preparing their
+membership and replay them into each request that uses the value.
 
 ## Vector search, natively integrated
 
 Vectors are stored as ordinary columns. Exact kNN scans the column;
-approximate search uses per-segment ANN indexes (IVF with PQ codes by default,
-or opt-in RaBitQ, chosen per field) built as segment overlays, which follow the segment lifecycle and are served
+approximate search uses per-segment ANN indexes (IVF with RaBitQ codes by default,
+or explicit PQ, chosen per field) built as segment overlays, which follow the segment lifecycle and are served
 zero-copy from memory-mapped files like everything else. Approximate
 candidates are rescored at full precision. Because the ANN index is part of
 the segment, there is no separate vector store to keep in sync with your

@@ -10,9 +10,14 @@
 #include "luxir/search/FieldSortCollector.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/server/JsonRequest.h"
+#include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/QueryPrep.h"
+#include <chrono>
+#include <future>
 #include <set>
 #include <random>
+#include <thread>
 
 using namespace luxir;
 using namespace luxir::test;
@@ -303,6 +308,23 @@ TEST_F(CollapseTest, validationAndAbsentKeys) {
   auto req = run("empty_collapse", "*:*", R"("key_s")");
   EXPECT_EQ(0, req->docList()->found);
   EXPECT_EQ(0, req->docList()->found_docs);
+}
+
+// A document dropped for its missing key is not in the total, beside a facet either.
+TEST_F(CollapseTest, droppedDocumentsBesideAFacet) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_s", "x", "all_s", "t"), flatdoc("id", "b", "all_s", "t")},
+                              UpdateMessage::COMMIT).success);
+  for (std::string_view ops : {"", R"(,"ops":{"all":{"field_facet":{"field":"all_s"}}})"}) {
+    auto req = localReq(helper.getSearchEngine());
+    std::string json = R"({"collection":"main","query":"all_s:t","get_scores":true,"count_limit":-1,
+        "collapse":{"field":"key_s","missing":"drop"})" + std::string(ops) + "}";
+    ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr)) << json;
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(1, req->docList()->found);
+    EXPECT_EQ(1, req->docList()->found_docs);
+  }
 }
 
 TEST_F(CollapseTest, valueBindingAndCapabilities) {
@@ -854,6 +876,22 @@ TEST_F(CollapseTest, memberPagingWireAndRendering) {
   }
 }
 
+TEST_F(CollapseTest, fullFiltersPreserveGroupMemberCounts) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_s", "x", "n_i", (int64_t)1),
+                               flatdoc("id", "b", "key_s", "x", "n_i", (int64_t)2)}, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard separate(disableTopDocsFilterFold);
+  disableTopDocsFilterFold = true;
+  auto req = localReq(helper.getSearchEngine());
+  ASSERT_TRUE(api::read_json(req->rawRequest(), R"({"collection":"main","filter":["key_s:x","n_i:>=1"],
+      "collapse":{"field":"key_s","get_count":true}})", req->mr));
+  req->execute(1);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto counts = req->docList()->groups->counts;
+  ASSERT_EQ(1u, counts.size());
+  EXPECT_EQ(2, counts[0]);
+}
+
 TEST_F(CollapseTest, countOnlyAndAlternateHeadsUseFinalizedFilters) {
   CollectionHelper helper;
   ASSERT_TRUE(helper.indexAll({
@@ -1005,6 +1043,37 @@ std::vector<GroupCard> groupCards(LocalReq& request) {
   }
   return cards;
 }
+}
+
+TEST_F(CollapseTest, identityRecoveryWithAbsentStringKey) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& key = schema.field("key_i");
+  key.type = api::FieldDef::FieldClass::INT;
+  key.index = api::FieldDef::IndexMode::RANGE;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_i", (int64_t)7),
+      flatdoc("id", "b", "key_i", (int64_t)7),
+      flatdoc("id", "c", "key_i", (int64_t)9)}, UpdateMessage::COMMIT).success);
+  constexpr auto collapse = R"json({"field":["key_s","key_i"],"missing":"group","ops":{
+    "members":{"domain":{"query":"*:*"},"top_docs":{"fields":["id"],"sort":"id asc","limit":-1}}
+  }})json";
+  auto memberIds = [](LocalReq& req) {
+    const auto& members = *groupOp(*req.docList()->groups, "members", 0).docList();
+    auto ids = std::get<api::ColStr>(members.columns.at("id").kind).v;
+    return std::vector(ids.begin(), ids.end());
+  };
+  SearchOverridesGuard strategy(collapseMemberStrategy);
+  collapseMemberStrategy = CollapseMemberStrategy::DOMAIN_WALK;
+  auto expected = run("main", "id:a", collapse);
+  ASSERT_TRUE(expected->ok()) << expected->errorMsg();
+  ASSERT_EQ((std::vector<std::string_view>{"a", "b"}), memberIds(*expected));
+
+  collapseMemberStrategy = CollapseMemberStrategy::AUTO;
+  auto actual = run("main", "id:a", collapse);
+  ASSERT_TRUE(actual->ok()) << actual->errorMsg();
+  EXPECT_EQ(rows(*expected, true), rows(*actual, true));
+  EXPECT_EQ(memberIds(*expected), memberIds(*actual));
 }
 
 TEST_F(CollapseTest, groupOpsMemberOracle) {
@@ -1527,6 +1596,43 @@ TEST_F(CollapseTest, bucketFilterAdmissionProbesOncePerSegment) {
   }
 }
 
+TEST_F(CollapseTest, bucketQueryFacetReusesDeclinedMembership) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->snapshots.readers.filterCache =
+      std::make_shared<FilterCache>(FilterCacheConfig{.admissionThreshold = 100});
+  constexpr int groups = 8;
+  constexpr int segments = 2;
+  for (int segment = 0; segment < segments; segment++) {
+    std::vector<Doc> docs;
+    for (int group = 0; group < groups; group++) {
+      auto id = std::to_string(segment * groups + group);
+      auto key = "g" + std::to_string(group);
+      docs.push_back(flatdoc("id", id + "a", "key_s", key, "color_s", "red"));
+      docs.push_back(flatdoc("id", id + "b", "key_s", key, "color_s", "blue"));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  DomainSourceStats stats;
+  SearchOverridesGuard guard(domainSourceStatsForTests);
+  domainSourceStatsForTests = &stats;
+  auto req = localReq(helper.getSearchEngine());
+  ASSERT_TRUE(api::read_json(req->rawRequest(), R"({"collection":"main","query":"*:*","limit":8,
+    "collapse":{"field":"key_s","ops":{"colors":{"query_facet":{"buckets":{"red":"color_s:red"}}}}}})", req->mr));
+  req->execute(1);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  const auto& table = *req->docList()->groups;
+  ASSERT_EQ(groups, table.keys.size());
+  for (size_t row = 0; row < table.keys.size(); row++) {
+    const auto& colors = *groupOp(table, "colors", row).facetResult();
+    ASSERT_EQ(1u, colors.counts.size());
+    EXPECT_EQ(segments, colors.counts[0]);
+  }
+  EXPECT_EQ(segments, stats.rents.load());
+  EXPECT_EQ(segments, stats.buys.load());
+  EXPECT_EQ(segments * (groups - 2), stats.borrows.load());
+}
+
 TEST_F(CollapseTest, matchAllBucketResetWithoutDeletes) {
   CollectionHelper helper;
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "color_s", "red"),
@@ -1672,4 +1778,31 @@ TEST_F(CollapseTest, indexedStringArrayRanksSelectWinningMemberExtrema) {
       ASSERT_TRUE(helper.submit(update).success);
     }
   }
+}
+
+// The members of the groups are read again when the list is ready, while a facet may still
+// run in another thread.
+TEST_F(CollapseTest, membersBesideFacets) {
+  CollectionHelper helper;
+  helper.index(flatdoc("id", "a", "key_s", "x", "tag_s", "red", "other_s", "red"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id", "b", "key_s", "x", "tag_s", "red", "other_s", "red"), UpdateMessage::COMMIT);
+  // The one facet, in the list's thread, waits until the other one has found its terms.
+  // That one then leaves the list some time.
+  std::promise<void> expanded;
+  Signal::listen("multiTermExpanded", [&](void* query, void*, void*) -> void* {
+    if (((MultiTermQuery*)query)->getField() == "other_s") {
+      EXPECT_EQ(std::future_status::ready, expanded.get_future().wait_for(std::chrono::seconds(20)));
+    } else {
+      expanded.set_value();
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    return nullptr;
+  });
+  auto cleaner = scope_guard([] { Signal::unlisten("multiTermExpanded"); });
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"all":true},"collapse":{"field":"key_s","get_count":true},"fields":["id"],"ops":{
+      "a":{"query_facet":{"buckets":{"all":"other_s:r*"}}},"b":{"query_facet":{"buckets":{"all":"tag_s:r*"}}}}})", req->rawRequest(), req->mr);
+  req->collection("main").execute(-1);
+  ASSERT_OK(req);
+  EXPECT_EQ(1, req->docList()->ops.at("b")->facetResult()->counts[0]);
 }

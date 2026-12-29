@@ -2,30 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "VectorIndexBuilder.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "MergeReservations.h"
+#include "MergeCostModel.h"
+#include "luxir/util/BackgroundGate.h"
 #include "luxir/util/thread.h"
 
-#include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 #include <faiss/Clustering.h>
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/IndexIVFRaBitQ.h>
-#include <faiss/IndexPreTransform.h>
 #include <faiss/MetricType.h>
-#include <faiss/VectorTransform.h>
 #include <faiss/index_io.h>
 #include <faiss/impl/io.h>
+#include <faiss/impl/RaBitQUtils.h>
 #include <faiss/utils/distances.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 
 #include <omp.h>
 
 #include "luxir/util/Signal.h"
-#include "luxir/reader/FieldReader.h"
 #include "luxir/reader/VectorAuxReader.h"
 #include "luxir/reader/VectorReader.h"
 #include "luxir/store/InputStream.h"
@@ -35,9 +40,56 @@
 
 namespace luxir {
 
+// The kind table reserves the name space of vector overlay names.
+static_assert(VectorIndexBuilder::NAME_PREFIX.starts_with(VectorAuxReader::NAME_SPACE) &&
+              VectorIndexBuilder::NAME_PREFIX.size() == VectorAuxReader::NAME_SPACE.size() + 1 &&
+              VectorIndexBuilder::NAME_PREFIX.back() == '.');
+
 namespace {
 
 constexpr int64_t MIN_TRAINING_POINTS_PER_CENTROID = 39;
+
+float amplitudeUp(double value) {
+  if (!std::isfinite(value) || value < 0 || value > std::numeric_limits<float>::max()) {
+    throw std::runtime_error("VectorIndexBuilder: invalid RaBitQ amplitude");
+  }
+  float result = (float)value;
+  return result < value ? std::nextafter(result, INFINITY) : result;
+}
+
+// RaBitQ's sign-code error scale before its confidence constant:
+// ||r|| * tan(angle(r, sign code)) / sqrt(d - 1), doubled for L2. absSum is the
+// L1 norm of r. FAISS's f_error is this times 1.9, but zero once absSum is below
+// 2 * FLT_EPSILON, which is not negligible for small-magnitude data.
+double signSigma1(double norm2, double absSum, int32_t dims, faiss::MetricType metric) {
+  if (absSum <= 0) return 0;
+  double tan2 = std::max(0.0, norm2 * dims / (absSum * absSum) - 1);
+  return (metric == faiss::METRIC_L2 ? 2 : 1) * std::sqrt(norm2 * tan2 / std::max(1, dims - 1));
+}
+
+float multiBitAmplitude(const float* x, const float* centroid, const uint8_t* code,
+                        int32_t dims, int32_t bits, faiss::MetricType metric) {
+  using namespace faiss::rabitq_utils;
+  int32_t extraBits = bits - 1;
+  const uint8_t* extra = code + (dims + 7) / 8 + sizeof(SignBitFactorsWithError);
+  ExtraBitsFactors full;
+  std::memcpy(&full, extra + ((size_t)dims * extraBits + 7) / 8, sizeof(full));
+  double scale = metric == faiss::METRIC_L2 ? -0.5 * full.f_rescale_ex : full.f_rescale_ex;
+  double error2 = 0;
+  for (int32_t i = 0; i < dims; i++) {
+    unsigned magnitude = 0;
+    for (int32_t b = 0; b < extraBits; b++) {
+      size_t pos = (size_t)i * extraBits + b;
+      magnitude |= ((extra[pos / 8] >> (pos % 8)) & 1) << b;
+    }
+    unsigned sign = (code[i / 8] >> (i % 8)) & 1;
+    double quantized = magnitude + (sign << extraBits) - ((1 << extraBits) - 0.5);
+    double error = scale * quantized - ((double)x[i] - centroid[i]);
+    error2 += error * error;
+  }
+  return amplitudeUp((metric == faiss::METRIC_L2 ? 2 : 1)
+                      * std::sqrt(error2 / std::max(1, dims - 1)));
+}
 
 // Adapter from faiss::IOWriter to luxir::OutputStream.
 class FaissOutAdapter : public faiss::IOWriter {
@@ -53,8 +105,8 @@ public:
 // Swaps an empty set of inverted lists into an IVF index for the duration of
 // faiss::write_index, so the serialized blob carries only the index "header"
 // (params + coarse quantizer + PQ codebooks); the list payloads are written
-// separately in Luxir's own layout (VectorAuxListsFooter) and served
-// zero-copy from the mmapped file by MmapInvertedLists at read time.  RAII:
+// separately in Luxir's own layout (VectorAuxListsFooter) and read per list
+// by OverlayInvertedLists at query time.  RAII:
 // the real lists pointer is restored even if write_index throws (the index
 // must never own the stack-resident empty lists).
 struct EmptyInvlistsSwap {
@@ -73,8 +125,8 @@ faiss::MetricType toFaissMetric(VectorFieldType::Metric m) {
   switch (m) {
     case VectorFieldType::METRIC_L2: return faiss::METRIC_L2;
     case VectorFieldType::METRIC_IP: return faiss::METRIC_INNER_PRODUCT;
-    // Cosine = IP on L2-normalized vectors.  buildField copies + normalizes
-    // each segment's vectors before encoding.
+    // Cosine = IP on unit vectors.  buildField copies + normalizes the
+    // vectors of a segment whose rows are not unit before encoding.
     case VectorFieldType::METRIC_COSINE: return faiss::METRIC_INNER_PRODUCT;
     default:
       throw std::runtime_error("VectorIndexBuilder: unsupported metric");
@@ -86,7 +138,7 @@ int32_t chooseIvfNList(int32_t configured, int64_t ntotal) {
   return defaultIvfNList(ntotal);
 }
 
-int32_t choosePqM(int32_t configured, int32_t dims, faiss::MetricType metric) {
+int32_t choosePqM(int32_t configured, int32_t dims) {
   if (configured > 0) {
     // The schema validates authored settings; keep this check for
     // programmatically constructed field types too.
@@ -97,10 +149,9 @@ int32_t choosePqM(int32_t configured, int32_t dims, faiss::MetricType metric) {
     return configured;
   }
 
-  // IP (including cosine) builds lookup tables per query, so grow code bytes
-  // with dims. L2 + by_residual recomputes nlist * M * 256 floats at open
-  // and keeps them resident at 8 bits; retain its cap to bound that table.
-  int32_t cap = metric == faiss::METRIC_INNER_PRODUCT ? std::max(32, dims / 8) : 32;
+  // One code byte per 8 dims above 256 dims, for every metric. L2's resident
+  // precomputed table is bounded when the overlay is opened, not by capping m.
+  int32_t cap = std::max(32, dims / 8);
   int32_t maxM = std::min(cap, dims);
   for (int32_t m = maxM; m >= 1; m--) {
     if (dims % m == 0 && dims / m >= 4) return m;
@@ -116,8 +167,13 @@ int32_t choosePqM(int32_t configured, int32_t dims, faiss::MetricType metric) {
   throw std::runtime_error("VectorIndexBuilder: vector dims must be positive");
 }
 
-bool shouldNormalizeForFaiss(const VectorFieldType& ft) {
-  return ft.metric_ == VectorFieldType::METRIC_COSINE && !ft.normalized_ && !ft.normalizeOnWrite_;
+// Whether the vectors a segment feeds to FAISS need L2 normalization: cosine
+// over a column whose rows are not stored at unit length.  The exact scorer
+// makes the same choice from the same column record (VectorScorer divides by
+// |x| unless VectorReader::unitLength()), so an overlay's bounds and the
+// rescore always describe the same vectors.
+bool normalizeSegmentForFaiss(const VectorFieldType& ft, const DecodedFieldRecord& field) {
+  return ft.metric_ == VectorFieldType::METRIC_COSINE && !VectorReader::unitLengthOf(field);
 }
 
 // Minimum rows per build task: FAISS routes a batch to BLAS only from
@@ -132,22 +188,23 @@ int64_t buildMinRowsPerTask(int32_t dims) {
 // each at least minRows rows, up to four per compute slot for balance; fewer
 // than two tasks' worth of rows runs inline.  OpenBLAS is serial, so GEMM
 // parallelism comes from these tasks. FAISS OpenMP is pinned to one thread
-// by the arena observer. The caller is isolated: while it waits it must not
-// pick up an unrelated merge or flush.
+// by the arena observer. Helpers beyond the caller run under BackgroundGate
+// permits, so the build narrows while searches run (backgroundFor isolates
+// the caller: while it waits it must not pick up an unrelated merge or flush).
 template <typename Fn>
 void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
+  auto* readScope = currentReadScope();
   int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
   int64_t tasks = std::min(n / std::max<int64_t>(1, minRows), width * 4);
   if (tasks <= 1) {
-    fn((int64_t)0, n);
+    withReadScope(readScope, [&] { fn((int64_t)0, n); });
     return;
   }
-  oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::parallel_for((int64_t)0, tasks, [&](int64_t task) {
-      int64_t begin = n * task / tasks;
-      int64_t end = n * (task + 1) / tasks;
-      fn(begin, end);
-    });
+  backgroundFor(tasks, width, [&, readScope](int64_t task) {
+    ReadFrameBinding binding(ReadFrame::independent(readScope));
+    int64_t begin = n * task / tasks;
+    int64_t end = n * (task + 1) / tasks;
+    fn(begin, end);
   });
 }
 
@@ -180,54 +237,45 @@ public:
     assert(pq.train_type == faiss::ProductQuantizer::Train_default);
     assert(pq.assign_index == nullptr);
     assert(!do_polysemous_training && polysemous_training == nullptr);
-    oneapi::tbb::this_task_arena::isolate([&] {
-      oneapi::tbb::parallel_for((size_t)0, pq.M, [&](size_t m) {
-        std::vector<float> slice((size_t)n * pq.dsub);
-        for (faiss::idx_t j = 0; j < n; j++) {
-          std::memcpy(slice.data() + j * pq.dsub, x + j * d + m * pq.dsub,
-                      pq.dsub * sizeof(float));
-        }
-        faiss::Clustering clus((int)pq.dsub, (int)pq.ksub, pq.cp);
-        if (pq.verbose) clus.verbose = true;
-        faiss::IndexFlatL2 flat((int)pq.dsub);
-        clus.train(n, slice.data(), flat);
-        pq.set_params(clus.centroids.data(), m);
-      });
+    int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
+    backgroundFor((int64_t)pq.M, width, [&](int64_t m) {
+      std::vector<float> slice((size_t)n * pq.dsub);
+      for (faiss::idx_t j = 0; j < n; j++) {
+        std::memcpy(slice.data() + j * pq.dsub, x + j * d + m * pq.dsub,
+                    pq.dsub * sizeof(float));
+      }
+      faiss::Clustering clus((int)pq.dsub, (int)pq.ksub, pq.cp);
+      if (pq.verbose) clus.verbose = true;
+      faiss::IndexFlatL2 flat((int)pq.dsub);
+      clus.train(n, slice.data(), flat);
+      pq.set_params(clus.centroids.data(), m);
     });
     if (by_residual) precompute_table();
   }
 };
 
-// Rotate the owned training sample through separate storage; GEMM cannot alias.
-void rotateTrainingSample(std::vector<float>& training, int32_t dims,
-                          const faiss::VectorTransform& rotation) {
-  int64_t n = (int64_t)(training.size() / (size_t)dims);
-  if (n <= 0) return;
-  int64_t minRows = buildMinRowsPerTask(dims);
-  std::vector<float> rotated(training.size());
-  forRowPartitions(n, minRows, [&](int64_t begin, int64_t end) {
-    rotation.apply_noalloc(end - begin, training.data() + begin * dims,
-                           rotated.data() + begin * dims);
-  });
-  training.swap(rotated);
-}
-
 void appendTrainingVectors(std::vector<float>& sample, int64_t sampleCap,
                            int64_t& nextSampleOrd,
                            int64_t ntotal,
                            int64_t segmentGlobalStart,
-                           VectorReader& vr,
-                           int32_t dims) {
-  int64_t numVals = vr.numVectors();
-  int64_t segmentGlobalEnd = segmentGlobalStart + numVals;
+                           PostingsReader& reader, const DecodedFieldRecord& field,
+                           int32_t dims,
+                           bool normalizeForFaiss) {
+  ColumnRange values;
+  values.bind(reader.core().part(field.bytesColumn()->values, PartKind::VECTORS));
+  auto encoding = VectorReader::encodingOf(field);
+  int stride = field.bytesStride();
+  int64_t numVectors = field.numValues;
+  int64_t segmentGlobalEnd = segmentGlobalStart + numVectors;
   while (nextSampleOrd < sampleCap) {
     int64_t targetGlobal = (nextSampleOrd * ntotal) / sampleCap;
     if (targetGlobal >= segmentGlobalEnd) break;
     if (targetGlobal >= segmentGlobalStart) {
-      auto vec = vr.vectorAtRank(targetGlobal - segmentGlobalStart);
       size_t old = sample.size();
       sample.resize(old + (size_t)dims);
-      std::memcpy(sample.data() + old, vec.data(), (size_t)dims * sizeof(float));
+      auto row = values.read((targetGlobal - segmentGlobalStart) * stride, stride);
+      vcodec::decode(encoding, row.data(), dims, sample.data() + old);
+      if (normalizeForFaiss) faiss::fvec_renorm_L2((size_t)dims, 1, sample.data() + old);
     }
     nextSampleOrd++;
   }
@@ -240,24 +288,20 @@ bool forEachVectorSegment(std::span<const VectorIndexBuilder::SegInput> segments
                           Fn fn) {
   for (const auto& seg : segments) {
     auto& pr = *seg.postingsReader;
-    MemPool pool;
     auto* info = pr.fieldInfo(fieldName);
-    if (!info) continue;
-    const auto& fi = *info;
-    if (fi.type != FieldType::VECTOR) continue;
+    if (!info || !info->bytesColumn() || FieldType::storage(info->type) != FieldType::Storage::VECTOR) continue;
 
-    VectorReader vr(pr, fi);
-    int32_t segDims = vr.dims();
+    int32_t segDims = VectorReader::dimensionsOf(*info, info->bytesStride());
     if (segDims <= 0) continue;
     if (dims == 0) {
       dims = segDims;
     } else if (dims != segDims) {
       throw std::runtime_error(fmt::format(
-        "VectorIndexBuilder: dims mismatch in field {} (expected {}, segment {} has {})",
-        fieldName, dims, seg.segId, segDims));
+        "VectorIndexBuilder: dims mismatch in field {} (expected {}, segment s{} has {})",
+        fieldName, dims, Postings::segmentKey(seg.segId, seg.creatorEpoch), segDims));
     }
 
-    if (!fn(seg, vr)) return false;
+    if (!fn(pr, *info)) return false;
   }
   return true;
 }
@@ -270,17 +314,46 @@ bool VectorIndexBuilder::buildFaissAuxIndexes = true;
 int64_t VectorIndexBuilder::ivfPqMinTrainingVectors =
     MIN_TRAINING_POINTS_PER_CENTROID * 256;
 // RaBitQ trains no codebook, only the IVF centroids (nlist = sqrt(N) by
-// default, so 39 points per centroid holds from N ~ 1.5k).  Training is not
-// what binds: below ~8k vectors the exact column scan measured faster than an
-// IVF+RaBitQ probe plus rescore at 128 and 768 dims, and it is exact (see
+// default, so 39 points per centroid holds from N ~ 1.5k).  A standalone
+// small index is faster scanned exactly, but inside a larger collection the
+// request's fixed IVF costs are already paid and a small exact segment costs
+// far more than its IVF probe. The planner keeps exact routing wherever it is
+// cheaper, and a field under KnnQuery::Tuning::exactBelowVectors is scanned
+// exactly, so the floor only bounds training quality (see
 // docs/design/vector-search.md).
-int64_t VectorIndexBuilder::ivfRaBitQMinTrainingVectors = 8192;
-int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 1'000'000;
+int64_t VectorIndexBuilder::ivfRaBitQMinTrainingVectors = 1024;
+int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 0;
 std::atomic<int64_t> VectorIndexBuilder::ivfBuildCountForTests{0};
 std::atomic<int64_t> VectorIndexBuilder::ivfMergeBuildCountForTests{0};
-size_t VectorIndexBuilder::ivfTrainingSampleBytes = 64 * 1024 * 1024;
+int64_t VectorIndexBuilder::ivfTrainingPointsPerCentroid = 100;
+size_t VectorIndexBuilder::ivfTrainingSampleMaxBytes = (size_t)2560 * 1024 * 1024;
+std::atomic<int64_t> VectorIndexBuilder::ivfLastTrainingVectorsForTests{0};
 size_t VectorIndexBuilder::ivfAddChunkBytes = 16 * 1024 * 1024;
 int64_t VectorIndexBuilder::ivfBuildMinRowsPerTask = 0;
+
+float VectorIndexBuilder::finishRaBitQCode(const float* x, const float* centroid, uint8_t* code,
+                                           int32_t dims, int32_t bits, faiss::MetricType metric) {
+  using namespace faiss::rabitq_utils;
+  // Keep the norm and L1 reductions in double: their ratio is near one for
+  // nearly exact sign reconstructions, especially D=1.
+  double norm2 = 0, absSum = 0;
+  for (int32_t i = 0; i < dims; i++) {
+    double r = (double)x[i] - centroid[i];
+    norm2 += r * r;
+    absSum += std::abs(r);
+  }
+  // Own the sign factors at every scale: FAISS's small-norm guards lose
+  // residual length in dp_multiplier and can zero a nonzero error scale.
+  uint8_t* factors = code + (dims + 7) / 8;
+  float multiplier = absSum > 0 ? (float)(norm2 * std::sqrt((double)dims) / absSum) : 0;
+  std::memcpy(factors + offsetof(SignBitFactors, dp_multiplier), &multiplier, sizeof(multiplier));
+  double sigma1 = signSigma1(norm2, absSum, dims, metric);
+  if (bits > 1) {
+    float fError = amplitudeUp(sigma1 * 1.9);
+    std::memcpy(factors + RABITQ_F_ERROR_OFFSET, &fError, sizeof(fError));
+  }
+  return bits == 1 ? amplitudeUp(sigma1) : multiBitAmplitude(x, centroid, code, dims, bits, metric);
+}
 
 bool VectorIndexBuilder::selectorMatches(const std::vector<std::string>& selectors,
                                          std::string_view name) {
@@ -296,13 +369,11 @@ VectorIndexBuilder::collectEligibleFields() {
   // Collect field names typed VECTOR from every segment.
   std::unordered_set<std::string> seen;
   for (auto& seg : segments_) {
-    MemPool pool;
-    FieldReader fr(*seg.postingsReader);
-    while (fr.readNextField()) {
-      SegFieldInfo fi;
-      fr.readFieldInfo(fi);
-      if (fi.type == FieldType::VECTOR) {
-        seen.emplace((std::string_view)fr.name());
+    auto& reader = *seg.postingsReader;
+    for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
+      auto header = reader.fieldHeader(ordinal);
+      if (header.parts.has(FieldPart::COLUMN) && header.type == FieldType::VECTOR) {
+        seen.emplace(std::string_view(header.name));
       }
     }
   }
@@ -313,10 +384,10 @@ VectorIndexBuilder::collectEligibleFields() {
     auto* ft = schema_.getFieldTypePtr(name);
     if (ft == nullptr || ft->type() != FieldType::VECTOR) continue;
     auto* vft = (const VectorFieldType*)ft;
-    if (!vft->knnSearchable()) continue;
+    if (!vft->annIndexable()) continue;
     // Multi-valued vectors are indexed too: every value is added to FAISS, and the
     // query layer maps each FAISS id back to its owning doc via the valueRank->docId
-    // column (StrColReader::getValDocReader).
+    // column (StrColReader::ownerIndex).
     out.emplace_back(name, vft);
   }
   // Sort for stable AuxIndexInfo ordering across rebuilds (eases diffs/tests).
@@ -329,6 +400,8 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
                           const boost::unordered_flat_set<std::string>& skipNames,
                           std::vector<std::string>& outFilesToSync,
                           BuildSite buildSite) {
+  OperationReadScope reads;
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::vector<AuxInfo> result;
   if (selectors.empty()) return result;
   if (!buildFaissAuxIndexes) {
@@ -359,6 +432,8 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
 
 std::vector<std::string>
 VectorIndexBuilder::matchingOverlayNames(const std::vector<std::string>& selectors) {
+  OperationReadScope reads;
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::vector<std::string> out;
   if (selectors.empty()) return out;
 
@@ -393,14 +468,21 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   int64_t ntotal = 0;
 
   forEachVectorSegment(segments_, fieldName, dims,
-      [&](const VectorIndexBuilder::SegInput&, VectorReader& vr) {
-    ntotal += vr.numVectors();
+      [&](PostingsReader&, const DecodedFieldRecord& field) {
+    ntotal += field.numValues;
     return true;
   });
 
   if (ntotal == 0) {
     LOG_INFO("VectorIndexBuilder: field {} has no vectors; skipping", fieldName);
     return std::nullopt;
+  }
+  // The overlay stores list ids (value ranks) as uint32.  Merge admission keeps
+  // segments within MAX_SEGMENT_VECTORS, so this is a backstop.
+  if (ntotal > MergeCostModel::MAX_SEGMENT_VECTORS) {
+    throw std::runtime_error(fmt::format(
+      "VectorIndexBuilder: field {} has {} vectors, more than MAX_SEGMENT_VECTORS ({})",
+      fieldName, ntotal, MergeCostModel::MAX_SEGMENT_VECTORS));
   }
 
   int32_t nlist = chooseIvfNList(ann.nlist, ntotal);
@@ -430,33 +512,85 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
               fieldName, scanCost, ivfBuildThresholdScanCost);
     return std::nullopt;
   }
-  if (!rabitq) pqM = choosePqM(ann.pqM, dims, metric);
+  if (!rabitq) pqM = choosePqM(ann.pqM, dims);
 
+  // Scale the sample with what it trains: the IVF lists and, for PQ, the
+  // codebook entries of each sub-quantizer, which are trained on the same rows.
   size_t bytesPerVec = (size_t)dims * sizeof(float);
-  int64_t byteCap = bytesPerVec == 0 ? 0 : (int64_t)(ivfTrainingSampleBytes / bytesPerVec);
-  int64_t sampleCap = std::min<int64_t>(
-      ntotal, std::max<int64_t>(requiredTraining, std::max<int64_t>(1, byteCap)));
+  int64_t centroids = std::max<int64_t>(nlist, rabitq ? 0 : (int64_t)1 << pqBits);
+  int64_t byteCap = (int64_t)(ivfTrainingSampleMaxBytes / bytesPerVec);
+  int64_t sampleCap = std::min<int64_t>(ntotal, std::max<int64_t>(requiredTraining,
+      std::min<int64_t>(ivfTrainingPointsPerCentroid * centroids, byteCap)));
+  // Builds add pressure but must never wait for RAM on a task worker.
+  int64_t minRows = buildMinRowsPerTask(dims);
+  int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
+  int64_t chunkRows = std::max((int64_t)(ivfAddChunkBytes / bytesPerVec), 4 * width * minRows);
+  int32_t rabitqBits = ann.resolvedRabitqBits(dims);
+  if (mergeRam) {
+    int64_t stride = bytesPerVec;
+    int64_t ksub = rabitq ? 0 : 1LL << pqBits;
+    int64_t code = rabitq ? (int64_t)faiss::RaBitQuantizer{}.compute_code_size(dims, rabitqBits)
+                          : ((int64_t)pqM * pqBits + 7) / 8;
+    int64_t chunk = std::min(ntotal, chunkRows);
+    int64_t pqRows = std::min(sampleCap, 256 * ksub);
+    // The codebooks and list headers persist through serialization. A residual
+    // PQ may also retain its full centroid-distance table.
+    // Serialization temporarily substitutes an empty pair of list directories.
+    int64_t resident = (nlist + ksub) * stride + (int64_t)nlist * 4 * sizeof(std::vector<uint8_t>);
+    int64_t precomputed = (int64_t)nlist * pqM * ksub * sizeof(float);
+    if (metric == faiss::METRIC_L2 && precomputed <= (int64_t)faiss::precomputed_table_max_bytes)
+      resident += precomputed;
+    // FAISS allocates the complete BLAS result tile per concurrent flat
+    // search, even on a short last batch. Small scalar searches bypass it.
+    auto tiles = [&](int64_t rows, int dim, int64_t tasks) -> int64_t {
+      if (rows * dim < faiss::distance_compute_blas_threshold) return 0;
+      return tasks * sizeof(float) * faiss::distance_compute_blas_query_bs * faiss::distance_compute_blas_database_bs;
+    };
+    int64_t coarseWorkers = std::clamp(sampleCap / minRows, (int64_t)1, width);
+    int64_t coarse = 3LL * nlist * stride + 32 * sampleCap + tiles(sampleCap, dims, coarseWorkers);
+    // Residuals, resampling and per-subquantizer training slices coexist.
+    int64_t pq = 0;
+    if (!rabitq) {
+      auto jobs = std::min<int64_t>(width, pqM);
+      pq = pqRows * stride * (sampleCap > pqRows ? 2 : 1)
+         + jobs * (pqRows * (stride / pqM + 32) + 3 * ksub * stride / pqM)
+         + tiles(pqRows, dims / pqM, jobs) + 16 * sampleCap;
+    }
+    auto train = sampleCap * stride + std::max(coarse, pq);
+    // At most one growth allocation per list coexists with its old storage.
+    // Charging three times the final list capacity covers geometric growth
+    // for codes and idx_t labels, including a single fully skewed list.
+    auto lists = 3 * ntotal * (code + (int64_t)sizeof(faiss::idx_t));
+    int64_t add = lists + (rabitq ? ntotal * 4 : 0)
+        + chunk * (4 * stride + code + 16) + tiles(chunk, dims, std::clamp(chunk / minRows, (int64_t)1, width));
+    if (!rabitq && dims / pqM >= 16) add += chunk * pqM * ksub * sizeof(float);
+    int64_t need = resident + std::max(train, add) + File::NORMAL_WRITE_BUFFER;
+    auto minimum = mergeRam->minimum(mergeRam->workspace, need);
+    Signal::emit("mergeOverlayMinimum", &mergeRam->budget, &minimum);
+    mergeRam->require(mergeRam->workspace, need, "merge_vector_overlay_budget");
+  }
+  auto releaseOverlay = scope_guard([&] { if (mergeRam) mergeRam->resize(mergeRam->workspace, 0); });
+  auto trainingRam = indexRamBudget && !mergeRam ? indexRamBudget->forceAcquire(sampleCap * (int64_t)bytesPerVec)
+                                   : IndexRamBudget::Guard{};
   std::vector<float> training;
   training.reserve((size_t)sampleCap * (size_t)dims);
 
   int64_t globalStart = 0;
   int64_t nextSampleOrd = 0;
   forEachVectorSegment(segments_, fieldName, dims,
-      [&](const VectorIndexBuilder::SegInput&, VectorReader& vr) {
+      [&](PostingsReader& reader, const DecodedFieldRecord& field) {
     appendTrainingVectors(training, sampleCap, nextSampleOrd, ntotal,
-                          globalStart, vr, dims);
-    globalStart += vr.numVectors();
+                          globalStart, reader, field, dims, normalizeSegmentForFaiss(ft, field));
+    globalStart += field.numValues;
     return nextSampleOrd < sampleCap;
   });
   int64_t ntrain = (int64_t)(training.size() / (size_t)dims);
+  ivfLastTrainingVectorsForTests.store(ntrain, std::memory_order_relaxed);
   if (ntrain < requiredTraining) {
     LOG_TRACE("VectorIndexBuilder: field {} collected only {} training vectors; "
               "using flat-over-column fallback",
               fieldName, ntrain);
     return std::nullopt;
-  }
-  if (shouldNormalizeForFaiss(ft)) {
-    faiss::fvec_renorm_L2((size_t)dims, (size_t)ntrain, training.data());
   }
 
   // RaBitQ's error bound assumes the codes are taken in a randomly rotated
@@ -465,16 +599,14 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   // rotation is orthonormal, so L2, inner product and cosine (unit vectors
   // stay unit) are preserved and centroid distances stay comparable across
   // segments of either codec.
-  std::unique_ptr<faiss::RandomRotationMatrix> rotation;
-  int64_t minRows = buildMinRowsPerTask(dims);
+  std::unique_ptr<VectorRotation> rotation;
   auto quantizer = std::make_unique<PartitionedFlatQuantizer>(dims, metric, minRows);
   std::unique_ptr<faiss::IndexIVF> index;
   if (rabitq) {
-    rotation = std::make_unique<faiss::RandomRotationMatrix>(dims, dims);
-    rotation->init(RABITQ_ROTATION_SEED);
+    rotation = std::make_unique<VectorRotation>(VectorRotation::FHT_KAC, dims, RABITQ_ROTATION_SEED);
     auto rq = std::make_unique<faiss::IndexIVFRaBitQ>(
         quantizer.get(), (size_t)dims, (size_t)nlist, metric,
-        /*own_invlists=*/true, (uint8_t)std::clamp(ann.rabitqBits, 1, 9));
+        /*own_invlists=*/true, (uint8_t)rabitqBits);
     rq->qb = (uint8_t)std::clamp(ann.rabitqQueryBits, 0, 8);
     index = std::move(rq);
   } else {
@@ -489,13 +621,16 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   index->own_fields = true;
 
   if (rotation != nullptr) {
-    rotateTrainingSample(training, dims, *rotation);
+    forRowPartitions(ntrain, minRows, [&](int64_t begin, int64_t end) {
+      float* rows = training.data() + begin * dims;
+      rotation->applyBatch(end - begin, rows, rows);
+    });
   }
 
   LOG_TRACE("VectorIndexBuilder: training {} {} ntotal={} ntrain={} dims={} "
             "nlist={} M={} pqBits={} rabitqBits={}",
             codecName, fieldName, ntotal, ntrain, dims, nlist, pqM, pqBits,
-            rabitq ? ann.rabitqBits : 0);
+            rabitq ? rabitqBits : 0);
   if (buildSite == BuildSite::MERGE) {
     ivfMergeBuildCountForTests.fetch_add(1, std::memory_order_relaxed);
   } else {
@@ -508,29 +643,68 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   // controls that warning (not the clustering itself), so drop it to 1 on
   // the coarse quantizer (and the PQ, above) to keep that policy decision ours.
   index->cp.min_points_per_centroid = 1;
-  index->train(ntrain, training.data());
-  training.clear();
-  training.shrink_to_fit();
+  if (rabitq) {
+    // RaBitQuantizer::train is a no-op. IndexIVF::train would first assign
+    // every sample row and allocate an equally large, unused residual copy.
+    index->train_q1(ntrain, training.data(), index->verbose, metric);
+    index->is_trained = true;
+  } else {
+    // PQ bounds residual training at 256 * ksub rows, but at high dimensions
+    // its residual and optional subsample copies still merit a soft charge.
+    int64_t pqRows = std::min(ntrain, (int64_t)index->train_encoder_num_vectors());
+    int64_t copies = ntrain > pqRows ? 2 : 1;
+    if (trainingRam) trainingRam.forceResize(trainingRam.size() + copies * pqRows * (int64_t)bytesPerVec);
+    index->train(ntrain, training.data());
+  }
+  std::vector<float>().swap(training);
+  trainingRam.release();
 
   // Each slice owns its entire row pipeline. Append serially to preserve
   // input order within each inverted list for every codec.
-  int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
-  int64_t chunkRows = std::max((int64_t)(ivfAddChunkBytes / bytesPerVec),
-                               4 * width * minRows);
   size_t codeBytes = index->code_size + index->coarse_code_size();
   std::vector<uint8_t> codes;
-  std::vector<float> scratch, rotated;
-  bool normalize = shouldNormalizeForFaiss(ft);
+  std::vector<float> scratch, rotated, decoded;
+  int32_t amplitudeCount = rabitq ? 1 : 0;
+  if ((uint64_t)ntotal > std::numeric_limits<size_t>::max() / sizeof(float)
+                          / std::max(1, amplitudeCount)) {
+    throw std::runtime_error("VectorIndexBuilder: amplitude array size overflow");
+  }
+  std::vector<float> amplitudes((size_t)ntotal * amplitudeCount);
   auto* flat = static_cast<faiss::IndexFlat*>(index->quantizer);
   forEachVectorSegment(segments_, fieldName, dims,
-      [&](const VectorIndexBuilder::SegInput&, VectorReader& vr) {
-    int64_t capacity = std::min(chunkRows, vr.numVectors());
+      [&](PostingsReader& reader, const DecodedFieldRecord& field) {
+    auto encoding = VectorReader::encodingOf(field);
+    bool normalize = normalizeSegmentForFaiss(ft, field);
+    auto part = reader.core().part(field.bytesColumn()->values, PartKind::VECTORS);
+    ColumnRange values;
+    values.bind(part);
+    auto stride = field.bytesStride();
+    bool decode = encoding != VectorEncoding::F32 || !part.directlyMapped();
+    int64_t capacity = std::min(chunkRows, field.numValues);
+    if (decode) decoded.resize((size_t)capacity * dims);
     codes.resize((size_t)capacity * codeBytes);
     if (normalize) scratch.resize((size_t)capacity * dims);
     if (rotation) rotated.resize((size_t)capacity * dims);
-    for (int64_t off = 0; off < vr.numVectors(); off += chunkRows) {
-      int64_t n = std::min(chunkRows, vr.numVectors() - off);
-      const float* base = (const float*)vr.vectorAtRank(off).data();
+    for (int64_t off = 0; off < field.numValues; off += chunkRows) {
+      int64_t n = std::min(chunkRows, field.numValues - off);
+      const float* base;
+      if (decode) {
+        // Keep the FAISS compute batch independent of managed-cache capacity.
+        // Each storage window can be evicted before reading its successor.
+        auto pageRows = std::max(1, (64 << 10) / stride);
+        for (int64_t row = 0; row < n;) {
+          int64_t count = std::min<int64_t>(n - row, pageRows);
+          auto bytes = values.read((off + row) * stride, count * stride);
+          auto* out = decoded.data() + row * dims;
+          if (encoding == VectorEncoding::F32) std::memcpy(out, bytes.data(), bytes.size());
+          else for (int64_t i = 0; i < count; ++i)
+            vcodec::decode(encoding, bytes.data() + i * stride, dims, out + i * dims);
+          row += count;
+        }
+        base = decoded.data();
+      } else {
+        base = (const float*)values.read(off * stride, n * stride).data();
+      }
       forRowPartitions(n, minRows, [&](int64_t begin, int64_t end) {
         int64_t count = end - begin;
         const float* x = base + begin * dims;
@@ -542,7 +716,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
         }
         if (rotation) {
           float* dest = rotated.data() + begin * dims;
-          rotation->apply_noalloc(count, x, dest);
+          rotation->applyBatch(count, x, dest);
           x = dest;
         }
         std::vector<faiss::idx_t> listNos((size_t)count);
@@ -552,6 +726,14 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
         assert(std::none_of(listNos.begin(), listNos.end(), [](faiss::idx_t l) { return l < 0; }));
         index->encode_vectors(count, x, listNos.data(),
                               codes.data() + (size_t)begin * codeBytes, /*include_listnos=*/true);
+        if (rabitq) {
+          for (int64_t row = 0; row < count; row++) {
+            amplitudes[(size_t)(index->ntotal + begin + row)] = finishRaBitQCode(
+                x + row * dims, flat->get_xb() + listNos[row] * dims,
+                codes.data() + (size_t)(begin + row) * codeBytes + index->coarse_code_size(),
+                dims, rabitqBits, metric);
+          }
+        }
       });
       index->add_sa_codes(n, codes.data(), nullptr);
     }
@@ -571,55 +753,88 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   // (n:m segment:index) would use index-level aux naming instead.
   assert(segments_.size() == 1);
   std::string faissFile = Postings::getSegmentOverlayFileName(
-      segments_.front().segId, auxName, overlayGen_, 0);
+      segments_.front().segId, auxName, overlayGen_, 0, segments_.front().creatorEpoch, writerEpoch_);
   outFilesToSync.push_back(faissFile);
 
   FileDescriptor descriptor;
+  const bool wantBlocks = rabitqBlocks.value_or(RaBitQScorer::blockKernel(RaBitQScorer::MAX_BLOCK_QUERY_BITS));
+  const bool blocked = wantBlocks && rabitq && rabitqBits == 1 && RaBitQBlockLayout::supports(dims)
+      && (size_t)index->code_size == RaBitQBlockLayout((size_t)dims).codeBytes + 2 * sizeof(float);
+  int64_t faissHeaderBytes;
   {
     auto file = dir_.createFile(faissFile);
     OutputStream os;
     os.setFile(&*file);
     FaissOutAdapter adapter(os);
-    int64_t faissHeaderBytes;
     {
       EmptyInvlistsSwap swap(*index);
-      if (rotation != nullptr) {
-        // Serialized as the standard FAISS wrapper (own_fields false: the
-        // stack object borrows both); the reader takes it apart again.
-        faiss::IndexPreTransform wrapped(rotation.get(), index.get());
-        faiss::write_index(&wrapped, &adapter);
-      } else {
-        faiss::write_index(index.get(), &adapter);
-      }
+      faiss::write_index(index.get(), &adapter);
       faissHeaderBytes = (int64_t)os.size();
     }
 
-    // List payloads in the layout VectorAuxListsFooter documents: sizes, ids,
-    // codes, footer.  The ids section must land 8-aligned in the file so the
-    // reader's in-memory view can be indexed as idx_t directly.
+    // List payloads in the layout VectorAuxListsFooter documents: sizes, then
+    // each list contiguous (ids, codes, amplitudes), then the footer. Sections
+    // land 8-aligned in the file so a list's bytes can be indexed directly.
+    // Ids are value ranks below ntotal (checked against MAX_SEGMENT_VECTORS
+    // above), narrowed to uint32.
     os.align(8);
     const faiss::InvertedLists& lists = *index->invlists;
     for (size_t i = 0; i < lists.nlist; i++) {
       os.writeLong((int64_t)lists.list_size(i));
     }
+    std::array<uint32_t, 4096> idBuffer;
+    std::array<float, 4096> amplitudeBuffer;
+    RaBitQBlockLayout blockLayout((size_t)std::max(dims, 1));
+    std::vector<uint8_t> block(blocked ? blockLayout.bytes : 0);
     for (size_t i = 0; i < lists.nlist; i++) {
       size_t sz = lists.list_size(i);
       if (sz == 0) continue;
       faiss::InvertedLists::ScopedIds ids(&lists, i);
-      os.write(ids.get(), sz * sizeof(faiss::idx_t));
+      for (size_t off = 0; off < sz; off += idBuffer.size()) {
+        size_t count = std::min(idBuffer.size(), sz - off);
+        for (size_t row = 0; row < count; row++) {
+          assert(ids[off + row] >= 0 && ids[off + row] < ntotal);
+          idBuffer[row] = (uint32_t)ids[off + row];
+        }
+        os.write(idBuffer.data(), count * sizeof(uint32_t));
+      }
+      os.align(8);
+      {
+        faiss::InvertedLists::ScopedCodes codes(&lists, i);
+        os.write(codes.get(), sz * lists.code_size);
+      }
+      os.align(8);
+      if (!amplitudes.empty()) {
+        // Encoded in value-rank order, serialized beside each code's list position.
+        for (size_t off = 0; off < sz; off += amplitudeBuffer.size()) {
+          size_t count = std::min(amplitudeBuffer.size(), sz - off);
+          for (size_t row = 0; row < count; row++) amplitudeBuffer[row] = amplitudes[ids[off + row]];
+          os.write(amplitudeBuffer.data(), count * sizeof(float));
+        }
+        os.align(8);
+      }
+      if (blocked) {
+        // The 1-bit codes again in 32-row blocks for the block kernel, from a
+        // 64-byte aligned file offset. The row codes stay for the row kernel
+        // (sparse filtered blocks, query bits above 4) and FAISS's distance
+        // computer (query bits 0).
+        os.align(VectorAuxListsFooter::BLOCK_ALIGN);
+        faiss::InvertedLists::ScopedCodes codes(&lists, i);
+        for (size_t off = 0; off < sz; off += RaBitQBlockLayout::ROWS) {
+          blockLayout.pack(codes.get() + off * lists.code_size, lists.code_size,
+                           std::min(RaBitQBlockLayout::ROWS, sz - off), block.data());
+          os.write(block.data(), block.size());
+        }
+        os.align(8);
+      }
     }
-    for (size_t i = 0; i < lists.nlist; i++) {
-      size_t sz = lists.list_size(i);
-      if (sz == 0) continue;
-      faiss::InvertedLists::ScopedCodes codes(&lists, i);
-      os.write(codes.get(), sz * lists.code_size);
-    }
-    os.align(8);
     VectorAuxListsFooter footer;
     footer.faissHeaderBytes = faissHeaderBytes;
     footer.nlist = (int64_t)lists.nlist;
     footer.codeSize = (int64_t)lists.code_size;
     footer.ntotal = ntotal;
+    footer.blockBytes = blocked ? (int64_t)blockLayout.bytes : 0;
+    footer.amplitudeCount = amplitudeCount;
     footer.version = VectorAuxListsFooter::VERSION;
     footer.magic = VectorAuxListsFooter::MAGIC;
     os.write(&footer, sizeof(footer));
@@ -638,12 +853,15 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
     VectorAuxMeta meta;
     meta.dims = dims;
     meta.metric = (int32_t)ft.metric_;
-    meta.cosineNormalizeColumnOnRescore = shouldNormalizeForFaiss(ft) ? 1 : 0;
     meta.engine = rabitq ? VectorAuxMeta::ENGINE_IVFRABITQ : VectorAuxMeta::ENGINE_IVFPQ;
     meta.nlist = nlist;
     meta.pqM = pqM;
     meta.pqBits = pqBits;
-    meta.rabitqBits = rabitq ? std::clamp(ann.rabitqBits, 1, 9) : 0;
+    meta.rabitqBits = rabitq ? rabitqBits : 0;
+    meta.rotationKind = rabitq ? VectorRotation::FHT_KAC : 0;
+    meta.rotationSeed = rabitq ? RABITQ_ROTATION_SEED : 0;
+    meta.listLayout = blocked ? VectorAuxMeta::LIST_ROWS_AND_BLOCKS : VectorAuxMeta::LIST_ROWS;
+    meta.faissHeaderBytes = faissHeaderBytes;
     std::string bytes = meta.toBytes();
     info.opaque_meta.assign((const std::byte*)bytes.data(),
                             (const std::byte*)bytes.data() + bytes.size());

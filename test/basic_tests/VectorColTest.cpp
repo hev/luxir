@@ -1,11 +1,13 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/StorageTestUtils.h"
 #include "gtest/gtest.h"
 
 #include <algorithm>
 #include <deque>
 #include <filesystem>
+#include <fcntl.h>
 #include <limits>
 #include <unistd.h>
 
@@ -135,10 +137,10 @@ TEST_F(VectorColTest, singleValuedRoundTrip) {
 
   VectorReader vr(seg.postingsReader(), fi);
   ASSERT_EQ(4, vr.dims());
-  ASSERT_EQ((int32_t)expected.size(), vr.docsWithValue());
-  ASSERT_FALSE(vr.isMultiValued());
+  ASSERT_EQ((int32_t)expected.size(), vr.docsWithField());
+  ASSERT_FALSE(vr.multiValued());
   // Single-valued fields never get a valueRank->docId map (valueRank == docRank).
-  ASSERT_FALSE(vr.hasValDocMap());
+  ASSERT_FALSE(vr.hasOwners());
 
   for (int32_t docRank = 0; docRank < (int32_t)expected.size(); docRank++) {
     auto span = vr.singleVectorAt(docRank);
@@ -149,9 +151,33 @@ TEST_F(VectorColTest, singleValuedRoundTrip) {
   }
 }
 
-// Vector payloads go straight to a segment output; only their metadata streams
-// consume inverter.pool, and the raw float bytes do not inflate extraRamBytes.
-TEST_F(VectorColTest, payloadStreamsWithoutRamFile) {
+// prefetchRow is a cache hint only: it reads nothing and leaves every row as
+// it was, whatever byte budget it is given (beyond the row, or none).
+TEST_F(VectorColTest, prefetchRowLeavesRowsUnchanged) {
+  TestIndex testIndex;
+  auto& inverter = testIndex.getInverter();
+  auto& handler = inverter.getIndexHandler("vec_v");
+  std::pmr::monotonic_buffer_resource mr;
+  for (int32_t doc = 0; doc < 3; doc++) {
+    inverter.setDoc(doc);
+    auto val = makeVec(mr, {(float)doc, 1.0f, -2.0f, 0.5f});
+    indexVal(inverter, handler, val);
+  }
+  testIndex.flush();
+  testIndex.initReader();
+  auto& seg = testIndex.reader->segments()[0];
+  VectorReader vr(seg.postingsReader(), *seg.postingsReader().fieldInfo("vec_v"), VectorReader::Values::DEFERRED);
+  for (int64_t rank = 0; rank < vr.numVectors(); rank++) {
+    for (int32_t bytes : {0, 1, vr.valueBytes(), 4096}) vr.prefetchRow(rank, bytes);
+    auto span = vr.vectorAtRank(rank);
+    EXPECT_FLOAT_EQ((float)rank, span[0]);
+    EXPECT_FLOAT_EQ(-2.0f, span[2]);
+  }
+}
+
+// Vector payloads use a staged checkout, separate from the inverter pool and
+// extraRamBytes.
+TEST_F(VectorColTest, payloadUsesStagedCheckout) {
   TestIndex testIndex;
   auto& inverter = testIndex.getInverter();
   auto& handler = inverter.getIndexHandler("vec_v");
@@ -186,6 +212,9 @@ TEST_F(VectorColTest, payloadStreamsWithoutRamFile) {
 TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
   constexpr size_t VECTOR_VALUES =
       PostingsWriter::RAM_SPILL_BYTES / sizeof(float) + 512;
+  int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+  if (full < 0) GTEST_SKIP() << "/dev/full is unavailable";
+  auto close = scope_guard([&] { ::close(full); });
   std::string pathTemplate =
       (std::filesystem::temp_directory_path() / "luxir_vector_io_XXXXXX").string();
   ASSERT_NE(nullptr, ::mkdtemp(pathTemplate.data()));
@@ -193,15 +222,15 @@ TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
 
   {
     FSDirectory dir(path);
-    CommitSnapshotRegistry iwSnapshots(dir);
+    CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
     IndexWriter iw(iwSnapshots);
 
     auto submit = [&](bool commit) {
       std::pmr::monotonic_buffer_resource mr;
       luxir::api::UpdateRequest request;
       auto* docs = luxir::api::build::allocArray(request.docs, 1, mr);
-      // Cross the delegating-file safety threshold so the poisoned backing
-      // path is reached during the streamed write, before commit/finalize.
+      // Cross the spill threshold so the failing path is reached during
+      // the streamed write, before segment finish.
       CollectionHelper::convertDocToProto(
           flatdoc("vec_v", std::vector<float>(VECTOR_VALUES, 1.0f)), docs[0], mr);
       if (commit) request.commit.emplace();
@@ -223,18 +252,21 @@ TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
       return message.result.ok();
     };
 
-    std::string firstFile = Postings::getIndexFileName(Postings::getSortableString(1), 0);
-    std::filesystem::path failingTmp = path / (firstFile + ".tmp");
-    std::filesystem::create_symlink("/dev/full", failingTmp);
-
-    EXPECT_FALSE(submit(false));
-    iw.updateGraph->wait_for_all();
+    {
+      auto firstFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
+      Signal::listen("fsFileOpened", [&](void*, void* name, void* fd) -> void* {
+        if (*(std::string_view*)name == firstFile) {
+          EXPECT_GE(::dup2(full, *(int*)fd), 0);
+        }
+        return nullptr;
+      });
+      auto unlisten = scope_guard([] { Signal::unlisten("fsFileOpened"); });
+      EXPECT_FALSE(submit(false));
+      iw.updateGraph->wait_for_all();
+    }
     EXPECT_TRUE(iw.segInfos.empty());
     EXPECT_TRUE(iw.idleInverters.empty());
 
-    // FSDirectory intentionally ignores non-regular entries during its prefix
-    // sweep. Remove the test-only device symlink before the healthy request.
-    std::filesystem::remove(failingTmp);
     EXPECT_TRUE(submit(true));
     iw.updateGraph->wait_for_all();
     EXPECT_EQ(1, iw.snapshots.readers.getReader()->maxDoc());
@@ -243,10 +275,7 @@ TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
   std::filesystem::remove_all(path);
 }
 
-// Stored fields and vectors release their indexing streams before the full-text
-// flush reuses them. None spills on this tiny segment, so finalize can fold the
-// three-stream high-water mark back into mandatory file 0.
-TEST_F(VectorColTest, indexingStreamsReuseAndCollapse) {
+TEST_F(VectorColTest, smallTextAndVectorShareFileZero) {
   TestIndex testIndex;
   auto& inverter = testIndex.getInverter();
   uint64_t segId = inverter.getSegId();
@@ -261,7 +290,7 @@ TEST_F(VectorColTest, indexingStreamsReuseAndCollapse) {
 
   std::vector<Directory::FileInfo> files;
   testIndex.dir.listFiles(files);
-  std::string dataPrefix = Postings::getIndexFileNamePrefix(segId) + "_";
+  std::string dataPrefix = Postings::getIndexFileNamePrefix(segId, 1);
   size_t dataFiles = std::count_if(files.begin(), files.end(), [&](const Directory::FileInfo& file) {
     return file.name.starts_with(dataPrefix);
   });
@@ -294,8 +323,8 @@ TEST_F(VectorColTest, multiValuedRoundTrip) {
 
   VectorReader vr(seg.postingsReader(), fi);
   ASSERT_EQ(3, vr.dims());
-  ASSERT_TRUE(vr.isMultiValued());
-  ASSERT_EQ((int32_t)expected.size(), vr.docsWithValue());
+  ASSERT_TRUE(vr.multiValued());
+  ASSERT_EQ((int32_t)expected.size(), vr.docsWithField());
 
   int64_t expectedTotal = 0;
   for (auto& doc : expected) expectedTotal += (int64_t)doc.size();
@@ -338,7 +367,7 @@ TEST_F(VectorColTest, coercesNumericArrayArms) {
   ASSERT_NE(nullptr, fields);
   const auto& info = *fields;
   VectorReader reader(seg.postingsReader(), info);
-  ASSERT_EQ(3, reader.docsWithValue());
+  ASSERT_EQ(3, reader.docsWithField());
   auto vec0 = reader.singleVectorAt(0);
   auto vec1 = reader.singleVectorAt(1);
   auto vec2 = reader.singleVectorAt(2);
@@ -371,7 +400,7 @@ TEST_F(VectorColTest, coercesMultiVectorJsonShapes) {
   ASSERT_NE(nullptr, fields);
   const auto& info = *fields;
   VectorReader reader(seg.postingsReader(), info);
-  EXPECT_EQ(2, reader.docsWithValue());
+  EXPECT_EQ(2, reader.docsWithField());
   EXPECT_EQ(3, reader.numVectors());
   auto [start, end] = reader.valueRange(1);
   ASSERT_EQ(1, end - start);
@@ -447,7 +476,7 @@ TEST_F(VectorColTest, coercedValidationPrecedesStreamingWrite) {
   ASSERT_NE(nullptr, fields);
   const auto& info = *fields;
   VectorReader reader(seg.postingsReader(), info);
-  EXPECT_EQ(1, reader.docsWithValue());
+  EXPECT_EQ(1, reader.docsWithField());
   EXPECT_EQ(2, reader.numVectors());
 }
 
@@ -479,8 +508,8 @@ TEST_F(VectorColTest, multiValuedValueRankToDoc) {
   const auto& fi = *fieldReader;
 
   VectorReader vr(seg.postingsReader(), fi);
-  ASSERT_TRUE(vr.isMultiValued());
-  ASSERT_TRUE(vr.hasValDocMap());
+  ASSERT_TRUE(vr.multiValued());
+  ASSERT_TRUE(vr.hasOwners());
   ASSERT_EQ(6, vr.numVectors());
 
   // Expected valueRank -> docId, in value-rank (doc) order.
@@ -497,7 +526,7 @@ TEST_F(VectorColTest, multiValuedValueRankToDoc) {
 // The valueRank -> docId map must survive a segment merge: mergeStrCol regenerates
 // it against the merged (remapped) doc ids.  Two multi-valued segments are merged
 // and every value rank is checked against its owning merged docId.
-TEST_F(VectorColTest, multiValuedValDocSurvivesMerge) {
+TEST_F(VectorColTest, multiValuedOwnersSurviveMerge) {
   TestIndex testIndex;
 
   // Segment 1: doc 0 has 2 vectors, doc 1 has 1 vector.
@@ -526,8 +555,8 @@ TEST_F(VectorColTest, multiValuedValDocSurvivesMerge) {
   const auto& fi = *fieldReader;
 
   VectorReader vr(seg.postingsReader(), fi);
-  ASSERT_TRUE(vr.isMultiValued());
-  ASSERT_TRUE(vr.hasValDocMap());
+  ASSERT_TRUE(vr.multiValued());
+  ASSERT_TRUE(vr.hasOwners());
   ASSERT_EQ(5, vr.numVectors());
 
   // merged docRanks: seg1 doc0->0, seg1 doc1->1, seg2 doc0->2.
@@ -575,7 +604,7 @@ TEST_F(VectorColTest, strictDimsRejectsMismatch) {
   auto schema = std::make_shared<Schema>();
   auto strictType = std::make_shared<VectorFieldType>("strict_v", /*dims=*/4);
   schema->fieldTypeMap["strict_v"] = strictType;
-  Inverter inverter(dir, 1, schema);
+  Inverter inverter(dir, 1, 1, schema);
   auto& vh = inverter.getIndexHandler("strict_v");
 
   std::pmr::monotonic_buffer_resource mr;
@@ -806,10 +835,10 @@ TEST_F(VectorColTest, cosineNormalizedFlagTrustsZeroVector) {
   RAMDir dir;
   auto schema = std::make_shared<Schema>();
   auto cosineType = std::make_shared<VectorFieldType>(
-      "cos_v", /*dims=*/2, FieldType::COLUMN_STORED | FieldType::FIXED_SIZE,
+      "cos_v", /*dims=*/2, FieldType::COLUMN_STORED,
       VectorFieldType::METRIC_COSINE, /*normalized=*/true);
   schema->fieldTypeMap["cos_v"] = cosineType;
-  Inverter inverter(dir, 1, schema);
+  Inverter inverter(dir, 1, 1, schema);
   auto& vh = inverter.getIndexHandler("cos_v");
 
   std::pmr::monotonic_buffer_resource mr;
@@ -827,9 +856,9 @@ TEST_F(VectorColTest, rejectsOutOfRangeElements) {
   auto schema = std::make_shared<Schema>();
   schema->fieldTypeMap["strict_v"] = std::make_shared<VectorFieldType>("strict_v", /*dims=*/3);
   schema->fieldTypeMap["cos_v"] = std::make_shared<VectorFieldType>(
-      "cos_v", /*dims=*/3, FieldType::COLUMN_STORED | FieldType::FIXED_SIZE,
+      "cos_v", /*dims=*/3, FieldType::COLUMN_STORED,
       VectorFieldType::METRIC_COSINE);
-  Inverter inverter(dir, 1, schema);
+  Inverter inverter(dir, 1, 1, schema);
   std::pmr::monotonic_buffer_resource mr;
 
   auto expectError = [&](const char* field, const luxir::api::Val& val, std::string_view msg) {
@@ -875,7 +904,6 @@ TEST_F(VectorColTest, schemaProtoRoundTrip) {
   EXPECT_EQ(VectorFieldType::METRIC_COSINE, vft->metric());
   EXPECT_TRUE(vft->normalizeOnWrite());
   EXPECT_TRUE(vft->hasColumn());
-  EXPECT_TRUE(vft->isSet(FieldType::FIXED_SIZE));
 
   luxir::api::SchemaDef outDef;
   std::pmr::monotonic_buffer_resource outMr;

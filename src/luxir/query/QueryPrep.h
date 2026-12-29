@@ -14,12 +14,15 @@
 #include <vector>
 #include "Query.h"
 #include "DocSetBulkScorer.h"
+#include "WindowFillBulkScorer.h"
 #include "luxir/search/DocSet.h"
 
 namespace luxir::QueryPrep {
 
 inline bool disableDirectPostingsMaterializationForTests = false;
 inline bool disableWholeMembershipPlanForTests = false;
+inline bool disableWholeMembershipBypassReuseForTests = false;
+inline bool disableCanonicalCountFactsForTests = false;
 inline bool disableProhibitedCacheForTests = false;
 // A/B toggle: restore request-local sparse batch materialization on cache
 // bypass instead of preserving the postings supplier as the gather feed.
@@ -33,6 +36,13 @@ inline std::optional<int64_t> supplierCount(Query::ScorerSupplier* supplier) {
   return plan.hasConstantCount() ? std::optional<int64_t>(plan.constantCount) : std::nullopt;
 }
 
+// Count one unscored segment under its effective domain without retaining matches.
+int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
+                     DocSet* domain, int32_t maxDoc);
+// The same with the supplier's plan for COUNT_WINDOWS already made.
+int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
+                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder = nullptr);
+
 // A probe stops before a crossing-leaf walk. Execution may resolve that level
 // too, using the resolver's supplier rather than constructing a composite.
 template <typename SupplierFor>
@@ -45,12 +55,17 @@ inline std::optional<int64_t> resolveCount(
   return supplierCount(supplierFor(*shortcut.resolver));
 }
 
-inline uint32_t elapsedBuildMicros(
+inline bool exactCountTopKCandidateDensity(
+    int64_t candidates, int32_t maxDoc, int32_t densityInverse) {
+  return densityInverse > 0
+      && candidates >= std::max<int64_t>(1, (int64_t)maxDoc / densityInverse);
+}
+
+inline uint64_t elapsedBuildNanos(
     std::chrono::steady_clock::time_point start) {
-  auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+  auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now() - start).count();
-  return (uint32_t) std::min<int64_t>(
-      elapsed, std::numeric_limits<uint32_t>::max());
+  return (uint64_t) elapsed;
 }
 
 // Convenience path for callers that just need a scorer and are not doing
@@ -98,6 +113,13 @@ struct PreparedSource {
 inline bool anyNeedsPrepare(std::span<Query::Weight*> weights) {
   for (auto* weight : weights) {
     if (weight->needsPrepare()) return true;
+  }
+  return false;
+}
+
+inline bool anyConsumesDomain(std::span<Query::Weight*> weights) {
+  for (auto* weight : weights) {
+    if (weight->consumesDomain()) return true;
   }
   return false;
 }
@@ -158,21 +180,22 @@ inline std::span<Query::ScorerSupplier*> collectSuppliers(MemPool& targetPool,
   return {suppliers, sources.size()};
 }
 
-// ConstantScorer(0) base: exact zero score, max-score, and score bounds in
-// one place, so any formation's bound math can trust this clause regardless
-// of how it entered the plan. The base's min-competitive exhaust hint stays
-// at its no-op default: a filter clause scores nothing, but its membership
-// still gates the conjunction, so it must never self-exhaust.
+// ConstantScorer base: exact score, max-score, and score bounds in one place,
+// so any formation's bound math can trust this clause regardless of how it
+// entered the plan. A filter clause scores 0, but its membership still gates
+// the conjunction, so only a set that scores ends itself at the
+// min-competitive hint.
 class DocSetScorer final : public Query::ConstantScorer {
   DocSet* docs;
   int32_t maxDoc;
+  int32_t endDoc;  // maxDoc, or 0 once no later doc can compete
   int32_t doc = -1;
   std::span<int32_t> arrDocs;
   int32_t arrIdx = -1;
   int32_t windowArrIdx = 0;
 
   int32_t seekBitSet(int32_t target) {
-    if (target >= maxDoc) {
+    if (target >= endDoc) {
       return doc = PostingsReader::END;
     }
     const auto& bits = ((BitDocSet*) docs)->bits();
@@ -181,15 +204,22 @@ class DocSetScorer final : public Query::ConstantScorer {
         ? PostingsReader::END : found;
   }
 
+protected:
+  [[gnu::cold]] void exhaust() override {
+    if (!(constantScore > 0.0f)) return;
+    endDoc = 0;
+    arrDocs = arrDocs.first(std::min(arrDocs.size(), (size_t) std::max(arrIdx + 1, windowArrIdx)));
+  }
+
 public:
   DocSetScorer(DocSet* docs, int32_t maxDoc, float score = 0.0f)
       : ConstantScorer(score), docs(docs), maxDoc(maxDoc) {
-    if (docs->type == DocSet::ARRAY) {
-      arrDocs = ((ArrDocSet*)docs)->docs();
-    }
+    reset();
   }
 
   [[gnu::cold]] void reset() override {
+    endDoc = maxDoc;
+    if (docs->type == DocSet::ARRAY) arrDocs = ((ArrDocSet*)docs)->docs();
     doc = arrIdx = -1;
     windowArrIdx = 0;
   }
@@ -247,7 +277,7 @@ public:
   void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
                       int32_t windowEnd) override {
     assert(windowStart >= 0 && windowEnd >= windowStart && windowEnd <= maxDoc);
-    if (windowEnd <= windowStart) return;
+    if (windowEnd <= windowStart || windowStart >= endDoc) return;
     if (docs->type == DocSet::ARRAY) {
       const int32_t* base = arrDocs.data();
       const int32_t* end = base + arrDocs.size();
@@ -282,6 +312,7 @@ inline Query::Scorer* createDocSetScorer(MemPool& targetPool, DocSet* docs,
 class DocSetSupplier final : public Query::ScorerSupplier {
   DocSet* docs;
   IndexReader::Segment& segment;
+  float score;
 
   class Plan final : public Query::ScorerPlan {
     DocSetSupplier& supplier;
@@ -289,7 +320,7 @@ class DocSetSupplier final : public Query::ScorerSupplier {
   protected:
     Query::Scorer* buildScorer(MemPool& targetPool) override {
       return createDocSetScorer(
-          targetPool, supplier.docs, supplier.segment);
+          targetPool, supplier.docs, supplier.segment, supplier.score);
     }
 
   public:
@@ -305,7 +336,8 @@ class DocSetSupplier final : public Query::ScorerSupplier {
   };
 
 public:
-  DocSetSupplier(DocSet* docs, IndexReader::Segment& segment) : docs(docs), segment(segment) {}
+  DocSetSupplier(DocSet* docs, IndexReader::Segment& segment, float score = 0.0f)
+      : docs(docs), segment(segment), score(score) {}
 
   int64_t cost() override { return docs == nullptr ? 0 : (int64_t)docs->card(); }
 
@@ -344,6 +376,11 @@ public:
 
   BulkPlan planBulk(
       BulkUse use, const BulkScorerContext& bulkContext) override {
+    if (bulkContext.requireExactRankingScores) {
+      BulkPlan plan;
+      plan.rankingScoresExact = BulkAnswer::YES;
+      return plan;
+    }
     if (bulkContext.requireConstantCount) {
       return {
         BulkAnswer::YES, BulkAnswer::NO, BulkAnswer::NO,
@@ -370,7 +407,7 @@ public:
     assert(!plan.hasConstantCount());
     if (docs == nullptr || docs->card() == 0) return nullptr;
     return targetPool.make<DocSetBulkScorer>(
-        targetPool, docs, segment.maxDoc());
+        targetPool, docs, segment.maxDoc(), score);
   }
 };
 
@@ -552,6 +589,19 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
                                            DocSet* domain,
                                            MaterializeMode materializeMode = MaterializeMode::ORDINARY) {
   DocSetBuilder builder(segment.maxDoc());
+  auto drain = [&](BulkScorer& bulk) {
+    int64_t count = 0;
+    for (int32_t cursor = 0;
+         cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
+      int32_t next = bulk.countNextWindow(
+          count, &builder, domain, cursor, segment.maxDoc());
+      if (next == PostingsReader::END) break;
+      assert(next > cursor);
+      cursor = next;
+    }
+    assert(count == builder.card());
+    return builder.build();
+  };
   if (supplier != nullptr) {
     if (materializeMode == MaterializeMode::ORDINARY) {
       Query::ScorerSupplier::BulkScorerContext bulkContext;
@@ -571,17 +621,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
             && bulk->appendDocs(builder)) {
           return builder.build();
         }
-        int64_t count = 0;
-        for (int32_t cursor = 0;
-             cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
-          int32_t next = bulk->countNextWindow(
-              count, &builder, domain, cursor, segment.maxDoc());
-          if (next == PostingsReader::END) break;
-          assert(next > cursor);
-          cursor = next;
-        }
-        assert(count == builder.card());
-        return builder.build();
+        return drain(*bulk);
       }
     }
 
@@ -595,6 +635,11 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
     auto* scorer = scorerPlan->build(scratch);
     if (scorer == nullptr) {
       return builder.build();
+    }
+    // Without a bulk plan, such as a range that all values are in.
+    if (materializeMode == MaterializeMode::ORDINARY && scorerPlan->shape().windowFillClause == Query::ClauseShape::DIRECT
+        && (domain == nullptr || domain->type == DocSet::Type::BITSET)) {
+      return drain(*scratch.make<WindowFillBulkScorer>(scratch, scorer, segment.maxDoc(), 0.0f));
     }
     if (domain == nullptr) {
       for (;;) {
@@ -709,7 +754,7 @@ public:
 
   DocSet* docSet(IndexReader::Segment& segment) const {
     return value->docSet((size_t) segment.ord,
-                         {segment.segInfo.seg_id, segment.maxDoc()});
+                         {segment.segInfo.seg_id, segment.maxDoc(), segment.spaceOrdinal()});
   }
 
   Query::ScorerSupplier* scorerSupplierImpl(
@@ -722,7 +767,7 @@ public:
     return targetPool.make<DocSetSupplier>(docSet(segment), segment);
   }
 
-  Query::Scorer* createScorer(
+  Query::Scorer* createScorerImpl(
       MemPool& targetPool, IndexReader::Segment& segment) override {
     return createDocSetScorer(targetPool, docSet(segment), segment);
   }
@@ -755,7 +800,8 @@ inline std::vector<PreparedSource> prepareFilterSources(
       continue;
     }
 
-    if (use != nullptr && use->scope() == FilterKeyScope::READER_STABLE) {
+    if (ctx.executionMode == Query::SupplierExecutionMode::ORDINARY
+        && use != nullptr && use->scope() == FilterKeyScope::READER_STABLE) {
       auto probe = use->probeReaderStable(ctx.reader, ctx.domainPerSeg);
       std::shared_ptr<const FilterCache::ReaderValue> value;
       ReaderStablePreparedWeight::CacheOutcome outcome =
@@ -765,7 +811,10 @@ inline std::vector<PreparedSource> prepareFilterSources(
       } else if (probe.kind() == FilterCache::ReaderProbe::Kind::BUILD) {
         outcome = ReaderStablePreparedWeight::CacheOutcome::BUILD;
         auto buildStart = std::chrono::steady_clock::now();
-        auto prepared = weight->prepare(ctx);
+        WarningCapture capture(ctx.warnings);
+        auto buildCtx = ctx;
+        buildCtx.warnings = &capture;
+        auto prepared = weight->prepare(buildCtx);
         Query::SegmentSource& segmentSource = prepared != nullptr
             ? static_cast<Query::SegmentSource&>(*prepared)
             : static_cast<Query::SegmentSource&>(*weight);
@@ -778,11 +827,12 @@ inline std::vector<PreparedSource> prepareFilterSources(
           liveExact.push_back(materialize(
               segmentSource, ctx.reader.segments()[segmentOrd], canonical));
         }
-        uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
+        uint64_t buildCostNanos = elapsedBuildNanos(buildStart);
         value = use->publishReaderStable(
-            probe, std::move(liveExact), buildCostMicros);
+            probe, std::move(liveExact), buildCostNanos, std::move(capture).take());
       }
       if (value != nullptr) {
+        value->replayWarnings(ctx.warnings);
         source.setPrepared(std::make_unique<ReaderStablePreparedWeight>(
             std::move(value), outcome));
         out.emplace_back(std::move(source));
@@ -803,6 +853,10 @@ inline std::unique_ptr<DocSet> materializeRawFilter(
     throw std::logic_error(
         "raw filter materialization requires NEED_SCORES and ALLOW_PRUNING off");
   }
+  // A raw cache value needs the complete segment for its own query. An ancestor's
+  // restriction can skip an effective use but cannot certify empty raw membership.
+  assert((prepared ? prepared->rawMembershipComplete(segment) : weight.rawMembershipComplete(segment))
+      && "raw filter materialization outside its segment scope");
   return materialize(
       weight, prepared, segment, nullptr,
       Query::SupplierExecutionMode::RAW_MEMBERSHIP);
@@ -845,8 +899,17 @@ inline Query::ScorerSupplier* prohibitedSupplier(
     return wrap(ordinary(), ProhibitedCacheOutcome::DISABLED);
   }
 
+  // Live membership is no larger than raw, so a resident set whose raw
+  // cardinality is below the density gate is left unaccepted.
+  auto candidate = use->look((size_t) segment.ord);
+  if (candidate && route != ProhibitedCacheRoute::VERIFICATION
+      && !prohibitedDensityRoutesToCache(candidate->card(), segment.maxDoc())) {
+    return wrap(ordinary(), ProhibitedCacheOutcome::ROUTING_BYPASS);
+  }
+
   {
-    auto probe = use->probe((size_t) segment.ord);
+    auto probe = candidate ? use->accept(std::move(*candidate))
+        : use->probe((size_t) segment.ord);
     if (probe.kind() == FilterCache::Probe::Kind::HIT) {
       DocSet* docs = executionMode
               == Query::SupplierExecutionMode::RAW_MEMBERSHIP
@@ -864,9 +927,9 @@ inline Query::ScorerSupplier* prohibitedSupplier(
       auto buildStart = std::chrono::steady_clock::now();
       auto raw = materializeRawFilter(
           *source.weight, source.prepared.get(), segment);
-      uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
+      uint64_t buildCostNanos = elapsedBuildNanos(buildStart);
       use->publishRaw(
-          (size_t) segment.ord, probe, std::move(raw), buildCostMicros);
+          (size_t) segment.ord, probe, std::move(raw), buildCostNanos);
       DocSet* docs = executionMode
               == Query::SupplierExecutionMode::RAW_MEMBERSHIP
           ? use->rawDocSet((size_t) segment.ord)
@@ -895,6 +958,8 @@ struct WholeMembershipResult {
 enum class WholeMembershipConsumer : uint8_t {
   COUNT,
   TOP_K_COUNT,
+  TOP_K_BOUNDED_COUNT,
+  TOP_K_FIRST_IDS,
   FIELD_SORT,
 };
 
@@ -916,7 +981,15 @@ class WholeMembershipPlan {
   PreparedDomainDependence domainDependence =
       PreparedDomainDependence::QUERY_CANONICAL;
   WholeMembershipConsumer consumer = WholeMembershipConsumer::COUNT;
-  std::span<const uint8_t> fieldSortCacheRoutes;
+  bool observedFieldSort = false;
+
+  bool scalarCount(IndexReader::Segment& segment, bool canonical) const {
+    return !disableCanonicalCountFactsForTests && canonical && !segment.hasDeletes()
+        && !isReaderStable()
+        && (consumer == WholeMembershipConsumer::COUNT
+            || consumer == WholeMembershipConsumer::TOP_K_COUNT
+            || consumer == WholeMembershipConsumer::TOP_K_BOUNDED_COUNT);
+  }
 
   struct AcceptedExistingTag {};
 
@@ -925,10 +998,11 @@ class WholeMembershipPlan {
       std::shared_ptr<FilterCache::UseRegistry> lifetime,
       WholeMembershipConsumer consumer)
     : source(Source::ACCEPTED_EXISTING), cacheUse(&cacheUse),
-      lifetime(std::move(lifetime)), consumer(consumer) {
+      lifetime(std::move(lifetime)), consumer(consumer),
+      observedFieldSort(observesFieldSort(consumer, cacheUse.scope())) {
     if (!cacheUse.hasAcceptedExisting()) {
       throw std::logic_error(
-          "resident-only membership requires an accepted cache use");
+          "complete source requires an accepted cache use");
     }
   }
 
@@ -939,6 +1013,8 @@ class WholeMembershipPlan {
         skipCount(countCounter);
         break;
       case WholeMembershipConsumer::TOP_K_COUNT:
+      case WholeMembershipConsumer::TOP_K_BOUNDED_COUNT:
+      case WholeMembershipConsumer::TOP_K_FIRST_IDS:
         skipCount(topKCountCounter);
         break;
       case WholeMembershipConsumer::FIELD_SORT:
@@ -950,16 +1026,25 @@ class WholeMembershipPlan {
 public:
   WholeMembershipPlan() = default;
 
+  static bool observesFieldSort(WholeMembershipConsumer consumer,
+      FilterKeyScope scope, const Query::Weight* weight = nullptr) {
+    return consumer == WholeMembershipConsumer::FIELD_SORT
+        && scope <= FilterKeyScope::CORE_STABLE
+        && (weight == nullptr || (!weight->needsPrepare() && !weight->consumesDomain()));
+  }
+
   WholeMembershipPlan(
       Query::Weight& weight, FilterCache::Use* cacheUse,
       std::shared_ptr<FilterCache::UseRegistry> lifetime,
       PreparedDomainDependence domainDependence =
           PreparedDomainDependence::QUERY_CANONICAL,
-      WholeMembershipConsumer consumer = WholeMembershipConsumer::COUNT,
-      std::span<const uint8_t> fieldSortCacheRoutes = {})
+      WholeMembershipConsumer consumer = WholeMembershipConsumer::COUNT)
     : source(Source::WEIGHT), weight(&weight), cacheUse(cacheUse),
       lifetime(std::move(lifetime)), domainDependence(domainDependence),
-      consumer(consumer), fieldSortCacheRoutes(fieldSortCacheRoutes) {}
+      consumer(consumer), observedFieldSort(cacheUse != nullptr
+          && observesFieldSort(consumer, cacheUse->scope(), &weight)) {
+    if (observedFieldSort) cacheUse->observe();
+  }
 
   static WholeMembershipPlan acceptedExisting(
       FilterCache::Use& cacheUse,
@@ -980,8 +1065,25 @@ public:
   bool empty() const { return source == Source::EMPTY; }
   bool hasCacheUse() const { return cacheUse != nullptr; }
   bool isTopKCount() const {
-    return consumer == WholeMembershipConsumer::TOP_K_COUNT;
+    return consumer == WholeMembershipConsumer::TOP_K_COUNT
+        || consumer == WholeMembershipConsumer::TOP_K_BOUNDED_COUNT
+        || consumer == WholeMembershipConsumer::TOP_K_FIRST_IDS;
   }
+  bool canRecordCount(IndexReader::Segment& segment, DocSet* domain) const {
+    return !disableCanonicalCountFactsForTests && cacheUse != nullptr
+        && !isFieldSort() && weight != nullptr && !weight->needsPrepare()
+        && !weight->consumesDomain()
+        && domainDependence == PreparedDomainDependence::QUERY_CANONICAL
+        && Query::isCanonicalCountDomain(segment, domain) && !segment.hasDeletes();
+  }
+
+  void recordCount(IndexReader::Segment& segment, int64_t count) const {
+    if (count >= 0 && count <= segment.maxDoc()
+        && cacheUse->recordCardinality((size_t)segment.ord, (int32_t)count)) {
+      skipCount(SkipStats::canonicalCountFactsRecorded);
+    }
+  }
+
   bool isFieldSort() const {
     return consumer == WholeMembershipConsumer::FIELD_SORT;
   }
@@ -1019,23 +1121,31 @@ public:
            SkipStats::wholeFieldSortFallbackSuppliers);
   }
 
-  void recordRoutingBypass() const {
-    assert(consumer == WholeMembershipConsumer::FIELD_SORT);
-    skipCount(SkipStats::wholeFieldSortRoutingBypasses);
-  }
-
   template <typename SupplierFor>
   WholeMembershipResult resolve(
       IndexReader& reader, IndexReader::Segment& segment,
       DocSet* incomingDomain, Query::Weight::PreparedWeight* prepared,
-      SupplierFor&& supplierFor) const {
+      SupplierFor&& supplierFor, int32_t localDensityInverse = 0,
+      int32_t localMaxCandidatesPerMatch = 0) const {
     if (source == Source::EMPTY) return {};
     if (source == Source::ACCEPTED_EXISTING) {
+      if (auto count = cacheUse->acceptedCardinality((size_t)segment.ord)) {
+        skipCount(SkipStats::wholeMembershipCardinalityCounts);
+        skipCount(SkipStats::canonicalCountFactsRead);
+        return {true, {}, *count};
+      }
       DomainHandle docs = cacheUse->effectiveDomain(
           (size_t) segment.ord, reader, incomingDomain).pinnedWith(lifetime);
       if (docs.get() == nullptr) {
         throw std::logic_error(
             "accepted complete membership lost a segment value");
+      }
+      // The pinned raw value supplies its cardinality. Only membership or
+      // noncanonical live counts need a payment deferred by the preflight.
+      if (!disableCanonicalCountFactsForTests && !isFieldSort() && !isReaderStable()
+          && !scalarCount(segment, Query::isCanonicalCountDomain(segment, incomingDomain))) {
+        // First-K ids save a prefix; the assumed production-sized credit overestimates it.
+        cacheUse->credit((size_t)segment.ord, FilterCache::Work::assumed());
       }
       record(SkipStats::wholeCountHits, SkipStats::wholeTopKCountHits,
              SkipStats::wholeFieldSortHits);
@@ -1043,9 +1153,9 @@ public:
       return {true, std::move(docs), card};
     }
     assert(source == Source::WEIGHT && weight != nullptr);
-    if (weight->needsPrepare()) {
+    if (weight->needsPrepare() && isReaderStable()) {
       auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(prepared);
-      if (!isReaderStable() || cached == nullptr) return {};
+      if (cached == nullptr) return {};
       DocSet* docs = cached->docSet(segment);
       if (cached->outcome()
           == ReaderStablePreparedWeight::CacheOutcome::HIT) {
@@ -1056,14 +1166,13 @@ public:
                SkipStats::wholeFieldSortBuilds);
       }
       return {
-        true, DomainHandle::pinned(docs, lifetime), (int64_t) docs->card()
+        true, DomainHandle::pinned(docs, lifetime).scoped(segment), (int64_t) docs->card()
       };
     }
 
-    assert(fieldSortCacheRoutes.empty()
-           || (size_t)segment.ord < fieldSortCacheRoutes.size());
-    bool routed = fieldSortCacheRoutes.empty()
-        || fieldSortCacheRoutes[(size_t)segment.ord] != 0;
+    if (weight->needsPrepare() && (prepared == nullptr
+        || prepared->domainDependence() != PreparedDomainDependence::QUERY_CANONICAL)) return {};
+
     // Unlike countShortcut's general domains, incomingDomain is effective:
     // parent eligibility already includes liveDocs. Match-all can use its
     // cached card even when it is a bucket rather than canonical liveDocs.
@@ -1073,22 +1182,24 @@ public:
         : weight->countShortcut(segment, incomingDomain);
     auto count = resolveCount(shortcut, std::forward<SupplierFor>(supplierFor));
     // Empty effective counts still need raw residency for Weight omission.
-    bool cacheZero = cacheUse != nullptr && routed
+    bool cacheZero = cacheUse != nullptr
         && shortcut.how == Query::CountHow::METADATA && shortcut.maxMatches == 0;
     if (count && !cacheZero) {
       record(SkipStats::wholeCountConstant, SkipStats::wholeTopKCountConstant,
              SkipStats::wholeFieldSortConstant);
       return {true, {}, *count};
     }
-    // FIELD_SORT routing rejects a cache representation before probe(), so it
-    // neither records an admission sighting nor competes for cache capacity.
-    if (!routed) {
-      recordRoutingBypass();
-      return {};
-    }
     if (cacheUse == nullptr) return {};
-
-    auto probe = cacheUse->probe((size_t) segment.ord);
+    bool canonical = !weight->needsPrepare() && !weight->consumesDomain()
+        && domainDependence == PreparedDomainDependence::QUERY_CANONICAL
+        && Query::isCanonicalCountDomain(segment, incomingDomain);
+    bool scalar = scalarCount(segment, canonical);
+    auto cardinality = scalar ? cacheUse->cardinality((size_t)segment.ord) : std::nullopt;
+    // Known counts and count-first learning need no membership.
+    bool inert = scalar;
+    auto probe = inert ? FilterCache::Probe{} : cacheUse->probe((size_t)segment.ord,
+        observedFieldSort ? cacheUse->work((size_t)segment.ord).observedOnly().forWholeQuery(canonical)
+                            : FilterCache::Work::assumed());
     if (probe.kind() == FilterCache::Probe::Kind::HIT) {
       DomainHandle docs = cacheUse->effectiveDomain(
           (size_t) segment.ord, reader, incomingDomain).pinnedWith(lifetime);
@@ -1098,22 +1209,51 @@ public:
       int64_t card = docs.get()->card();
       return {true, std::move(docs), card};
     }
-    if (probe.kind() == FilterCache::Probe::Kind::BUILD) {
+    if (!inert) cardinality = probe.priorCardinality();
+    bool reuse = canonical && cardinality
+        && (scalar || !disableWholeMembershipBypassReuseForTests);
+    bool build = probe.kind() == FilterCache::Probe::Kind::BUILD;
+    if (!build) {
+      record(SkipStats::wholeCountBypasses,
+             SkipStats::wholeTopKCountBypasses,
+             SkipStats::wholeFieldSortBypasses);
+      if (reuse && !isFieldSort() && !segment.hasDeletes()) {
+        skipCount(SkipStats::wholeMembershipCardinalityCounts);
+        if (scalar) skipCount(SkipStats::canonicalCountFactsRead);
+        return {true, {}, *cardinality};
+      }
+    }
+    bool local = reuse && isTopKCount() && exactCountTopKCandidateDensity(
+            *cardinality, segment.maxDoc(), localDensityInverse)
+        && localMaxCandidatesPerMatch > 0
+        && (int64_t)*cardinality * localMaxCandidatesPerMatch >= shortcut.maxMatches;
+    // Tracked count-first requests learn a scalar without producing a set.
+    bool learn = inert && !cardinality && consumer == WholeMembershipConsumer::TOP_K_COUNT
+        && cacheUse->tracksCardinality((size_t)segment.ord);
+    if (!build && (local || learn) && !cacheZero) {
+      auto guard = MemPool::threadLocalPoolGuard();
+      auto* supplier = supplierFor(*weight);
+      DocSet* domain = incomingDomain ? incomingDomain : segment.liveDocSet();
+      int64_t count = countSegment(guard.pool(), supplier, domain, segment.maxDoc());
+      skipCount(SkipStats::wholeTopKCountLocalCounts);
+      if (learn) recordCount(segment, count);
+      return {true, {}, count};
+    }
+    if (build) {
       if (domainDependence
           != PreparedDomainDependence::QUERY_CANONICAL) {
         throw std::logic_error(
             "whole membership publication requires a query-canonical source");
       }
       auto buildStart = std::chrono::steady_clock::now();
-      auto raw = materializeRawFilter(*weight, nullptr, segment);
-      uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
+      auto raw = materializeRawFilter(*weight, prepared, segment);
       cacheUse->publishRaw(
-          (size_t) segment.ord, probe, std::move(raw), buildCostMicros);
-      DomainHandle docs = cacheUse->effectiveDomain(
-          (size_t) segment.ord, reader, incomingDomain).pinnedWith(lifetime);
-      if (docs.get() == nullptr) return {};
+          (size_t)segment.ord, probe, std::move(raw), elapsedBuildNanos(buildStart));
       record(SkipStats::wholeCountBuilds, SkipStats::wholeTopKCountBuilds,
              SkipStats::wholeFieldSortBuilds);
+      DomainHandle docs = cacheUse->effectiveDomain(
+          (size_t)segment.ord, reader, incomingDomain).pinnedWith(lifetime);
+      if (docs.get() == nullptr) return {};
       int64_t card = docs.get()->card();
       return {
         true, std::move(docs), card
@@ -1122,9 +1262,6 @@ public:
 
     // Probe destruction releases RequestSlot::resolving before the caller
     // constructs and streams its ordinary fallback supplier.
-    record(SkipStats::wholeCountBypasses,
-           SkipStats::wholeTopKCountBypasses,
-           SkipStats::wholeFieldSortBypasses);
     if (cacheZero) {
       record(SkipStats::wholeCountConstant, SkipStats::wholeTopKCountConstant,
              SkipStats::wholeFieldSortConstant);
@@ -1176,13 +1313,31 @@ inline bool shouldOwnFilterValue(FilterSupplierMode mode, int64_t cost,
   std::unreachable();
 }
 
+inline bool filterDensityRoutesToCache(FilterSupplierMode mode, int64_t cost,
+                                        int32_t maxDoc,
+                                        int32_t sparseBatchDensityInverse) {
+  switch (mode) {
+    case FilterSupplierMode::DENSITY_ROUTED:
+      return cost >= maxDoc / kMaskFilterDensityInverse;
+    case FilterSupplierMode::EXHAUSTIVE_CLAUSE:
+      return true;
+    case FilterSupplierMode::SPARSE_BATCH:
+      return sparseBatchDensityInverse > 0
+          && (cost <= maxDoc / sparseBatchDensityInverse
+              || cost >= maxDoc / kMaskFilterDensityInverse);
+  }
+  std::unreachable();
+}
+
 inline Query::ScorerSupplier* filterSupplier(
     MemPool& targetPool, const PreparedSource& source,
     IndexReader& reader, IndexReader::Segment& segment,
     FilterSupplierMode mode = FilterSupplierMode::DENSITY_ROUTED,
     int32_t sparseBatchDensityInverse = 0,
     Query::SupplierExecutionMode executionMode =
-        Query::SupplierExecutionMode::ORDINARY) {
+        Query::SupplierExecutionMode::ORDINARY,
+    FilterCache::Work work = FilterCache::Work::assumed(),
+    Query::Weight* rawWeight = nullptr, float cachedScore = 0.0f) {
   auto& weight = *source.weight;
   auto* prepared = source.prepared.get();
   auto* use = source.cacheUse;
@@ -1193,12 +1348,22 @@ inline Query::ScorerSupplier* filterSupplier(
     use = nullptr;
   }
   if (use != nullptr && use->scope() == FilterKeyScope::READER_STABLE) {
-    if (executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP) {
-      throw std::logic_error(
-          "raw membership cannot consume reader-stable live membership");
-    }
+    // The scope is about the cached value, which is live and is only read by
+    // prepareFilterSources. A source can have raw membership all the same: the
+    // spellings of a text depend on the reader, their documents do not.
     return segmentSource.scorerSupplier(
         targetPool, segment, executionMode);
+  }
+
+  if (use != nullptr) {
+    auto candidate = use->look((size_t) segment.ord);
+    if (candidate && filterDensityRoutesToCache(
+            mode, candidate->card(), segment.maxDoc(), sparseBatchDensityInverse)) {
+      auto hit = use->accept(std::move(*candidate), work);
+      DocSet* docs = executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP
+          ? hit.docSet() : use->effectiveDocSet((size_t) segment.ord, reader);
+      return targetPool.make<DocSetSupplier>(docs, segment, cachedScore);
+    }
   }
 
   // Gate before cache traffic. DENSITY_ROUTED leaves sparse filters on pruned
@@ -1214,39 +1379,36 @@ inline Query::ScorerSupplier* filterSupplier(
       targetPool, segment, executionMode);
   if (uncached == nullptr) return nullptr;
   int64_t cost = uncached->cost();
-  if (use == nullptr
-      || (mode == FilterSupplierMode::DENSITY_ROUTED
-          && cost < segment.maxDoc() / kMaskFilterDensityInverse)
-      || (mode == FilterSupplierMode::SPARSE_BATCH
-          && (sparseBatchDensityInverse <= 0
-              || cost > segment.maxDoc() / sparseBatchDensityInverse
-                  && cost < segment.maxDoc() / kMaskFilterDensityInverse))) {
+  if (use == nullptr || !filterDensityRoutesToCache(
+          mode, cost, segment.maxDoc(), sparseBatchDensityInverse)) {
     return uncached;
   }
 
-  auto probe = use->probe((size_t) segment.ord);
+  auto probe = use->probe((size_t) segment.ord, work);
   if (probe.kind() == FilterCache::Probe::Kind::HIT) {
     DocSet* docs = executionMode
             == Query::SupplierExecutionMode::RAW_MEMBERSHIP
         ? probe.docSet()
         : use->effectiveDocSet((size_t) segment.ord, reader);
-    return targetPool.make<DocSetSupplier>(docs, segment);
+    return targetPool.make<DocSetSupplier>(docs, segment, cachedScore);
   } else if (probe.kind() == FilterCache::Probe::Kind::BUILD) {
     auto buildStart = std::chrono::steady_clock::now();
-    auto raw = materializeRawFilter(weight, prepared, segment);
-    uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
+    auto raw = materializeRawFilter(
+        rawWeight ? *rawWeight : weight, rawWeight ? nullptr : prepared, segment);
+    uint64_t buildCostNanos = elapsedBuildNanos(buildStart);
     use->publishRaw(
-        (size_t) segment.ord, probe, std::move(raw), buildCostMicros);
+        (size_t) segment.ord, probe, std::move(raw), buildCostNanos);
   } else {
     if (mode == FilterSupplierMode::SPARSE_BATCH
         && !disableSparseBatchPostingsFeedForTests) {
       return uncached;
     }
-    if (!shouldOwnFilterValue(
+    if (work.isUnfunded() || !shouldOwnFilterValue(
             mode, cost, segment.maxDoc(), sparseBatchDensityInverse)) {
       return uncached;
     }
-    auto raw = materializeRawFilter(weight, prepared, segment);
+    auto raw = materializeRawFilter(
+        rawWeight ? *rawWeight : weight, rawWeight ? nullptr : prepared, segment);
     use->adoptOwnedRaw((size_t) segment.ord, probe, std::move(raw));
   }
 
@@ -1254,7 +1416,7 @@ inline Query::ScorerSupplier* filterSupplier(
           == Query::SupplierExecutionMode::RAW_MEMBERSHIP
       ? use->rawDocSet((size_t) segment.ord)
       : use->effectiveDocSet((size_t) segment.ord, reader);
-  return targetPool.make<DocSetSupplier>(docs, segment);
+  return targetPool.make<DocSetSupplier>(docs, segment, cachedScore);
 }
 
 inline Query::ScorerSupplier* filterSupplier(
@@ -1263,13 +1425,15 @@ inline Query::ScorerSupplier* filterSupplier(
     FilterSupplierMode mode = FilterSupplierMode::DENSITY_ROUTED,
     int32_t sparseBatchDensityInverse = 0,
     Query::SupplierExecutionMode executionMode =
-        Query::SupplierExecutionMode::ORDINARY) {
+        Query::SupplierExecutionMode::ORDINARY,
+    FilterCache::Work work = FilterCache::Work::assumed(),
+    Query::Weight* rawWeight = nullptr, float cachedScore = 0.0f) {
   PreparedSource source;
   source.weight = &weight;
   source.cacheUse = use;
   return filterSupplier(
       targetPool, source, reader, segment, mode,
-      sparseBatchDensityInverse, executionMode);
+      sparseBatchDensityInverse, executionMode, work, rawWeight, cachedScore);
 }
 
 struct ExactDomainSource {
@@ -1290,14 +1454,13 @@ struct ExactDomainResult {
 
 // Try the separable exact-DocSet route for one segment. At the root, the
 // ordinary exhaustive filter policy may admit/build a source. Beneath an
-// explicit parent domain, only already-resident exact values are accepted:
-// a miss falls back to streaming the complete effective query through that
-// domain instead of materializing unrestricted source sets first.
+// explicit parent domain, ordinary observations can fund canonical raw
+// sources. Unavailable exact values fall back to streaming through the domain.
 inline ExactDomainResult tryExactDomain(
     MemPool& targetPool, std::span<const ExactDomainSource> sources,
     IndexReader& reader, IndexReader::Segment& segment, DocSet* domain) {
   if (domain != nullptr && domain->card() == 0) {
-    return {true, DomainHandle::borrowed(domain)};
+    return {true, DomainHandle::borrowed(domain).scoped(segment)};
   }
 
   std::vector<DocSet*> sets;
@@ -1322,51 +1485,42 @@ inline ExactDomainResult tryExactDomain(
 
     DocSet* exact = nullptr;
     bool matchesNone = false;
-    if (domain != nullptr && source.cacheUse != nullptr) {
-      if (source.cacheUse->scope() == FilterKeyScope::READER_STABLE) {
-        allAvailable = false;
-        continue;
-      }
-      auto probe = source.cacheUse->probe((size_t) segment.ord);
-      if (probe.kind() != FilterCache::Probe::Kind::HIT) {
-        allAvailable = false;
-        continue;
-      }
-      exact = source.cacheUse->effectiveDocSet(
-          (size_t) segment.ord, reader);
+    if (domain != nullptr && source.cacheUse != nullptr
+        && source.cacheUse->scope() == FilterKeyScope::READER_STABLE) {
+      allAvailable = false;
+      continue;
+    }
+    auto work = domain != nullptr && source.cacheUse != nullptr
+        ? source.cacheUse->work((size_t)segment.ord).observedOnly()
+        : FilterCache::Work::assumed();
+    auto* supplier = filterSupplier(
+        targetPool, *source.weight, source.cacheUse, reader, segment,
+        FilterSupplierMode::EXHAUSTIVE_CLAUSE, 0,
+        Query::SupplierExecutionMode::ORDINARY, work);
+    if (supplier == nullptr) {
+      matchesNone = true;
+    } else {
+      exact = supplier->exactDocSet();
       if (exact == nullptr) {
         allAvailable = false;
         continue;
-      }
-    } else {
-      auto* supplier = filterSupplier(
-          targetPool, *source.weight, source.cacheUse,
-          reader, segment, FilterSupplierMode::EXHAUSTIVE_CLAUSE);
-      if (supplier == nullptr) {
-        matchesNone = true;
-      } else {
-        exact = supplier->exactDocSet();
-        if (exact == nullptr) {
-          allAvailable = false;
-          continue;
-        }
       }
     }
 
     if (matchesNone) {
       DocSetBuilder empty(segment.maxDoc());
-      return {true, DomainHandle(empty.build())};
+      return {true, DomainHandle(empty.build()).scoped(segment)};
     }
     sets.push_back(exact);
   }
   if (!allAvailable) return {};
   if (domain != nullptr) sets.push_back(domain);
 
-  if (sets.empty()) return {true, DomainHandle()};
+  if (sets.empty()) return {true, DomainHandle().scoped(segment)};
   if (sets.size() == 1) {
-    return {true, DomainHandle::borrowed(sets[0])};
+    return {true, DomainHandle::borrowed(sets[0]).scoped(segment)};
   }
-  return {true, DomainHandle(DocSet::intersect(sets))};
+  return {true, DomainHandle(DocSet::intersect(sets)).scoped(segment)};
 }
 
 class ExactDomainPlan {
@@ -1374,6 +1528,7 @@ class ExactDomainPlan {
 
 public:
   void add(Query::Weight& weight, FilterCache::Use* cacheUse) {
+    if (cacheUse) cacheUse->observe();
     sources.push_back({ExactDomainSource::Source::WEIGHT, &weight, cacheUse});
   }
 
@@ -1408,70 +1563,66 @@ public:
   }
 };
 
+// Resolve a probe to raw membership. The caller has already chosen to
+// materialize on BYPASS and has enabled request accounting if needed.
+DocSet* populateRawFilter(Query::Weight& weight, Query::Weight::PreparedWeight* prepared,
+                          IndexReader::Segment& segment, FilterCache::Use& use,
+                          FilterCache::Probe& probe);
+
+inline DomainHandle borrowedReaderStableMembership(
+    const PreparedSource& source, IndexReader::Segment& segment,
+    Query::SupplierExecutionMode executionMode = Query::SupplierExecutionMode::ORDINARY) {
+  if (executionMode != Query::SupplierExecutionMode::ORDINARY || !source.cacheUse
+      || source.cacheUse->scope() != FilterKeyScope::READER_STABLE) return {};
+  auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(source.prepared.get());
+  return cached ? DomainHandle::borrowed(cached->docSet(segment)).scoped(segment) : DomainHandle{};
+}
+
 inline DomainHandle materializeEffectiveFilter(
     const PreparedSource& source, IndexReader& reader,
-    IndexReader::Segment& segment, DocSet* domain) {
+    IndexReader::Segment& segment, DocSet* domain,
+    Query::SupplierExecutionMode executionMode = Query::SupplierExecutionMode::ORDINARY) {
   auto& weight = *source.weight;
   auto* prepared = source.prepared.get();
   auto* use = source.cacheUse;
-  if (source.domainDependence != PreparedDomainDependence::QUERY_CANONICAL
-      && use != nullptr
-      && use->scope() != FilterKeyScope::READER_STABLE) {
-    use = nullptr;
+  if (auto docs = borrowedReaderStableMembership(source, segment, executionMode); docs.get()) {
+    assert(domain == nullptr || domain == segment.liveDocSet());
+    return docs;
   }
-  if (use == nullptr) {
-    return DomainHandle(materialize(weight, prepared, segment, domain));
+  if (use == nullptr || use->scope() == FilterKeyScope::READER_STABLE
+      || source.domainDependence != PreparedDomainDependence::QUERY_CANONICAL) {
+    return DomainHandle(materialize(weight, prepared, segment, domain, executionMode)).scoped(segment);
   }
 
-  if (use->scope() == FilterKeyScope::READER_STABLE) {
-    if (auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(prepared)) {
-      DocSet* canonical = segment.liveDocs() == nullptr
-          ? nullptr : &segment.liveDocs()->docset();
-      assert(domain == nullptr || domain == canonical);
-      return DomainHandle::borrowed(cached->docSet(segment));
+  auto effective = [&]() {
+    if (executionMode == Query::SupplierExecutionMode::ORDINARY) {
+      return use->effectiveDomain((size_t)segment.ord, reader, domain);
     }
-    return DomainHandle(materialize(weight, prepared, segment, domain));
-  }
-
-  auto probe = use->probe((size_t) segment.ord);
-  if (probe.kind() == FilterCache::Probe::Kind::HIT) {
-    return use->effectiveDomain((size_t) segment.ord, reader, domain);
-  } else if (probe.kind() == FilterCache::Probe::Kind::BUILD) {
-    auto buildStart = std::chrono::steady_clock::now();
-    auto raw = materializeRawFilter(weight, prepared, segment);
-    uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
-    use->publishRawByproduct(
-        (size_t) segment.ord, probe, std::move(raw), buildCostMicros);
-  } else {
+    auto* raw = use->rawDocSet((size_t)segment.ord);
+    assert(raw != nullptr);
+    if (!domain) return DomainHandle::borrowed(raw).scoped(segment);
+    std::array<DocSet*, 2> sets{raw, domain};
+    return DomainHandle(DocSet::intersect(sets)).scoped(segment);
+  };
+  auto probe = use->probe((size_t)segment.ord);
+  if (probe.kind() == FilterCache::Probe::Kind::HIT) return effective();
+  if (probe.kind() == FilterCache::Probe::Kind::BYPASS) {
     // A non-folded raw materialization is free by-product population. A
     // domain-composed set must never enter the raw cache.
-    if (domain == nullptr
-        && use->wasAdmitted()
-        && !weight.needsScores() && !weight.allowsPruning()) {
+    if (domain == nullptr && use->wasAdmitted() && !weight.needsScores() && !weight.allowsPruning()) {
       auto buildStart = std::chrono::steady_clock::now();
       auto raw = materializeRawFilter(weight, prepared, segment);
-      uint32_t buildCostMicros = elapsedBuildMicros(buildStart);
-      use->offerRaw(
-          (size_t) segment.ord, std::move(raw), buildCostMicros);
-      DocSet* docs = use->effectiveDocSet((size_t) segment.ord, reader);
-      return DomainHandle::borrowed(docs);
+      use->offerRaw((size_t)segment.ord, std::move(raw), elapsedBuildNanos(buildStart));
+      return effective();
     }
-    if (!disableFilterOwnForTests
-        && !weight.needsScores() && !weight.allowsPruning()) {
-      auto raw = materializeRawFilter(weight, prepared, segment);
-      use->adoptOwnedRaw((size_t) segment.ord, probe, std::move(raw));
-      return use->effectiveDomain((size_t) segment.ord, reader, domain);
+    if (disableFilterOwnForTests || weight.needsScores() || weight.allowsPruning()) {
+      return DomainHandle(
+          materialize(weight, prepared, segment, domain, executionMode)).scoped(segment);
     }
-    return DomainHandle(
-        materialize(weight, prepared, segment, domain));
   }
-
-  return use->effectiveDomain((size_t) segment.ord, reader, domain);
+  populateRawFilter(weight, prepared, segment, *use, probe);
+  return effective();
 }
-
-DomainHandle materializeEffectiveFilter(
-    const PreparedSource& source, IndexReader& reader,
-    IndexReader::Segment& segment, DocSet* domain, FilterCache::Probe probe);
 
 inline DomainHandle materializeEffectiveFilter(
     Query::Weight& weight, FilterCache::Use* use, IndexReader& reader,
@@ -1482,44 +1633,51 @@ inline DomainHandle materializeEffectiveFilter(
   return materializeEffectiveFilter(source, reader, segment, domain);
 }
 
-inline std::unique_ptr<DocSet> intersectOwned(std::vector<std::unique_ptr<DocSet>>& sets) {
-  if (sets.empty()) return nullptr;
-  if (sets.size() == 1) return std::move(sets[0]);
-
-  std::vector<DocSet*> ptrs;
-  ptrs.reserve(sets.size());
-  for (auto& set : sets) {
-    ptrs.push_back(set.get());
-  }
-  return DocSet::intersect(ptrs);
-}
-
-inline std::unique_ptr<DocSet> materializeIntersection(std::span<const PreparedSource> sources,
-                                                       IndexReader::Segment& segment,
-                                                       DocSet* domain) {
-  std::vector<std::unique_ptr<DocSet>> sets;
-  sets.reserve(sources.size());
-  for (auto& source : sources) {
-    sets.push_back(materialize(source.segmentSource(), segment, domain));
-  }
-  return intersectOwned(sets);
-}
-
 inline DomainHandle materializeEffectiveIntersection(
     std::span<const PreparedSource> sources, IndexReader& reader,
-    IndexReader::Segment& segment, DocSet* domain) {
+    IndexReader::Segment& segment, DocSet* domain,
+    Query::SupplierExecutionMode executionMode = Query::SupplierExecutionMode::ORDINARY) {
   std::vector<DomainHandle> sets;
-  std::vector<DocSet*> ptrs;
   sets.reserve(sources.size());
+  for (auto& source : sources) {
+    sets.push_back(materializeEffectiveFilter(source, reader, segment, domain, executionMode));
+  }
+  return DomainHandle::intersect(sets);
+}
+
+// domain AND NOT (union of sources), under the live-filtered domain contract:
+// a null domain is every doc of a segment without deletes. Each source is
+// materialized inside the domain through its filter cache use, exactly like a
+// filter clause, so a cached exclusion is reused rather than re-run. The
+// result is never null: callers install it as a required domain supplier.
+inline DomainHandle materializeEffectiveExclusion(
+    std::span<const PreparedSource> sources, IndexReader& reader,
+    IndexReader::Segment& segment, DomainHandle domain) {
+  DocSet* base = domain.get(segment);
+  assert(base != nullptr || !segment.hasDeletes());
+  std::vector<DomainHandle> excluded;
+  std::vector<DocSet*> ptrs;
+  excluded.reserve(sources.size());
   ptrs.reserve(sources.size());
   for (auto& source : sources) {
-    sets.push_back(materializeEffectiveFilter(
-        source, reader, segment, domain));
-    ptrs.push_back(sets.back().get());
+    // A reader-stable value holds the exclusion's membership in the canonical
+    // live domain it was prepared in, a superset of its restriction to a
+    // filtered base. Subtracting that superset removes exactly the excluded
+    // docs of the base, so it is borrowed whole instead of being handed a
+    // non-canonical domain it cannot honor.
+    DomainHandle set = borrowedReaderStableMembership(source, segment);
+    if (!set.get()) set = materializeEffectiveFilter(source, reader, segment, base);
+    if (set.get() == nullptr) {
+      set = DomainHandle(materialize(
+          source.segmentSource(), segment, base)).scoped(segment);
+    }
+    if (set.get()->card() > 0) {
+      ptrs.push_back(set.get());
+      excluded.push_back(std::move(set));
+    }
   }
-  if (ptrs.empty()) return {};
-  if (ptrs.size() == 1) return std::move(sets[0]);
-  return DomainHandle(DocSet::intersect(ptrs));
+  if (excluded.empty() && base != nullptr) return domain;
+  return DomainHandle(DocSet::andNot(base, ptrs, segment.maxDoc())).scoped(segment);
 }
 
 } // namespace luxir::QueryPrep

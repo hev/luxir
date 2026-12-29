@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
+#include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
 
 #include "luxir/reader/Postings.h"
@@ -20,8 +22,9 @@ TEST(UnpartitionedByteIdentityTest, DefaultMergeCorpus) {
   schema->fieldTypeMap["body"] = std::make_shared<TextFieldType>(
       "body", FieldType::INDEX_DOCS_FREQS_POSITIONS);
   TestIndex index;
+  test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(index.snapshots, schema);
-  index.iw->mergePolicy->setMergeFactor(1000);
+  index.iw->setMergeFactor(1000);
   // This test's contract is the UNPARTITIONED byte format; keep it serial
   // regardless of the debug-build tiny default thresholds.
   index.iw->termPartitionMinBytes = INT64_MAX;
@@ -43,7 +46,7 @@ TEST(UnpartitionedByteIdentityTest, DefaultMergeCorpus) {
   const char* dumpPath = std::getenv("LUXIR_BYTE_DUMP");
   if (dumpPath == nullptr) return;
   uint64_t segId = index.reader->segments()[0].segInfo.seg_id;
-  std::string prefix = Postings::getIndexFileNamePrefix(segId);
+  std::string prefix = Postings::getIndexFileNamePrefix(segId, 1);
   std::vector<Directory::FileInfo> infos;
   index.dir.listFiles(infos);
   std::vector<std::string> files;
@@ -54,7 +57,9 @@ TEST(UnpartitionedByteIdentityTest, DefaultMergeCorpus) {
   for (const auto& name : files) {
     if (!name.starts_with(prefix)) continue;
     auto input = index.dir.openFile(name);
-    std::string_view bytes = input->read();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    auto bytes = hold;
     uint64_t nameLen = name.size();
     uint64_t byteLen = bytes.size();
     dump.write((const char*) &nameLen, sizeof(nameLen));

@@ -212,7 +212,7 @@ TEST_F(DocFormatTest, defaultProjectionReturnsEveryRetrievableField) {
   // Every document has a request birth. The default projection leaves it out;
   // an explicit name retrieves it.
   ch.index(flatdoc("id", std::string("b4"), "title_t", std::string("versioned")),
-           UpdateMessage::COMMIT, /*overwrite=*/true);
+           UpdateMessage::COMMIT);
   auto req = localReq(ch.getSearchEngine());
   req->collection("main").topDocs("q").matchQuery("title_t", "versioned").limit(-1);
   req->execute();
@@ -266,6 +266,25 @@ TEST_F(DocFormatTest, defaultProjectionScorePlacementFollowsFormat) {
   }
 }
 
+TEST_F(DocFormatTest, zeroScoresArePresentInAScoreColumn) {
+  CollectionHelper ch;
+  indexBooks(ch);
+  auto req = localReq(ch.getSearchEngine());
+  ASSERT_TRUE(api::read_json(req->rawRequest(), R"({"ops":{"q":{"top_docs":{
+    "query":{"constant_score":{"score":0,"query":{"all":true}}},
+    "fields":["id"],"get_scores":true,"limit":-1}}}})", req->mr));
+  req->execute(1);
+  ASSERT_OK(req);
+  const auto* dl = req->docList("q");
+  ASSERT_NE(dl, nullptr);
+  const auto& scores = std::get<api::ColFloat>(dl->columns.find("_score_")->kind);
+  ASSERT_EQ(3u, scores.v.size());
+  for (float score : scores.v) {
+    EXPECT_EQ(0.0f, score);
+    EXPECT_NE(scores.missing_val, score);
+  }
+}
+
 // Discovery reads each segment's own metadata, so a dynamic field held by
 // only one segment appears only on that segment's documents.  Vector columns
 // are never part of the default projection; naming one returns it.
@@ -303,7 +322,7 @@ TEST_F(DocFormatTest, wildcardFieldsFollowDocumentFormat) {
   indexBooks(ch);
   ch.index(flatdoc("id", std::string("b5"), "title_t", std::string("wildcards"),
                    "emb_v", std::vector<float>{1, 0}),
-           UpdateMessage::COMMIT, /*overwrite=*/true);
+           UpdateMessage::COMMIT);
 
   auto req = localReq(ch.getSearchEngine());
   req->collection("main").topDocs("q").allQuery()
@@ -917,10 +936,16 @@ TEST_F(DocFormatTest, readerCapturesSchemaAfterPhysicalOpen) {
   indexBooks(ch);
   auto writer = ch.getIndexWriter();
   auto before = writer->snapshots.readers.getReader();
+  // Publications open no reader, so the search reopens; the schema published
+  // during that open lands after it.
+  Signal::listen("indexReaderPreparing", [](void*, void*, void*) -> void* {
+    throw std::runtime_error("injected publication open failure");
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("indexReaderPreparing"); });
   ASSERT_TRUE(ch.index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
   std::shared_ptr<Schema> published;
   Signal::listen("indexReaderOpened", [&](void* source, void*, void*) -> void* {
-    if (source == &writer->snapshots.readers) {
+    if (source == &writer->snapshots.readers && !published) {
       SchemaBuilder b;
       b.field("added").type = api::FieldDef::FieldClass::STRING;
       published = b.set(ch.collection());

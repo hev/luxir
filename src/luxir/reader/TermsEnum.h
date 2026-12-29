@@ -3,121 +3,138 @@
 
 #pragma once
 
+#include "luxir/reader/SegmentCore.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/codec/PackedTail.h"
 #include "luxir/codec/StreamVByte.h"
 #include "PostingsReader.h"
 #include "Postings.h"
+#include "PostingsGroupTable.h"
+#include "ReaderErrors.h"
 #include "SkipStats.h"
+#include "TermFreqStats.h"
 #include "TrieReader.h"
+#include "luxir/util/screaming.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace luxir {
+class ReadRound;
+
+// Seeks and enumerates the terms of one field, loading postings metadata on demand.
 class TermsEnum {
   friend class DocsEnum;
+  friend class ScanTermsEnum;
+  friend class TermReadResolver;
 
-  InputStream termsIS;
-  MemPool& pool;
-  PostingsReader& postingsReader;
+  InputStream termsIS;  // Dictionary blocks for this field.
+  SegmentCore& segmentCore;
 
-  const SegFieldInfo& fieldInfo;
+  const field_parts::Terms* termData;  // Null for a field without a dictionary.
+  const field_parts::IndexedTotals& totals;  // Field-wide indexed counts.
+  FieldType::flag_type flags;
 
   // currTerm's buffer holds a full PackedTerm plus COPY_SLACK, and the index
   // files are padded past every term block, so a short copy into currTerm may
   // move a fixed COPY_SLACK bytes: gcc inlines that as one vector move, with no
   // libc call.
   static constexpr size_t COPY_SLACK = 16;
+  static_assert(COPY_SLACK <= kReadViewSlack);
   static constexpr size_t TERM_BUFFER_BYTES =
       PackedTerm::getMemSize(PackedTerm::MAX_BYTES) + COPY_SLACK;
-  void copyIntoTerm(char* dst, const char* src, size_t len) {
+  LUXIR_INLINE void copyIntoTerm(char* dst, const char* src, size_t len) {
     assert(dst >= (char*) currTerm.ptr()
            && dst + std::max(len, COPY_SLACK) <= (char*) currTerm.ptr() + TERM_BUFFER_BYTES);
     if (len <= COPY_SLACK) memcpy(dst, src, COPY_SLACK);
     else memcpy(dst, src, len);
   }
 
-  PackedTerm currTerm;
+  PackedTerm currTerm;  // Buffer for the reconstructed current term.
   int32_t ordInBlock = -1; // the term number local to the current block
   // Bytes currTerm shares with the term immediately before it, in full-term
   // coordinates.  Only an in-block advance can report a nonzero value; see
   // sharedPrefixLen().
   int32_t sharedLen = 0;
 
-  // block-level information
+  // Information for the current term block.
 
-  PackedTerm startingTerm;
+  PackedTerm startingTerm = PackedTerm(nullptr);  // First term in the loaded block.
   int32_t termBlockIndex = -1; // what term block are we currently in
-  int64_t startingOrd = 0;
-  int32_t maxOrdInBlock = -1;
-  int64_t locOfDocsForTermBlock;  // absolute location... field offset + block offset
-  int64_t locOfPositionsForTermBlock;  // absolute location... field offset + block offset
-  const char* termHashes;
+  int64_t startingOrd = 0;  // Ordinal of the block's first term.
+  int32_t maxOrdInBlock = -1;  // Local ordinal of the last term.
+  int64_t locOfDocsForTermBlock = 0;  // Offset within the run's docs stream.
+  int64_t locOfPositionsForTermBlock = 0;  // Offset within the run's positions stream.
+  const char* termHashes = nullptr;  // One hash byte per term in the block.
   uint8_t blockPrefixLen = 0;
-  uint32_t pulsedMask = 0;
+  uint32_t pulsedMask = 0;  // One bit per term with inline postings.
 
   const char* prefixLens = nullptr;
   const char* suffixLens = nullptr;
   const char* suffixBlob = nullptr;
-  // Start of the suffix bytes for the next in-block advance.  Suffixes are
-  // stored back to back in dictionary order and every in-block movement steps
-  // exactly one ord, so a running cursor replaces a prefix-summed start table.
+  // Start of the next suffix. Advances consume consecutive suffix lengths
+  // and carry this cursor instead of keeping a table of starts.
   const char* suffixCursor = nullptr;
-  const char* metadataRuns = nullptr;
-  const char* blockEnd = nullptr;
+  const char* metadataRuns = nullptr;  // Start of the metadata run lengths.
+  const char* blockLimit = nullptr;  // End of the supplied block: bounds the metadata runs.
   uint32_t suffixBytesTotal = 0;
 
-  const char* docsEndRun = nullptr;
+  const char* docsSizeRun = nullptr;
   const char* packedBlocksRun = nullptr;
+  const char* groupFrontierRun = nullptr;  // Per-term byte lengths of group frontiers.
   const char* dfRun = nullptr;
   const char* ttfCodeRun = nullptr;
   const char* posOffRun = nullptr;
   const char* termImpactRun = nullptr;
   const char* pulsedRun = nullptr;
-  uint32_t docsEndRunLen = 0;
+  uint32_t docsSizeRunLen = 0;
   uint32_t packedBlocksRunLen = 0;
+  uint32_t groupFrontierRunLen = 0;
   uint32_t dfRunLen = 0;
   uint32_t ttfCodeRunLen = 0;
   uint32_t posOffRunLen = 0;
   uint32_t termImpactRunLen = 0;
   uint32_t pulsedRunLen = 0;
+  bool pulsedHasBase = false;  // A vint base precedes the pulsed SVB values.
+  uint32_t pulsedBase = 0;
   // Start of term impactCursorOrd's frontier in termImpactRun, so in-order
   // access skips one frontier per term instead of all earlier ones.
   const char* impactCursor = nullptr;
   int32_t impactCursorOrd = 0;
 
-  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> docsEnds{};
+  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> docsEnds{};  // Prefix sums of the docs sizes.
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> packedBlockCounts{};
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> docFreqs{};
   std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> ttfCodes{};
-  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> posOffsets{};
+  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE + 1> posOffsets{};  // Block-relative starts and end.
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE * 2> pulsedValues{};
   bool statsDecoded = false;
   bool postingsDecoded = false;
   bool metadataRunsParsed = false;
 
-  // term index level
-  const uint64_t* termBlockOffsets = nullptr;
-  InputStream trieIS;
-  const char* trieBase;
+  // Dictionary routing data.
+  const char* blockOffsets = nullptr;  // Packed block starts within termsIS.
+  uint64_t blockOffsetMask = 0;
+  uint8_t blockOffsetBits = 0;
+  const char* trieBase = nullptr;  // Start of the trie bytes.
   int32_t numTermBlocks = 0;
-  const TermRangeRow* rangeRows = nullptr;
-  const TermRangeRow* row = nullptr;
-  int32_t rangeCount = 0;
-  int64_t rowLastTermOrd = -1;
-  int32_t rowEndBlockOrd = 0;  // one past the current row's last block ord
-  // Current row's bases/filenums, cached as enum-local members by selectRow so
-  // the per-block and per-term hot paths never chase the row pointer.
-  int64_t rowTermsBase = 0;
-  int64_t rowDocsBase = 0;
-  int64_t rowPosBase = 0;
-  uint32_t rowDocsFile = 0;
-  uint32_t rowPosFile = 0;
+  const field_parts::TermRun* runs = nullptr;
+  const field_parts::TermRun* run = nullptr;  // The selected dictionary run.
+  int32_t runCount = 0;
+  int64_t runLastTermOrd = -1;  // Last term ordinal in the current run.
+  int32_t runEndBlockOrd = 0;  // one past the current run's last block ord
+  bool runDocsHeld = false;  // The selected run's docs stream has been acquired.
+  bool runPositionsHeld = false;  // The selected run's positions stream has been acquired.
+  InputStream runDocs;
+  InputStream runPositions;
 
 public:
   struct BlockEstimate {
@@ -137,6 +154,7 @@ public:
     InputStream docIS;
     InputStream posIS;
     EncodedImpactFrontier termImpactFrontier;
+    // Offsets are relative to docIS and posIS, respectively.
     int64_t docsStart = 0;
     int64_t docsEnd = 0;
     int64_t posStart = 0;
@@ -150,67 +168,188 @@ public:
     bool hasPositions = false;
   };
 
-  // fieldInfo is not copied and should remain valid throughout the lifetime of this TermsEnum and any related classes such as DocsEnum
-  TermsEnum(MemPool& pool, PostingsReader& postingsReader, const SegFieldInfo& fieldInfo) : pool(pool), postingsReader(postingsReader), fieldInfo(fieldInfo) {
-    unused(this->pool, this->postingsReader);
-    currTerm = PackedTerm(pool.alloc(TERM_BUFFER_BYTES), 0);
-    if (fieldInfo.nTerms == 0) return;
-    termsIS = postingsReader.getInputStreamSeek(fieldInfo.termBlockIndexLoc);
-    // The writers pad the terms stream so this table starts 8-aligned (see
-    // PostingsWriter::finalizeField), which is what lets us read it in place.
-    assert((termsIS.offset() & 7) == 0);
-    termBlockOffsets = reinterpret_cast<const uint64_t*>(termsIS.ptr());
-    trieIS = postingsReader.getInputStreamSeek(fieldInfo.trieLoc);
-    trieBase = trieIS.ptr();
+  struct Exact {};  // Catalog-only entry; supplied views carry their own lifetime.
 
-    if (!fieldInfo.rangeTableLoc.isNull()) {
-      InputStream tableIS = postingsReader.getInputStreamSeek(fieldInfo.rangeTableLoc);
-      assert((tableIS.offset() & 7) == 0);
-      const auto* header = reinterpret_cast<const TermRangeTableHeader*>(tableIS.ptr());
-      rangeCount = (int32_t) header->nRanges;
-      numTermBlocks = (int32_t) header->totalBlocks;
-      assert(rangeCount > 0 && numTermBlocks > 0);
-      rangeRows = reinterpret_cast<const TermRangeRow*>(header + 1);
-    } else {
-      numTermBlocks = (int32_t) (((fieldInfo.nTerms - 1) / Postings::TERMS_BLOCK_SIZE) + 1);
-      rangeCount = 1;
-      // Pool-allocated (not a member) so the address survives moves of this
-      // enum; the hot paths read the cached row* members, not this struct.
-      rangeRows = pool.make<TermRangeRow>(TermRangeRow{
-          0, 0, 0, fieldInfo.docsLoc, fieldInfo.posLoc, fieldInfo.termsLoc, 0, 0});
+  struct BlockPart {
+    int32_t ordinal;
+    field_parts::Slice slice;
+  };
+
+  struct PostingsFacts {
+    PostingsState state;  // Scalars and borrowed frontier only; streams are unbound.
+    field_parts::Slice docs;
+    field_parts::Slice positions;
+
+    void postingsParts(bool needDocs, bool needPositions, auto&& emit) const {
+      if (needDocs && docs.bytes) emit(docs, PartKind::DOCS);
+      if (needPositions && positions.bytes) emit(positions, PartKind::POSITIONS);
     }
-#ifndef NDEBUG
-    // readTermBlock reuses termsIS across rows: every row's terms region must
-    // share the block-index stream.
-    for (int32_t i = 0; i < rangeCount; i++) {
-      assert(rangeRows[i].termsBase.filenum() == fieldInfo.termBlockIndexLoc.filenum());
+
+    // Supplied term views become zero-based streams; no storage is accessed.
+    void bindDocs(ReadView view = {});
+    void bindPositions(ReadView view = {});
+  };
+
+  struct InvalidPostingsExtent : SegmentCorruptError {
+    using SegmentCorruptError::SegmentCorruptError;
+  };
+
+private:
+  [[gnu::always_inline]] TermsEnum(char* termBuffer, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
+      : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
+        flags(fieldInfo.flags), currTerm(termBuffer, 0) {
+    if (!termData) return;
+    numTermBlocks = fieldInfo.termBlockCount();
+    blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
+    blockOffsetMask = LinearPack::mask64(blockOffsetBits);
+    runCount = (int32_t)termData->runs.size();
+    runs = termData->runs.data();
+    selectRun(runs);
+  }
+
+public:
+  // The decoded record, file owners and owners of supplied views must outlive their borrowers.
+  [[gnu::always_inline]] TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Exact)
+      : TermsEnum(pool.alloc(TERM_BUFFER_BYTES), reader, fieldInfo) {}
+
+
+  TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
+      : TermsEnum(pool, reader, fieldInfo, Exact{}) {
+    if (!termData) return;
+    auto offsets = termData->blockOffsets(numTermBlocks);
+    termsIS = streamThrough(termData->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+    auto navigation = segmentCore.adjacentSlices(std::array{
+        SegmentCore::TypedSlice{offsets, PartKind::TERM_OFFSETS},
+        SegmentCore::TypedSlice{{offsets.end(), termData->trieBytes}, PartKind::TERM_TRIE}});
+    blockOffsets = navigation[0].data();
+    trieBase = navigation[1].data();
+  }
+
+  void routingParts(auto&& emit) const {
+    if (!termData) return;
+    auto offsets = termData->blockOffsets(numTermBlocks);
+    emit(offsets, PartKind::TERM_OFFSETS);
+    emit(field_parts::termTrie(offsets, termData->trieBytes), PartKind::TERM_TRIE);
+  }
+
+  void bindRouting(ReadView offsets, ReadView trie);
+  void bindBlockOffsets(ReadView offsets);
+  void bindTrie(ReadView trie);
+  void discardRouting() noexcept { blockOffsets = trieBase = nullptr; }
+  int32_t routeBlock(std::string_view target) const;
+  BlockPart blockPart(int32_t blockOrdinal) const;
+  void bindBlock(const BlockPart& part, ReadView view);
+
+  struct OrdinalBlock {
+    const field_parts::TermRun* run;
+    int32_t ordinal;
+  };
+
+  OrdinalBlock blockForOrd(int32_t targetOrd) const {
+    auto* selected = run;
+    if (targetOrd < selected->firstTermOrd || targetOrd > runLastTermOrd) [[unlikely]] {
+      selected = checkedRunForOrd(targetOrd);
     }
-#endif
-    selectRow(rangeRows);
+    return {selected, selected->blockForTerm(targetOrd)};
+  }
+
+  uint64_t offsetBit(int64_t blockOrdinal) const { return blockOrdinal * blockOffsetBits; }
+
+  std::pair<uint64_t, uint64_t> offsetWindow(int32_t blockOrdinal, uint64_t firstBit) const {
+    uint64_t endBit = offsetBit(std::min<int64_t>((int64_t)blockOrdinal + 2, numTermBlocks));
+    return {firstBit / 8, (endBit + 7) / 8 - firstBit / 8};
+  }
+
+  struct BlockExtent {
+    uint64_t start = 0;
+    uint64_t bytes = 0; // Zero denotes an unresolved extent.
+  };
+
+  BlockExtent blockExtent(int32_t blockOrdinal, const char* offsets) const {
+    return blockExtent(blockOrdinal, offsets, offsetBit(blockOrdinal));
+  }
+
+  // Offsets were checked when pinned. Return a validated extent relative to the blocks part.
+  BlockExtent blockExtent(int32_t blockOrdinal, const char* offsets, uint64_t firstBit) const {
+    uint64_t dictionaryBytes = termData->dictionaryBytes;
+    uint64_t start = 0;
+    uint64_t end = dictionaryBytes;
+    if (blockOffsetBits) {
+      start = LinearPack::select64AtBit(offsets, firstBit, blockOffsetMask);
+      if (blockOrdinal + 1 < numTermBlocks) {
+        end = LinearPack::select64AtBit(offsets, firstBit + blockOffsetBits, blockOffsetMask);
+      }
+    }
+    checkBlockExtent(blockOrdinal, start, end);
+    return {start, end - start};
+  }
+
+  // The caller has checked that the view covers the routed block's extent.
+  void bindBlock(OrdinalBlock block, ReadView view) {
+    if (run != block.run) [[unlikely]] selectRun(block.run);
+    termBlockIndex = block.ordinal;
+    InputStream input(view.data(), view.data() + view.size());
+    decodeTermBlock(input, view.data() + view.size());
+  }
+
+  void postingsFacts(PostingsFacts& result);
+  void discardBlock() noexcept;
+
+  // The keys must all route to this block. Emit hits with the cursor positioned.
+  void probeSortedBlock(size_t size, auto&& keyAt, auto&& emit) {
+    if (size == 1) {
+      emit(0, seekInBlock(keyAt(0)));
+      return;
+    }
+    for (size_t i = 0; i < size;) {
+      auto cursor = (std::string_view)term();
+      auto cmp = cursor <=> keyAt(i);
+      if (cmp < 0) {
+        if (ordInBlock == maxOrdInBlock) {
+          for (; i < size; ++i) emit(i, false);
+          return;
+        }
+        readNextTermInBlock();
+      } else if (cmp > 0) {
+        size_t next = (size_t)screaming::gallopLowerBound((int64_t)i + 1, (int64_t)size, cursor, keyAt);
+        for (; i < next; ++i) emit(i, false);
+      } else {
+        emit(i++, true);
+      }
+    }
+  }
+
+  // Whole parts a postings walk may need, including streams acquired on demand.
+  static void wholeReadParts(const DecodedFieldRecord& field, auto&& emit) {
+    auto* terms = field.terms();
+    if (!terms) return;
+    emit(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    emit(field.termTrie(), PartKind::TERM_TRIE);
+    emit(terms->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+    for (const auto& run : terms->runs) {
+      if (run.docs) emit(run.docs, PartKind::DOCS);
+      if (run.positions) emit(run.positions, PartKind::POSITIONS);
+    }
   }
 
   int64_t numTerms() const {
-    return fieldInfo.nTerms;
-  }
-
-  int32_t docsWithField() const {
-    return fieldInfo.docsWithField;
+    return totals.numTerms;
   }
 
   /// sumDocFreq is a field-level stat:
   /// The docFreq of a term is the number of documents it appears in. sumDocFreq is the sum across all terms in this field.
-  /// If sumDocFreq() == docsWithField() then every document contains only one term (or the same term repeated.)  May be
+  /// If sumDocFreq() equals the record's docsWithField, every doc contains only one term (possibly repeated). May be
   /// useful for detecting single-valued fields even if they were not marked as such.
   int64_t sumDocFreq() const {
-    return fieldInfo.sumDocFreq;
+    return totals.sumDocFreq;
   }
 
   /// sumTotalTermFreq is a field-level stat:
   /// termFreq is the number of times the term appears in a single document.
   /// totalTermFreq is the number of times the term appears across all documents in this segment.
-  /// sumTotalTermFreq is the sum of totalTermFreq for all terms in this field (i.e. number of tokens indexed)
+  /// Sum of totalTermFreq for all terms: token counts for text, posting codes for sparse vectors.
   int64_t sumTotalTermFreq() const {
-    return fieldInfo.sumTotalTermFreq;
+    return totals.sumTotalTermFreq;
   }
 
   int32_t numBlocks() const {
@@ -225,100 +364,168 @@ public:
   // The enum is therefore left in a state where only ord-indexed accessors are
   // meaningful: callers must not read term() afterwards, and must re-enter
   // through a seek (every one of which reloads a block) before advancing.
+  // Covers the terms in [firstOrd, endOrd) and reads only their blocks.
   template <class F>
-  void forEachDocFreq(F&& callback) {
-    for (termBlockIndex = 0; termBlockIndex < numTermBlocks; termBlockIndex++) {
-      readTermBlock();
+  void forEachDocFreq(int64_t firstOrd, int64_t endOrd, F&& callback) {
+    if (firstOrd >= endOrd || !seekBlockOf(firstOrd)) return;
+    for (;;) {
       decodeStats();
-      for (int32_t i = 0; i <= maxOrdInBlock; i++) {
+      int32_t first = (int32_t)std::max<int64_t>(firstOrd - startingOrd, 0);
+      int32_t last = (int32_t)std::min<int64_t>(endOrd - 1 - startingOrd, maxOrdInBlock);
+      for (int32_t i = first; i <= last; i++) {
         ordInBlock = i;
         callback(ord(), (int32_t)docFreqs[(size_t)ordInBlock]);
       }
+      if (startingOrd + maxOrdInBlock + 1 >= endOrd || ++termBlockIndex >= numTermBlocks) return;
+      readTermBlock();
     }
   }
 
-  int64_t dictionaryBytes() const {
-    if (fieldInfo.nTerms == 0) return 0;
-    assert(fieldInfo.termBlockIndexLoc.filenum() == fieldInfo.termsLoc.filenum());
-    assert(fieldInfo.termBlockIndexLoc.offset() >= fieldInfo.termsLoc.offset());
-    uint64_t bytes = fieldInfo.termBlockIndexLoc.offset() - fieldInfo.termsLoc.offset();
-    assert(bytes <= INT64_MAX);
-    return (int64_t) bytes;
+  // Whether there is a term block `ahead` blocks after this one and its first
+  // term passes. The enum does not move.
+  template <class F>
+  bool laterBlockStarts(int32_t ahead, F&& passes) const {
+    return ahead < numTermBlocks - termBlockIndex
+        && passes((std::string_view) firstTermForNextBlock(termBlockIndex + ahead));
   }
 
-  // One estimate per `stride` term blocks of each range row: the sampled
-  // block's leading term and the postings bytes up to the next sample.  The
-  // dictionary does not record where a row's last block ends, so the row's last
-  // sample is charged the row's average per block (an estimate from the field
-  // stats when the row has a single sample).
-  std::vector<BlockEstimate> estimateTermBlocks(int32_t stride = 1) const {
+  int32_t termsLeftInBlock() const { return maxOrdInBlock - ordInBlock + 1; }
+
+  // Read only the docFreqs of the next count terms, including the current one.
+  // Like addShortLists, advances to the last ordinal without reconstructing
+  // its text. A run of more than one term must finish the block.
+  TermFreqStats readDocFreqs(int32_t count) {
+    assert(count > 0 && count <= termsLeftInBlock());
+    decodeStats();
+    int32_t end = ordInBlock + count;
+    TermFreqStats result{.terms = count};
+    for (; ordInBlock < end; ++ordInBlock) {
+      int32_t freq = (int32_t) docFreqs[(size_t)ordInBlock];
+      result.sum += freq;
+      result.largest = std::max(result.largest, freq);
+    }
+    --ordInBlock;
+    return result;
+  }
+
+  // Visits the heavy terms of the run just consumed by readDocFreqs.
+  template <class F>
+  void forEachHeavyInRun(int32_t count, int32_t cutoff, F&& callback) const {
+    int32_t first = ordInBlock + 1 - count;
+    int64_t firstOrd = ord() + 1 - count;
+    for (int32_t i = first; i <= ordInBlock; ++i) {
+      int32_t freq = (int32_t)docFreqs[(size_t)i];
+      if (freq > cutoff) callback(firstOrd + (i - first), freq);
+    }
+  }
+
+  // Sets the docs of the next `count` terms of this block, the current one
+  // first, in a bitset over the segment. A list with full docs blocks is not
+  // read: its state goes to longList. Leaves the enum on the last of the terms,
+  // whose text exists only for a count of 1: past that, only leaving the block
+  // through nextTerm() or a seek is meaningful. Returns the docFreq sum.
+  template <class F>
+  int64_t addShortLists(int32_t count, std::span<uint64_t> bits, int32_t maxDoc, F&& longList) {
+    assert(count > 0 && count <= termsLeftInBlock());
+    assert(bits.size() * 64 >= (size_t) maxDoc);
+    decodeStats();
+    decodePostings();
+    int32_t end = ordInBlock + count;
+    uint32_t pulsedStride = FieldType::hasPositions(flags) ? 2 : 1;
+    const uint32_t* pulsed = pulsedValues.data() + pulsedStride
+        * (uint32_t) std::popcount(pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
+    std::array<int32_t, PackedTail::MAX_VALUES> docs;
+    int64_t sumDocFreq = 0;
+    for (int32_t i = ordInBlock; i < end; i++) {
+      uint32_t docFreq = docFreqs[(size_t) i];
+      sumDocFreq += docFreq;
+      if (pulsedMask & (1u << (uint32_t) i)) {
+        uint32_t doc = pulsedBase + *pulsed;
+        pulsed += pulsedStride;
+        if (doc >= (uint32_t) maxDoc) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
+        bits[doc >> 6] |= 1ULL << (doc & 63);
+        continue;
+      }
+      if (docFreq >= (uint32_t) Postings::DOCS_BLOCK_SIZE) {
+        ordInBlock = i;
+        longList(docsState());
+        continue;
+      }
+      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, PartKind::DOCS, runDocsHeld);
+      auto* tail = (const uint8_t*) runDocs.ptr(
+          locOfDocsForTermBlock + (int64_t) (i == 0 ? 0 : docsEnds[(size_t) i - 1]));
+      PackedTail::decodeDocs(tail, PackedTail::readHeader(tail), docFreq, UINT32_MAX, docs.data());
+      uint32_t last = 0;
+      for (uint32_t j = 0; j < docFreq; j++) last = std::max(last, (uint32_t) docs[j]);
+      if (last >= (uint32_t) maxDoc) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
+      for (uint32_t j = 0; j < docFreq; j++) {
+        bits[(uint32_t) docs[j] >> 6] |= 1ULL << (docs[j] & 63);
+      }
+    }
+    ordInBlock = end - 1;
+    return sumDocFreq;
+  }
+
+  int64_t dictionaryBytes() const {
+    return termData ? (int64_t)termData->dictionaryBytes : 0;
+  }
+
+  // The next run starts at this run's block end, or the field ends there.
+  static int32_t runEndBlock(std::span<const field_parts::TermRun> runs, int32_t run, int32_t blocks) noexcept {
+    return run + 1 < (int32_t)runs.size() ? runs[run + 1].firstBlockOrd : blocks;
+  }
+
+  // Each run contributes samples at its own stride, starting at its first block.
+  static int32_t sampleCount(std::span<const field_parts::TermRun> runs, int32_t blocks, int32_t stride) noexcept {
+    int32_t count = 0;
+    for (int32_t run = 0; run < (int32_t)runs.size(); ++run) {
+      count += 1 + (runEndBlock(runs, run, blocks) - runs[run].firstBlockOrd - 1) / stride;
+    }
+    return count;
+  }
+
+  // One estimate per stride of term blocks. The next sample's offsets, or
+  // the exact ends of this run's streams, delimit the sampled postings.
+  std::vector<BlockEstimate> estimateTermBlocks(int32_t stride = 1) {
     assert(stride >= 1);
     std::vector<BlockEstimate> blocks;
-    blocks.reserve((size_t) (numTermBlocks / stride + rangeCount));
-    for (int32_t rangeOrd = 0; rangeOrd < rangeCount; rangeOrd++) {
-      const TermRangeRow& sourceRow = rangeRows[rangeOrd];
-      int32_t firstBlock = (int32_t) sourceRow.firstBlockOrd;
-      int32_t endBlock = rangeOrd + 1 < rangeCount
-          ? (int32_t) rangeRows[rangeOrd + 1].firstBlockOrd : numTermBlocks;
+    if (!termData) return blocks;
+    blocks.reserve((size_t)sampleCount(termData->runs, numTermBlocks, stride));
+    for (int32_t runOrd = 0; runOrd < runCount; runOrd++) {
+      const auto& sourceRun = runs[runOrd];
+      int32_t firstBlock = sourceRun.firstBlockOrd;
+      int32_t endBlock = runEndBlock(termData->runs, runOrd, numTermBlocks);
       int32_t count = endBlock - firstBlock;
       assert(count > 0);
       int32_t samples = (count - 1) / stride + 1;
 
       std::vector<uint64_t> docsOffsets((size_t) samples);
       std::vector<uint64_t> posOffsets((size_t) samples);
-      InputStream input = postingsReader.getInputStream(sourceRow.termsBase.filenum());
+      if (!blockOffsets && blockOffsetBits)
+        blockOffsets = segmentCore.slice(termData->blockOffsets(numTermBlocks), PartKind::TERM_OFFSETS).data();
       size_t outputBase = blocks.size();
       for (int32_t i = 0; i < samples; i++) {
         int32_t blockOrd = firstBlock + i * stride;
-        input.seek(blockLocation(&sourceRow, blockOrd));
+        OperationReadScope sample;
+        auto part = blockPart(blockOrd);
+        auto bytes = sample.scope.pin(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole());
+        InputStream input(bytes.data(), bytes.data() + bytes.size());
         PackedTerm first = input.readPackedTerm();
         blocks.push_back({std::string(first.data(), first.size()), 0});
         docsOffsets[(size_t) i] = input.readVlong();
-        posOffsets[(size_t) i] = input.readVlong();
+        posOffsets[(size_t) i] =
+            FieldType::hasPositions(flags) ? input.readVlong() : 0;
       }
 
-      uint64_t precedingBytes = 0;
-      for (int32_t i = 0; i + 1 < samples; i++) {
-        assert(docsOffsets[(size_t) i + 1] >= docsOffsets[(size_t) i]);
-        assert(posOffsets[(size_t) i + 1] >= posOffsets[(size_t) i]);
-        uint64_t bytes = docsOffsets[(size_t) i + 1] - docsOffsets[(size_t) i]
-            + posOffsets[(size_t) i + 1] - posOffsets[(size_t) i];
-        blocks[outputBase + (size_t) i].bytes = bytes;
-        precedingBytes += bytes;
+      for (int32_t i = 0; i < samples; i++) {
+        uint64_t docsEnd = i + 1 < samples ? docsOffsets[(size_t)i + 1]
+            : sourceRun.docs.bytes;
+        uint64_t posEnd = i + 1 < samples ? posOffsets[(size_t)i + 1]
+            : sourceRun.positions.bytes;
+        assert(docsEnd >= docsOffsets[(size_t)i] && posEnd >= posOffsets[(size_t)i]);
+        blocks[outputBase + (size_t)i].bytes = docsEnd - docsOffsets[(size_t)i]
+            + posEnd - posOffsets[(size_t)i];
       }
-      if (samples > 1) {
-        uint64_t precedingBlocks = (uint64_t) (samples - 1) * (uint64_t) stride;
-        uint64_t lastBlocks = (uint64_t) count - precedingBlocks;
-        blocks.back().bytes = (uint64_t) ((unsigned __int128) precedingBytes * lastBlocks
-                                          / precedingBlocks);
-        continue;
-      }
-      uint64_t lastDocsOffset = docsOffsets.back();
-      uint64_t lastPosOffset = posOffsets.back();
-      uint64_t finalBytes;
-      if (!fieldInfo.rangeTableLoc.isNull()) {
-        assert(sourceRow.docsBytes >= lastDocsOffset);
-        assert(sourceRow.posBytes >= lastPosOffset);
-        finalBytes = sourceRow.docsBytes - lastDocsOffset
-            + sourceRow.posBytes - lastPosOffset;
-      } else {
-        // A single untabled row is the whole field, which the stats size
-        // better than the file tail (later fields' postings follow it).
-        assert(fieldInfo.sumDocFreq >= 0 && fieldInfo.sumTotalTermFreq >= 0);
-        auto addEstimate = [&](uint64_t values, uint64_t bytesPerValue) {
-          uint64_t bytes = values > UINT64_MAX / bytesPerValue
-              ? UINT64_MAX : values * bytesPerValue;
-          finalBytes = UINT64_MAX - finalBytes < bytes
-              ? UINT64_MAX : finalBytes + bytes;
-        };
-        finalBytes = 0;
-        addEstimate((uint64_t) fieldInfo.sumDocFreq,
-                    FieldType::hasFreqs(fieldInfo.flags) ? 10 : 5);
-        if (FieldType::hasPositions(fieldInfo.flags)) {
-          addEstimate((uint64_t) fieldInfo.sumTotalTermFreq, 5);
-        }
-      }
-      blocks.back().bytes = finalBytes;
     }
     assert(stride > 1 || (int32_t) blocks.size() == numTermBlocks);
     return blocks;
@@ -380,7 +587,7 @@ public:
     assert(ordInBlock >= 0);
     decodeStats();
     uint64_t ttf = docFreqs[(size_t) ordInBlock];
-    if (FieldType::hasFreqs(fieldInfo.flags)) {
+    if (FieldType::hasFreqs(flags)) {
       ttf += ttfCodes[(size_t) ordInBlock];
     }
     assert(ttf <= INT64_MAX);
@@ -395,7 +602,7 @@ public:
   }
 
   // The whole-term (norm, maxTf) Pareto frontier stored in the term block
-  // metadata (see PostingsWriter.flushTerms): the source for a scorer's
+  // metadata (see TextWriter::flushTerms): the source for a scorer's
   // global max score - never derived by walking postings.  Returns the
   // number of frontier points appended to norms/tfs.
   int32_t readTermImpactFrontier(std::vector<int32_t>& norms, std::vector<int32_t>& tfs) {
@@ -422,7 +629,7 @@ public:
   }
 
   bool hasTermImpacts() const {
-    return FieldType::hasFreqs(fieldInfo.flags) && FieldType::hasPositions(fieldInfo.flags);
+    return FieldType::hasFreqs(flags);
   }
 
   EncodedImpactFrontier currentTermImpactFrontierSpan() {
@@ -448,48 +655,112 @@ public:
     return {start, (uint32_t) (p - start)};
   }
 
+  // External positions [start, end) within the run, empty when none are stored.
+  std::pair<int64_t, int64_t> positionsExtent() {
+    assert(ordInBlock >= 0);
+    if (!FieldType::hasPositions(flags)) return {};
+    decodePostings();
+    uint64_t start = posOffsets[(size_t) ordInBlock];
+    uint64_t end = posOffsets[(size_t) ordInBlock + 1];
+    assert(start <= end && (uint64_t) locOfPositionsForTermBlock + end <= run->positions.bytes);
+    return {locOfPositionsForTermBlock + (int64_t) start, locOfPositionsForTermBlock + (int64_t) end};
+  }
+
+  // Exact docs suffix extent for callers that need to request it as a range.
+  // A cursor with the docs stream already available gets the length from its table.
+  int64_t groupMetadataBytes() {
+    int64_t bytes = PostingsGroupTable::metadataBytes(
+        docFreq(), FieldType::hasFreqs(flags), FieldType::hasPositions(flags), 0);
+    if (bytes != 0 && groupFrontierRunLen != 0) {
+      const uint32_t* first = docFreqs.data();
+      const uint32_t* current = first + ordInBlock;
+      auto grouped = [](uint32_t df) { return df >= Postings::DOCS_BLOCK_SIZE; };
+      uint32_t before = (uint32_t) std::count_if(first, current, grouped);
+      uint32_t count = before + (uint32_t) std::count_if(current, first + blockTermCount(), grouped);
+      std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> sizes;
+      decodeSVBRun(groupFrontierRun, groupFrontierRunLen, sizes.data(), count);
+      bytes += sizes[before];
+    }
+    return bytes;
+  }
+
   PostingsState postingsState() {
+    assert(termsIS.ptr() != nullptr);
+    return capturePostings<true>();
+  }
+
+  // The run holding the current term: the extent a windowed reader stays within.
+  const field_parts::TermRun& dictionaryRun() const { return *run; }
+
+  // For docs-only consumers: the run's positions stream is neither read nor
+  // bound, so the state supports only a DOCS-tier enum.
+  PostingsState docsState() {
+    assert(termsIS.ptr() != nullptr);
+    return capturePostings<true, false>();
+  }
+
+protected:
+  template<bool BindWhole, bool BindPositions = true>
+  [[gnu::always_inline]] PostingsState capturePostings() {
     assert(ordInBlock >= 0);
     decodePostings();
+    decodeStats();
 
+    size_t index = (size_t) ordInBlock;
     PostingsState state;
-    state.hasFreqs = FieldType::hasFreqs(fieldInfo.flags);
-    state.hasPositions = FieldType::hasPositions(fieldInfo.flags);
+    state.hasFreqs = FieldType::hasFreqs(flags);
+    state.hasPositions = FieldType::hasPositions(flags);
     state.termOrdinal = ord();
-    state.docFreq = docFreq();
-    state.packedBlockCount = packedBlockCount();
-    state.totalTermFreq = totalTermFreq();
+    state.docFreq = (int32_t) docFreqs[index];
+    assert(packedBlockCounts[index] <= (uint32_t) INT32_MAX);
+    state.packedBlockCount = (int32_t) packedBlockCounts[index];
+    uint64_t ttf = docFreqs[index] + (state.hasFreqs ? ttfCodes[index] : 0);
+    assert(ttf <= INT64_MAX);
+    state.totalTermFreq = (int64_t) ttf;
     state.termImpactFrontier = currentTermImpactFrontierSpan();
 
     uint64_t startOffset = ordInBlock == 0 ? 0 : docsEnds[(size_t) ordInBlock - 1];
     uint64_t endOffset = docsEnds[(size_t) ordInBlock];
     assert(endOffset >= startOffset);
     assert(startOffset <= INT64_MAX && endOffset <= INT64_MAX);
-    state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
-    state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
+    if constexpr (BindWhole) {
+      state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
+      state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
+    } else {
+      state.docsEnd = (int64_t)(endOffset - startOffset);
+    }
 
-    if (state.docsStart == state.docsEnd) {
+    // A pulsed term (Postings::pulses) has no docs stream; its doc is
+    // pulsedDoc, and its position is pulsedPos when it has only one.  Any
+    // other positions are read from posIS like a docs-stream term's.
+    bool pulsed = state.docsStart == state.docsEnd;
+    bool inlinePosition = pulsed && state.totalTermFreq == 1;
+    if (pulsed) {
       assert((pulsedMask & (1u << (uint32_t) ordInBlock)) != 0);
+      assert(Postings::pulses(state.docFreq));
       uint32_t pulsedOrd = std::popcount(
           pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
       uint32_t valueIndex = pulsedOrd * (state.hasPositions ? 2u : 1u);
-      state.pulsedDoc = (int32_t) pulsedValues[valueIndex];
-      if (state.hasPositions) {
+      state.pulsedDoc = (int32_t) (pulsedBase + pulsedValues[valueIndex]);
+      if (state.hasPositions && inlinePosition) {
         state.pulsedPos = (int32_t) pulsedValues[valueIndex + 1];
       }
-    } else {
-      state.docIS = postingsReader.getInputStream(rowDocsFile);
+    } else if constexpr (BindWhole) {
+      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, PartKind::DOCS, runDocsHeld);
+      state.docIS = runDocs;
       state.docIS.seek(state.docsStart);
-      if (state.hasPositions) {
+    }
+    if (state.hasPositions && !inlinePosition) {
+      if constexpr (BindWhole && BindPositions) {
+        if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, PartKind::POSITIONS, runPositionsHeld);
         state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
-        state.posIS = postingsReader.getInputStream(rowPosFile);
+        state.posIS = runPositions;
         state.posIS.seek(state.posStart);
       }
     }
     return state;
   }
 
-protected:
   static void skipEncodedImpactFrontier(const char*& p, const char* end) {
     uint32_t count = InputStream::readVint(p, end);
     for (uint32_t j = 0; j < count; j++) {
@@ -499,9 +770,24 @@ protected:
     }
   }
 
-  uint32_t readMetadataRunLen(const char*& p, const char* end) {
-    uint32_t code = InputStream::readVint(p, end);
-    assert((code & 1u) == 0);
+  // Byte length of a metadata run. Its alternate encoding flag goes to
+  // `alternate`; runs without one never set it.
+  template<bool Checked>
+  uint32_t readMetadataRunLen(const char*& p, const char* end, bool* alternate = nullptr) {
+    uint32_t code;
+    if constexpr (Checked) {
+      InputStream input(p, end);
+      code = input.checkedVint();
+      p = input.ptr();
+      if (!alternate && (code & 1u)) throw SegmentCorruptError("invalid term metadata run flag");
+    } else {
+      code = InputStream::readVint(p, end);
+    }
+    if (alternate) {
+      *alternate = (code & 1u) != 0;
+    } else {
+      assert((code & 1u) == 0);
+    }
     return code >> 1u;
   }
 
@@ -515,59 +801,55 @@ protected:
   }
 
   void parseMetadataRuns() {
-    if (metadataRunsParsed) {
-      return;
-    }
+    if (!metadataRunsParsed) parseMetadataRunsSlow();
+  }
+
+  // These lengths are at most three bytes on valid dictionary blocks.
+  template<bool Checked = false>
+#if defined(__GNUC__) && !defined(__clang__)
+  [[gnu::optimize("no-tree-loop-vectorize")]]
+#endif
+  [[gnu::noinline]] void parseMetadataRunsSlow() {
     // Metadata run lengths are parsed only when a stats or postings accessor
     // asks for them.  This keeps block entry and pure term scans on the
-    // hashes/lengths/suffix path.  See PostingsWriter.flushTerms for the
+    // hashes/lengths/suffix path.  See TextWriter::flushTerms for the
     // byte-length code and run order.  A zero byte length marks an all-default
-    // run for docsEnd/packedBlocks/df/ttfCode/posOff; pulsedRun still uses
+    // run for docsSize/packedBlocks/groupFrontier/df/ttfCode/posOff; pulsedRun still uses
     // zero length only for the existing empty-payload case.
+    const char* end = blockLimit;
     const char* p = metadataRuns;
-    docsEndRunLen = readMetadataRunLen(p, blockEnd);
-    packedBlocksRunLen = readMetadataRunLen(p, blockEnd);
-    dfRunLen = readMetadataRunLen(p, blockEnd);
-    ttfCodeRunLen = FieldType::hasFreqs(fieldInfo.flags) ? readMetadataRunLen(p, blockEnd) : 0;
-    posOffRunLen = FieldType::hasPositions(fieldInfo.flags) ? readMetadataRunLen(p, blockEnd) : 0;
-    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, blockEnd) : 0;
-    pulsedRunLen = readMetadataRunLen(p, blockEnd);
+    docsSizeRunLen = readMetadataRunLen<Checked>(p, end);
+    packedBlocksRunLen = readMetadataRunLen<Checked>(p, end);
+    groupFrontierRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    dfRunLen = readMetadataRunLen<Checked>(p, end);
+    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen<Checked>(p, end) : 0;
+    pulsedRunLen = readMetadataRunLen<Checked>(p, end, &pulsedHasBase);
 
-    docsEndRun = p;
-    p += docsEndRunLen;
-    assert(p <= blockEnd);
-    packedBlocksRun = p;
-    p += packedBlocksRunLen;
-    assert(p <= blockEnd);
-    dfRun = p;
-    p += dfRunLen;
-    assert(p <= blockEnd);
-    if (FieldType::hasFreqs(fieldInfo.flags)) {
-      ttfCodeRun = p;
-      p += ttfCodeRunLen;
-      assert(p <= blockEnd);
-    } else {
-      ttfCodeRun = nullptr;
+    uint64_t packedBlocksOffset = docsSizeRunLen;
+    uint64_t groupFrontierOffset = packedBlocksOffset + packedBlocksRunLen;
+    uint64_t dfOffset = groupFrontierOffset + groupFrontierRunLen;
+    uint64_t ttfCodeOffset = dfOffset + dfRunLen;
+    uint64_t posOffOffset = ttfCodeOffset + ttfCodeRunLen;
+    uint64_t termImpactOffset = posOffOffset + posOffRunLen;
+    uint64_t pulsedOffset = termImpactOffset + termImpactRunLen;
+    uint64_t bytes = pulsedOffset + pulsedRunLen;
+    if (p > end || bytes > (uint64_t) (end - p)) [[unlikely]] {
+      static const SegmentReadContext context;
+      context.invalid("term metadata runs outside dictionary block");
     }
-    if (FieldType::hasPositions(fieldInfo.flags)) {
-      posOffRun = p;
-      p += posOffRunLen;
-      assert(p <= blockEnd);
-    } else {
-      posOffRun = nullptr;
-    }
-    if (hasTermImpacts()) {
-      termImpactRun = p;
-      p += termImpactRunLen;
-      assert(p <= blockEnd);
-    } else {
-      termImpactRun = nullptr;
-    }
+
+    docsSizeRun = p;
+    packedBlocksRun = p + packedBlocksOffset;
+    groupFrontierRun = p + groupFrontierOffset;
+    dfRun = p + dfOffset;
+    ttfCodeRun = FieldType::hasFreqs(flags) ? p + ttfCodeOffset : nullptr;
+    posOffRun = FieldType::hasPositions(flags) ? p + posOffOffset : nullptr;
+    termImpactRun = hasTermImpacts() ? p + termImpactOffset : nullptr;
     impactCursor = termImpactRun;
     impactCursorOrd = 0;
-    pulsedRun = p;
-    p += pulsedRunLen;
-    assert(p <= blockEnd);
+    pulsedRun = p + pulsedOffset;
     metadataRunsParsed = true;
   }
 
@@ -578,16 +860,17 @@ protected:
     }
     uint32_t keyBytes = svbKeyBytes(count);
     assert(runLen >= keyBytes);
-    uint8_t* dataEnd = svb_decode_avx_simple(out, (uint8_t*) run, (uint8_t*) run + keyBytes, count);
+    [[maybe_unused]] uint8_t* dataEnd = svb_decode_avx_simple(out, (uint8_t*) run, (uint8_t*) run + keyBytes, count);
     assert(dataEnd == (uint8_t*) run + runLen);
   }
 
   void decodeStats() {
-    if (statsDecoded) {
-      return;
-    }
+    if (!statsDecoded) decodeStatsSlow();
+  }
+
+  [[gnu::noinline]] void decodeStatsSlow() {
     // Tier 1 metadata: term statistics only.  This decodes df and, for fields
-    // with freqs, ttfCode.  It deliberately does not touch docsEnd,
+    // with freqs, ttfCode.  It deliberately does not touch docsSize,
     // packedBlocks, posOff, or pulsed values, so stats-only callers do not pay
     // to open postings.
     parseMetadataRuns();
@@ -597,7 +880,7 @@ protected:
     } else {
       decodeSVBRun(dfRun, dfRunLen, docFreqs.data(), n);
     }
-    if (FieldType::hasFreqs(fieldInfo.flags)) {
+    if (FieldType::hasFreqs(flags)) {
       if (ttfCodeRunLen == 0) {
         std::fill_n(ttfCodes.begin(), n, 0);
       } else {
@@ -613,27 +896,24 @@ protected:
   }
 
   void decodePostings() {
-    if (postingsDecoded) {
-      return;
-    }
-    // Tier 2 metadata: data needed to construct DocsEnum.  docsEnd supplies
-    // trailer-free docs slices, packedBlocks describes their packed codec
-    // blocks, posOff supplies positions starts, and pulsedRun supplies inline
-    // doc/pos payloads for single-occurrence terms.
+    if (!postingsDecoded) decodePostingsSlow();
+  }
+
+  [[gnu::noinline]] void decodePostingsSlow() {
+    // Tier 2 metadata: docs slices, packed block counts, positions extents,
+    // and the inline doc/pos payloads of pulsed terms.
     parseMetadataRuns();
     uint32_t n = blockTermCount();
-    if (docsEndRunLen == 0) {
+    if (docsSizeRunLen == 0) {
       assert((pulsedMask & validPulsedMask()) == validPulsedMask());
       std::fill_n(docsEnds.begin(), n, 0);
     } else {
-      const char* p = docsEndRun;
-      const char* end = docsEndRun + docsEndRunLen;
-      uint64_t prevDocsEnd = 0;
+      const char* p = docsSizeRun;
+      const char* end = docsSizeRun + docsSizeRunLen;
+      uint64_t docsEnd = 0;
       for (uint32_t i = 0; i < n; i++) {
-        uint64_t docsEnd = InputStream::readVlong(p, end);
-        assert(docsEnd >= prevDocsEnd);
+        docsEnd += InputStream::readVlong(p, end);
         docsEnds[i] = docsEnd;
-        prevDocsEnd = docsEnd;
       }
       assert(p == end);
     }
@@ -644,14 +924,14 @@ protected:
       decodeSVBRun(packedBlocksRun, packedBlocksRunLen, packedBlockCounts.data(), n);
     }
 
-    if (FieldType::hasPositions(fieldInfo.flags)) {
+    if (FieldType::hasPositions(flags)) {
       if (posOffRunLen == 0) {
-        std::fill_n(posOffsets.begin(), n, 0);
+        std::fill_n(posOffsets.begin(), n + 1, 0);
       } else {
         const char* p = posOffRun;
         const char* end = posOffRun + posOffRunLen;
         uint64_t posOffset = 0;
-        for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i <= n; i++) {
           posOffset += InputStream::readVlong(p, end);
           posOffsets[i] = posOffset;
         }
@@ -660,8 +940,11 @@ protected:
     }
 
     uint32_t pulsedTerms = std::popcount(pulsedMask & validPulsedMask());
-    uint32_t pulsedCount = pulsedTerms * (FieldType::hasPositions(fieldInfo.flags) ? 2u : 1u);
-    decodeSVBRun(pulsedRun, pulsedRunLen, pulsedValues.data(), pulsedCount);
+    uint32_t pulsedCount = pulsedTerms * (FieldType::hasPositions(flags) ? 2u : 1u);
+    const char* data = pulsedRun;
+    const char* end = data + pulsedRunLen;
+    pulsedBase = pulsedHasBase ? InputStream::readVint(data, end) : 0;
+    decodeSVBRun(data, (uint32_t) (end - data), pulsedValues.data(), pulsedCount);
     postingsDecoded = true;
   }
 
@@ -701,127 +984,154 @@ protected:
   uint64_t posOffset() {
     assert(ordInBlock >= 0);
     decodePostings();
-    assert(FieldType::hasPositions(fieldInfo.flags));
+    assert(FieldType::hasPositions(flags));
     return posOffsets[(size_t) ordInBlock];
   }
 
   uint32_t pulsedValueIndex() {
     assert(isPulsed());
     uint32_t pulsedOrd = std::popcount(pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
-    return pulsedOrd * (FieldType::hasPositions(fieldInfo.flags) ? 2u : 1u);
+    return pulsedOrd * (FieldType::hasPositions(flags) ? 2u : 1u);
   }
 
   int32_t pulsedDoc() {
     decodePostings();
-    return (int32_t) pulsedValues[pulsedValueIndex()];
+    return (int32_t) (pulsedBase + pulsedValues[pulsedValueIndex()]);
   }
 
   int32_t pulsedPos() {
     decodePostings();
-    assert(FieldType::hasPositions(fieldInfo.flags));
+    assert(FieldType::hasPositions(flags));
     return (int32_t) pulsedValues[pulsedValueIndex() + 1];
   }
 
-  const TermRangeRow* rowForBlock(int32_t blockOrd) const {
-    assert(blockOrd >= 0 && blockOrd < numTermBlocks);
-    const TermRangeRow* end = rangeRows + rangeCount;
-    const TermRangeRow* found = std::upper_bound(
-        rangeRows, end, (uint32_t) blockOrd,
-        [](uint32_t value, const TermRangeRow& candidate) {
-          return value < candidate.firstBlockOrd;
-        });
-    assert(found != rangeRows);
-    return found - 1;
+  InputStream streamThrough(field_parts::Slice slice, PartKind kind) const {
+    auto bytes = segmentCore.slice(slice, kind);
+    return {bytes.data(), bytes.data() + bytes.size()};
   }
 
-  const TermRangeRow* rowForTerm(int64_t termOrd) const {
-    assert(termOrd >= 0 && termOrd < fieldInfo.nTerms);
-    const TermRangeRow* end = rangeRows + rangeCount;
-    const TermRangeRow* found = std::upper_bound(
-        rangeRows, end, (uint64_t) termOrd,
-        [](uint64_t value, const TermRangeRow& candidate) {
-          return value < candidate.firstTermOrd;
-        });
-    assert(found != rangeRows);
-    return found - 1;
+  // Keep first-use acquisition out of the inlined postings-state path.
+  [[gnu::noinline]] void acquireRunStream(InputStream& stream, field_parts::Slice part, PartKind kind, bool& held) {
+    stream = part ? streamThrough(part, kind) : InputStream();
+    held = true;
   }
 
-  // Cold: rows change at most once per range (N <= 8) over a whole-field
-  // iteration, and never for untabled fields.  Kept out of line so the row
-  // bookkeeping adds nothing to readTermBlock's hot code footprint.
-  [[gnu::noinline]] void reselectRowForBlock(int32_t blockOrd) {
-    selectRow(rowForBlock(blockOrd));
+  // Kept out of line so switching runs adds nothing to the block decode path.
+  [[gnu::noinline]] void reselectRunForBlock(int32_t blockOrd) {
+    auto key = blockOrd + 1;
+    auto start = [](const auto& candidate) { return candidate.firstBlockOrd; };
+    selectRun(findRun(key, start));
   }
 
-  void selectRow(const TermRangeRow* selected) {
-    row = selected;
-    int32_t rangeOrd = (int32_t) (row - rangeRows);
-    bool hasNext = rangeOrd + 1 < rangeCount;
-    rowLastTermOrd = hasNext
-        ? (int64_t) rangeRows[rangeOrd + 1].firstTermOrd - 1
-        : fieldInfo.nTerms - 1;
-    rowEndBlockOrd = hasNext
-        ? (int32_t) rangeRows[rangeOrd + 1].firstBlockOrd : numTermBlocks;
-    rowTermsBase = (int64_t) row->termsBase.offset();
-    rowDocsBase = (int64_t) row->docsBase.offset();
-    rowPosBase = (int64_t) row->posBase.offset();
-    rowDocsFile = row->docsBase.filenum();
-    rowPosFile = row->posBase.filenum();
+  template <class Key, class Start>
+  const field_parts::TermRun* findRun(Key key, Start start) const {
+    return findRun(key, start, run);
   }
 
-  int64_t blockLocation(const TermRangeRow* selected, int32_t blockOrd) const {
-    uint64_t offset = termBlockOffsets[blockOrd];
-    assert(offset <= INT64_MAX);
-    return (int64_t) selected->termsBase.offset() + (int64_t) offset;
+  template <class Key, class Start>
+  const field_parts::TermRun* findRun(Key key, Start start, const field_parts::TermRun* from) const {
+    if (key <= start(*from)) {
+      // Random backward seek.
+      return std::lower_bound(runs, from, key,
+          [&](const auto& candidate, Key ordinal) { return start(candidate) < ordinal; }) - 1;
+    }
+    return runs + screaming::gallopLowerBound(
+        from - runs + 1, runCount, key, [&](int64_t i) { return start(runs[i]); }) - 1;
   }
 
-  PackedTerm firstTermForBlock(int32_t blockOrd) const {
-    const TermRangeRow* selected = rowForBlock(blockOrd);
-    InputStream input = postingsReader.getInputStream(selected->termsBase.filenum());
-    return input.readPackedTerm(blockLocation(selected, blockOrd));
+  const field_parts::TermRun* runForOrd(int64_t targetOrd, const field_parts::TermRun* from) const {
+    return findRun(targetOrd + 1, [](const auto& candidate) { return candidate.firstTermOrd; }, from);
+  }
+
+  void checkBlockOrdinal(int32_t blockOrdinal) const;
+  size_t bindGuideBlock(int32_t blockOrdinal, ReadView remaining);
+  BlockPart checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const;
+  const field_parts::TermRun* checkedRunForOrd(int32_t targetOrd) const;
+  [[noreturn]] static void invalidBlockOffsets();
+
+  void checkBlockExtent(int32_t blockOrdinal, uint64_t start, uint64_t end) const {
+    if (start >= end || end > termData->dictionaryBytes || end - start > Postings::MAX_TERM_BLOCK_BYTES
+        || (blockOrdinal == 0 && start != 0)) [[unlikely]] {
+      invalidBlockOffsets();
+    }
+  }
+
+  void selectRun(const field_parts::TermRun* selected) {
+    run = selected;
+    bool hasNext = run + 1 != runs + runCount;
+    runLastTermOrd = hasNext ? (run + 1)->firstTermOrd - 1 : totals.numTerms - 1;
+    runEndBlockOrd = hasNext ? (run + 1)->firstBlockOrd : numTermBlocks;
+    runDocsHeld = false;
+    runPositionsHeld = false;
+  }
+
+  // Offset of a term block within termsIS. Blocks are contiguous across runs.
+  int64_t blockOffset(int32_t block) const {
+    assert(block >= 0 && block < numTermBlocks);
+    return (int64_t) LinearPack::select64(blockOffsets, (uint32_t) block, blockOffsetBits, blockOffsetMask);
+  }
+
+
+  PackedTerm firstTermForNextBlock(int32_t nextBlock) const {
+    return termsIS.readPackedTerm(blockOffset(nextBlock));
   }
 
   // Seeks to termBlockIndex and reads the eager block-entry state from the
-  // format written by PostingsWriter.flushTerms: header values, hash pointer,
+  // format written by TextWriter::flushTerms: header values, hash pointer,
   // prefix/suffix length run pointers, suffix blob pointer, and metadata start.
   // It does not parse metadata run byte lengths or decode any stats/postings
   // metadata.  Those happen on demand in decodeStats and decodePostings.
   void readTermBlock() {
-    // Common case (and always, for a single row): the block stays on the
-    // current row; only re-resolve on a row boundary.  The whole dictionary
-    // (all ranges' terms, the block-offset array, the trie) lives in one
-    // stream, so termsIS never needs reopening - only seeking.
-    if (termBlockIndex < (int32_t) row->firstBlockOrd
-        || termBlockIndex >= rowEndBlockOrd) [[unlikely]] {
-      reselectRowForBlock(termBlockIndex);
+    assert(termsIS.ptr() != nullptr);
+    termsIS.seek(blockOffset(termBlockIndex));
+    decodeTermBlock(termsIS, termsIS.ptr(
+        termBlockIndex + 1 < numTermBlocks ? blockOffset(termBlockIndex + 1) : termsIS.size()));
+  }
+
+  // Both entries decode the supplied stream; its end bounds the metadata runs.
+  template<bool Bounded = false>
+  [[gnu::always_inline]] void decodeTermBlock(InputStream& input, const char* end) {
+    blockLimit = end;
+    if (termBlockIndex < run->firstBlockOrd
+        || termBlockIndex >= runEndBlockOrd) [[unlikely]] {
+      reselectRunForBlock(termBlockIndex);
     }
-    termsIS.seek(rowTermsBase + (int64_t) termBlockOffsets[termBlockIndex]);
-    startingOrd = (int64_t) row->firstTermOrd
-        + (int64_t) (termBlockIndex - (int32_t) row->firstBlockOrd) * Postings::TERMS_BLOCK_SIZE;
+    startingOrd = run->firstTermForBlock(termBlockIndex);
     ordInBlock = 0;
     maxOrdInBlock = (int32_t) std::min<int64_t>(Postings::TERMS_BLOCK_SIZE - 1,
-                                                rowLastTermOrd - startingOrd);
-    int64_t blockEndOffset;
-    if (termBlockIndex + 1 >= numTermBlocks) {
-      blockEndOffset = (int64_t) fieldInfo.termBlockIndexLoc.offset();
-    } else if (termBlockIndex + 1 < rowEndBlockOrd) {
-      blockEndOffset = rowTermsBase + (int64_t) termBlockOffsets[termBlockIndex + 1];
-    } else {
-      // Blocks are contiguous across rows, so the next block starts the
-      // immediately following row.
-      assert(row + 1 == rowForBlock(termBlockIndex + 1));
-      blockEndOffset = blockLocation(row + 1, termBlockIndex + 1);
-    }
-    blockEnd = termsIS.ptr(blockEndOffset);
+                                                runLastTermOrd - startingOrd);
 
-    // see PostingsWriter.flushTerms
-    startingTerm = termsIS.readPackedTerm();
-    locOfDocsForTermBlock = rowDocsBase + (int64_t) termsIS.readVlong();
-    locOfPositionsForTermBlock = rowPosBase + (int64_t) termsIS.readVlong();
-    blockPrefixLen = (uint8_t) termsIS.readByte();
-    memcpy(&pulsedMask, termsIS.ptr(), sizeof(pulsedMask));
-    termsIS.skip(sizeof(pulsedMask));
-    suffixBytesTotal = termsIS.readVint();
+    // see TextWriter::flushTerms
+    auto vlong = [&] {
+      if constexpr (Bounded) return input.checkedVlong();
+      else return input.readVlong();
+    };
+    startingTerm = (Bounded) ? input.checkedPackedTerm() : input.readPackedTerm();
+    locOfDocsForTermBlock = (int64_t)vlong();
+    locOfPositionsForTermBlock = 0;
+    if (FieldType::hasPositions(flags)) {
+      locOfPositionsForTermBlock = (int64_t)vlong();
+    }
+    if constexpr (Bounded) input.require(2);
+    blockPrefixLen = (uint8_t) input.readByte();
+    uint8_t pulsedMaskCode = (uint8_t) input.readByte();
+    if constexpr (Bounded) {
+      if (pulsedMaskCode > Postings::PULSED_MASK_EXPLICIT) {
+        throw SegmentCorruptError("invalid term block pulse mask code");
+      }
+    }
+    if (pulsedMaskCode == Postings::PULSED_MASK_EXPLICIT) {
+      if constexpr (Bounded) input.require(sizeof(pulsedMask));
+      memcpy(&pulsedMask, input.ptr(), sizeof(pulsedMask));
+      input.skip(sizeof(pulsedMask));
+    } else {
+      if constexpr (!Bounded) {
+        assert(pulsedMaskCode == Postings::PULSED_MASK_NONE || pulsedMaskCode == Postings::PULSED_MASK_ALL);
+      }
+      pulsedMask = pulsedMaskCode == Postings::PULSED_MASK_ALL ? validPulsedMask() : 0;
+    }
+    suffixBytesTotal = (Bounded) ? input.checkedVint() : input.readVint();
+    if constexpr (Bounded) input.require(3 * maxOrdInBlock + 1 + (int64_t)suffixBytesTotal);
 
     copyIntoTerm((char*) currTerm.ptr(), (const char*) startingTerm.ptr(), startingTerm.memorySize());
     // The block's first term is not delta-coded against anything, so nothing is
@@ -829,27 +1139,27 @@ protected:
     sharedLen = 0;
 
     // remember, then skip over the term hashes... one byte per hash.
-    termHashes = termsIS.ptr();
-    termsIS.skip(maxOrdInBlock+1);  // ords are 0 based, so add 1 for the number of them. maxOrdInBlock is also inclusive (not one past the end)
+    termHashes = input.ptr();
+    input.skip(maxOrdInBlock+1);  // ords are 0 based, so add 1 for the number of them. maxOrdInBlock is also inclusive (not one past the end)
 
-    prefixLens = termsIS.ptr();
-    termsIS.skip(maxOrdInBlock);
-    suffixLens = termsIS.ptr();
-    termsIS.skip(maxOrdInBlock);
-    suffixBlob = termsIS.ptr();
+    prefixLens = input.ptr();
+    input.skip(maxOrdInBlock);
+    suffixLens = input.ptr();
+    input.skip(maxOrdInBlock);
+    suffixBlob = input.ptr();
     suffixCursor = suffixBlob;
-    termsIS.skip(suffixBytesTotal);
-    metadataRuns = termsIS.ptr();
-    assert(metadataRuns <= blockEnd);
+    input.skip(suffixBytesTotal);
+    metadataRuns = input.ptr();
+    assert(metadataRuns <= end);
 
 #ifndef NDEBUG
     // The cursor walks the blob by suffixLens alone, so the writer's declared
     // blob size has to be exactly what those lengths add up to.
-    uint32_t suffixBytes = 0;
-    for (int32_t i = 0; i < maxOrdInBlock; i++) {
-      suffixBytes += (uint8_t) suffixLens[i];
+    if constexpr (!Bounded) {
+      uint32_t suffixBytes = 0;
+      for (int32_t i = 0; i < maxOrdInBlock; i++) suffixBytes += (uint8_t)suffixLens[i];
+      assert(suffixBytes == suffixBytesTotal);
     }
-    assert(suffixBytes == suffixBytesTotal);
 #endif
 
     statsDecoded = false;
@@ -857,17 +1167,14 @@ protected:
     metadataRunsParsed = false;
   }
 
-public:
-  /// If there is a next term, this advances to it and returns true.
-  /// Otherwise, no advance is done (i.e. ord() is not changed.)
-  bool nextTerm() {
-    if (fieldInfo.nTerms == 0) return false;
-    if (ordInBlock == maxOrdInBlock) {
-      if (ord() + 1 >= fieldInfo.nTerms) {  // could also compare number of blocks to detect end.
+private:
+  // The scan loop steps repeatedly on rejection.
+  LUXIR_INLINE bool nextTermInScan(auto&& loadBlock) {
+    if (ordInBlock == maxOrdInBlock) [[unlikely]] {
+      if (termBlockIndex + 1 >= numTermBlocks) {
         return false;
       }
-      termBlockIndex++;
-      readTermBlock();
+      loadBlock(termBlockIndex + 1);
       return true;
     }
 
@@ -875,10 +1182,69 @@ public:
     return true;
   }
 
+  LUXIR_INLINE bool nextTermInScan() {
+    return nextTermInScan([this](int32_t block) { termBlockIndex = block; readTermBlock(); });
+  }
+
+public:
+  /// Advances to the next term, or returns false and leaves the ordinal alone.
+  bool nextTerm() { return nextTermInScan(); }
+  // Each cursor owns the current windows and advises the next before crossing into it.
+  class Scan {
+    friend class TermsEnum;
+    struct Window {
+      ReadPart part;
+      uint64_t size;
+      uint64_t start = 0;
+      uint64_t advised = 0; // End of the latest advisory extent.
+      ReadView view = {};
+      std::optional<OperationReadScope> owner; // Protects a cached view until the next pin.
+
+      explicit Window(ReadPart part) : part(part), size(part.whole().extent().length()) {}
+      void reset();
+      void pin(uint64_t offset, uint64_t count);
+      bool covers(uint64_t offset, uint64_t count) const;
+      void advise(ReadRound& round, uint64_t offset, uint64_t count);
+    };
+    Window offsets;
+    Window blocks;
+    uint64_t width; // Zero keeps just one block pinned.
+    bool direct;
+    int32_t pastBlock = 0; // First block outside the current body window.
+
+    uint64_t offsetWidth() const;
+    void load(TermsEnum& terms, int32_t ordinal);
+    BlockExtent refill(TermsEnum& terms, int32_t ordinal, uint64_t offset, uint64_t count);
+    void adviseNext(const TermsEnum& terms);
+  public:
+    Scan(const TermsEnum& terms, uint64_t blockWindow);
+    // The window for each of `scans` side by side: a fraction of the cache,
+    // leaving room for prefetched windows, concurrent builds, point reads and
+    // physical chunk rounding.
+    static uint64_t windowFor(uint64_t cacheBytes, uint64_t scans) {
+      return std::min<uint64_t>(4 << 20, std::bit_floor(cacheBytes / 8 / scans));
+    }
+    void adviseFirst(ReadRound& round);
+  };
+
+  LUXIR_INLINE bool nextTerm(Scan& scan) {
+    return nextTermInScan([&](int32_t ordinal) { scan.load(*this, ordinal); });
+  }
+
+  template<class F>
+  void forEachDocFreq(Scan& scan, F&& callback) {
+    for (int32_t block = 0; block < numTermBlocks; ++block) {
+      scan.load(*this, block);
+      decodeStats();
+      for (int32_t i = 0; i <= maxOrdInBlock; ++i) {
+        callback(startingOrd + i, (int32_t)docFreqs[(size_t)i]);
+      }
+    }
+  }
 
 protected:
   // reads the next term in the block with no checking if one runs off the end of the block.
-  void readNextTermInBlock() {
+  LUXIR_INLINE void readNextTermInBlock() {
     assert(ordInBlock < maxOrdInBlock);
     ordInBlock++;
     uint32_t prefixLen = (uint8_t) prefixLens[ordInBlock - 1];
@@ -893,20 +1259,15 @@ protected:
     // Suffixes are short: usually one fixed 16-byte move (copyIntoTerm).
 
     assert(blockPrefixLen <= len);
-    uint32_t factoredLen = len - blockPrefixLen;
+    [[maybe_unused]] uint32_t factoredLen = len - blockPrefixLen;
     assert(prefixLen <= factoredLen);
     assert(blockPrefixLen + prefixLen + suffixLen <= PackedTerm::MAX_LEN);
-    // prefixLen is measured against the previous term after factoring out
-    // blockPrefixLen. The old "cannot extend by one more byte" assertion now
-    // compares at that factored boundary.
+    // The shared prefix ends at a differing byte or the end of the preceding term.
     assert(prefixLen == factoredLen || data[blockPrefixLen + prefixLen] != *suffix);
 
     copyIntoTerm(const_cast<char*>(data + blockPrefixLen + prefixLen), suffix, suffixLen);
     currTerm.setSize(blockPrefixLen + prefixLen + suffixLen);
-    // Never an over-estimate whatever the build: these bytes were not written
-    // just now, they are inherited from the previous term's reconstruction, so
-    // the two terms share at least that many.  The assert above upgrades that
-    // to exactly, by proving the next byte differs.
+    // These bytes come from the preceding term and form the shared prefix.
     sharedLen = (int32_t) (blockPrefixLen + prefixLen);
   }
 
@@ -916,7 +1277,7 @@ protected:
   // cannot be existing terms, and seekCeil must be able to land on that block.
   // Shared by seek(), seekCeilForward(), and seekCeil().
   void seekBlock(std::string_view target, int32_t firstBlock) {
-    TrieReader trie(trieBase, (uint64_t)fieldInfo.trieRootOff, numTermBlocks);
+    TrieReader trie(trieBase, (uint64_t)termData->trieRootOffset, numTermBlocks);
     termBlockIndex = trie.floorBlock(target);
     assert(termBlockIndex >= firstBlock);
     readTermBlock();
@@ -929,7 +1290,7 @@ public:
   // nonzero by advancing within a block, which an empty field never does.
   bool seek(std::string_view target) {
     skipCount(SkipStats::termDictionarySeeks);
-    if (fieldInfo.nTerms == 0) return false;
+    if (!termData) return false;
     seekBlock(target, 0);
     bool found = seekInBlock(target);
     sharedLen = 0;
@@ -941,7 +1302,7 @@ public:
   /// returns false at dictionary exhaustion. Unlike seekCeil, this never
   /// restarts before the current block.
   bool seekCeilForward(std::string_view target) {
-    if (fieldInfo.nTerms == 0) return false;
+    if (!termData) return false;
     if (termBlockIndex < 0) {
       termBlockIndex = 0;
       readTermBlock();
@@ -951,7 +1312,7 @@ public:
 
     int32_t nextBlock = termBlockIndex + 1;
     bool beyondCurrentBlock = (nextBlock < numTermBlocks) &&
-        !(target < firstTermForBlock(nextBlock));
+        !(target < firstTermForNextBlock(nextBlock));
 
     if (beyondCurrentBlock) {
       // Load the block that may contain target, positioning at ord 0.  We
@@ -989,7 +1350,7 @@ public:
   /// if target sorts after every term.  To detect an exact match, compare
   /// term() to target after a true return.
   bool seekCeil(std::string_view target) {
-    if (fieldInfo.nTerms == 0) return false;
+    if (!termData) return false;
     // Start from the block whose first term is the greatest one <= target.
     seekBlock(target, 0);
     // nextTerm() can cross block boundaries, so this also handles a target
@@ -1010,23 +1371,11 @@ protected:
     char hash = (char)XXH3_64bits(target.data(), target.size());
     int lastOrd = ordInBlock - 1; // check the current term we are on.
     for(;;) {
-      int matchOrd;
-      // find the first matching hash
-      for(matchOrd = lastOrd+1; matchOrd <= maxOrdInBlock; matchOrd++) {
-        if (termHashes[matchOrd] == hash) break;
-      }
-      if (matchOrd > maxOrdInBlock) {
-        return false;  // we got lucky and no more hashes matched!
-      }
-
-      // Hash code matched for the matchOrd term.
-      // If we had a different term block structure, it might be easier to skip.  For now,
-      // just call nextTerm and we get to skip the compare.
-      while (ordInBlock < matchOrd) {
-        readNextTermInBlock();
-        // NOTE: there is one case where we do more work here than we should by skipping comparisons.
-        // if the term does not exist, we could return earlier if we hit a term larger.
-      }
+      const char* first = termHashes + (lastOrd + 1);
+      auto* match = (const char*)memchr(first, (uint8_t)hash, (size_t)(maxOrdInBlock - lastOrd));
+      if (!match) return false;
+      int32_t matchOrd = (int32_t)(match - termHashes);
+      if (ordInBlock < matchOrd) stepOrJump(matchOrd);
 
       // Since the hash code matched, do actual comparison.  A test for equality would be faster if it's a match, but
       // we also want to handle the case where we went too far.
@@ -1038,13 +1387,14 @@ protected:
     }
   }
 
-  // Loads the term block holding 0-based targetOrd, positioned on its first
-  // term.
-  void seekBlockOf(int64_t targetOrd) {
-    const TermRangeRow* selected = rowForTerm(targetOrd);
-    termBlockIndex = (int32_t) ((int64_t) selected->firstBlockOrd
-        + (targetOrd - (int64_t) selected->firstTermOrd) / Postings::TERMS_BLOCK_SIZE);
+  // Positions on the first term of the block containing the ordinal, if it exists.
+  bool seekBlockOf(int64_t targetOrd) {
+    if (targetOrd < 0 || targetOrd >= totals.numTerms) return false;
+    auto target = blockForOrd((int32_t)targetOrd);
+    if (run != target.run) selectRun(target.run);
+    termBlockIndex = target.ordinal;
     readTermBlock();
+    return true;
   }
 
 public:
@@ -1060,28 +1410,192 @@ public:
   // seekOrd and nextTerm work as usual afterwards. The span is valid until
   // the enum moves to another block.
   DocFreqBlock docFreqBlock(int64_t targetOrd) {
-    assert(targetOrd >= 0 && targetOrd < fieldInfo.nTerms);
     if (targetOrd < startingOrd || targetOrd > startingOrd + maxOrdInBlock) {
-      seekBlockOf(targetOrd);
+      if (!seekBlockOf(targetOrd)) return {-1, {}};
     }
     decodeStats();
     return {startingOrd, std::span<const uint32_t>(
         docFreqs.data(), (size_t) maxOrdInBlock + 1)};
   }
 
-  // 0-based ords
+  // An Exact cursor seeking by ordinal borrows offsets from the enclosing
+  // read scope. Only its current dictionary block needs a replaceable pin.
+  // A forward walk sets `window` to pin that many dictionary bytes at a time
+  // instead of one block, so a cold file is not read block by block.
+  struct OrdinalCursor {
+    std::optional<OperationReadScope> pin;
+    ReadView bytes;
+    uint64_t window = 0;
+    uint64_t windowStart = 0;  // dictionary offset of `windowed`
+    ReadView windowed;
+  };
+  void seekOrd(int64_t targetOrd, OrdinalCursor& block);
+
+  // Positions at an existing zero-based term ordinal.
   void seekOrd(int64_t targetOrd) {
-    assert(targetOrd >= 0 && targetOrd < fieldInfo.nTerms);
-    if (targetOrd < ord() || targetOrd > startingOrd + maxOrdInBlock) {
-      // even if we were in the right block, we don't have the capability to go backwards or rewind
-      seekBlockOf(targetOrd);
-    }
-    while (ord() < targetOrd) {
-      // nextTerm();
-      readNextTermInBlock();
-    }
+    if (seekOrdInBoundBlock(targetOrd)) return;
+    if (seekBlockOf(targetOrd)) advanceOrdInBlock(targetOrd);
+  }
+
+  // Positions at a zero-based ordinal at or after the cursor in the bound block.
+  void advanceOrdInBlock(int64_t targetOrd) {
+    int64_t local = targetOrd - startingOrd;
+    assert(local >= ordInBlock && local <= maxOrdInBlock);
+    stepOrJump((int32_t)local);
+  }
+
+private:
+  template<bool Check = false>
+  void advanceLocalOrd(int32_t local);
+
+  // Up to this many steps cost less than setting up a jump.
+  static constexpr int32_t MAX_STEPS = 4;
+
+  [[gnu::always_inline]] void stepOrJump(int32_t local) {
+    if (local - ordInBlock > MAX_STEPS) advanceLocalOrd(local);
+    else while (ordInBlock < local) readNextTermInBlock();
     sharedLen = 0;
-    assert(ord() == targetOrd);
+  }
+
+public:
+
+  // The caller owns the complete dictionary views for this cursor.
+  void seekOrdCovered(int32_t ordinal, const char* blocks, const char* offsets) {
+    if (seekOrdInBoundBlock(ordinal)) return;
+    bindCoveredBlock(ordinal, blocks, offsets);
+  }
+
+  void bindCoveredBlock(int32_t ordinal, const char* blocks, const char* offsets);
+
+  // Pair one fresh TermsEnum with one BoundedOrdinals and fixed whole views, with no intervening ordinary seeks.
+  struct BoundedOrdinals {
+    struct Header {
+      PackedTerm firstTerm;
+      const char* hashes;
+      const char* prefixLengths;
+      const char* suffixLengths;
+      const char* suffixes;
+      const char* metadata;
+      const char* end;
+      int64_t firstOrdinal;
+      int64_t docsBase;
+      int64_t positionsBase;
+      int32_t lastLocalOrdinal;
+      uint32_t pulsed;
+      uint32_t suffixBytes;
+      uint8_t blockPrefix;
+    };
+
+    struct Block {
+      int32_t ordinal = -1;
+      int32_t through = -1; // Last term proved to fit, including the header at zero.
+      Header header; // Read only after the header has been proved.
+    };
+
+    std::array<Block, 8> blocks;
+    Block* current = nullptr;
+#ifndef NDEBUG
+    const TermsEnum* reader = nullptr;
+    ReadView blocksView;
+    const char* offsetsView = nullptr;
+    int32_t lastLocalOrdinal = -1;
+#endif
+
+    Block& select(int32_t ordinal) {
+      current = &blocks[(uint32_t)ordinal % blocks.size()];
+      if (current->ordinal != ordinal) {
+        current->ordinal = ordinal;
+        current->through = -1;
+        current->header.end = nullptr;
+      }
+      return *current;
+    }
+  };
+
+  // The immutable whole views include readable slack for short term copies.
+  [[gnu::always_inline]] void seekOrdBounded(
+      int32_t ordinal, ReadView blocks, const char* offsets, BoundedOrdinals& bounds) {
+#ifndef NDEBUG
+    if (!bounds.reader) {
+      assert(termBlockIndex == -1);
+      bounds.reader = this;
+      bounds.blocksView = blocks;
+      bounds.offsetsView = offsets;
+    }
+    assert(bounds.reader == this && bounds.blocksView.data() == blocks.data() &&
+           bounds.blocksView.size() == blocks.size() && bounds.offsetsView == offsets);
+    assert(bounds.lastLocalOrdinal == ordInBlock);
+    assert(!bounds.current || bounds.current->ordinal == termBlockIndex);
+#endif
+    int64_t local = ordinal - startingOrd;
+    if ((uint64_t)local >= (uint64_t)(maxOrdInBlock + 1)) {
+      bindBoundedBlock(ordinal, blocks, offsets, bounds);
+      local = ordinal - startingOrd;
+    }
+#ifndef NDEBUG
+    bounds.lastLocalOrdinal = (int32_t)local;
+#endif
+    if (local == ordInBlock) return;
+    if (local < ordInBlock) rewindBoundBlock();
+    auto& through = bounds.current->through;
+    if (local <= through) {
+      advanceLocalOrd<false>((int32_t)local);
+    } else {
+      if (ordInBlock < through) advanceLocalOrd<false>(through);
+      advanceLocalOrd<true>((int32_t)local);
+      through = (int32_t)local;
+    }
+  }
+
+private:
+  void bindUnprovedOrdinalBlock(ReadView blocks, const char* offsets, BoundedOrdinals::Block& proof);
+
+  [[gnu::always_inline]] void bindBoundedBlock(
+      int32_t ordinal, ReadView blocks, const char* offsets, BoundedOrdinals& bounds) {
+    auto block = blockForOrd(ordinal);
+    auto& proof = bounds.select(block.ordinal);
+    if (run != block.run) [[unlikely]] selectRun(block.run);
+    termBlockIndex = block.ordinal;
+    if (!proof.header.end) {
+      bindUnprovedOrdinalBlock(blocks, offsets, proof);
+      return;
+    }
+    const auto& header = proof.header;
+    startingTerm = header.firstTerm;
+    termHashes = header.hashes;
+    prefixLens = header.prefixLengths;
+    suffixLens = header.suffixLengths;
+    suffixBlob = header.suffixes;
+    metadataRuns = header.metadata;
+    blockLimit = header.end;
+    startingOrd = header.firstOrdinal;
+    locOfDocsForTermBlock = header.docsBase;
+    locOfPositionsForTermBlock = header.positionsBase;
+    maxOrdInBlock = header.lastLocalOrdinal;
+    pulsedMask = header.pulsed;
+    suffixBytesTotal = header.suffixBytes;
+    blockPrefixLen = header.blockPrefix;
+    rewindBoundBlock();
+    statsDecoded = false;
+    postingsDecoded = false;
+    metadataRunsParsed = false;
+  }
+
+  void rewindBoundBlock() {
+    copyIntoTerm((char*)currTerm.ptr(), (const char*)startingTerm.ptr(), startingTerm.memorySize());
+    ordInBlock = 0;
+    suffixCursor = suffixBlob;
+    sharedLen = 0;
+  }
+
+public:
+  // Reposition using only the bound block, including a rewind to its saved first term.
+  [[gnu::always_inline]] bool seekOrdInBoundBlock(int64_t targetOrd) {
+    uint64_t local = (uint64_t)targetOrd - (uint64_t)startingOrd;
+    if (local >= (uint64_t)(maxOrdInBlock + 1)) return false;
+    if ((int32_t)local < ordInBlock) rewindBoundBlock();
+    stepOrJump((int32_t)local);
+    return true;
   }
 
 

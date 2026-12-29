@@ -1,7 +1,10 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "luxir/reader/FieldReader.h"
+#include "test/TestReadScope.h"
+#include "luxir/reader/SegmentCore.h"
+#include "test/StorageTestUtils.h"
+#include "luxir/reader/FieldCursor.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -24,10 +27,12 @@
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/FuzzySeekEnum.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/SimilarRanges.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/Collector.h"
 #include "luxir/store/Directory.h"
 #include "test/SegmentTest.h"
+#include "test/TestTermHeads.h"
 
 using namespace luxir;
 
@@ -100,46 +105,6 @@ const std::vector<std::string>& dictWords() {
   return words;
 }
 
-int64_t rootNodeSize(const char* node) {
-  uint8_t header = (uint8_t)node[0];
-  uint8_t sign = header & 3;
-  if (sign == TrieBuilder::SIGN_LEAF) return 1;
-
-  int64_t deltaWidth = (int64_t)(((header >> 3) & 7) + 1);
-  if (sign == TrieBuilder::SIGN_SINGLE) {
-    return 2 + deltaWidth + TrieBuilder::ORD_WIDTH;
-  }
-
-  assert(sign == TrieBuilder::SIGN_MULTI);
-  int64_t strategyBytes = (int64_t)((uint8_t)node[2] + 1);
-  uint8_t minLabel = (uint8_t)node[1];
-  uint8_t strategy = header >> 6;
-  int64_t childCount = 0;
-
-  if (strategy == TrieBuilder::STRATEGY_BITS) {
-    const char* bitmap = node + 3;
-    for (int64_t i = 0; i < strategyBytes; i++) {
-      childCount += (int64_t)std::popcount((uint32_t)(uint8_t)bitmap[i]);
-    }
-  } else if (strategy == TrieBuilder::STRATEGY_ARRAY) {
-    childCount = strategyBytes + 1;
-  } else {
-    assert(strategy == TrieBuilder::STRATEGY_REVERSE_ARRAY);
-    uint8_t maxLabel = (uint8_t)node[3];
-    int64_t absentCount = strategyBytes - 1;
-    childCount = (int64_t)((uint32_t)maxLabel - (uint32_t)minLabel + 1) - absentCount;
-  }
-
-  return 3 + strategyBytes + childCount * (deltaWidth + TrieBuilder::ORD_WIDTH);
-}
-
-int64_t trieRegionBytes(PostingsReader& postingsReader, const SegFieldInfo& fieldInfo) {
-  InputStream trieIS = postingsReader.getInputStreamSeek(fieldInfo.trieLoc);
-  const char* base = trieIS.ptr();
-  const char* root = base + fieldInfo.trieRootOff;
-  return fieldInfo.trieRootOff + rootNodeSize(root) + 8;
-}
-
 void appendBenchToken(std::string& body, std::string_view term, int32_t count) {
   for (int32_t i = 0; i < count; i++) {
     if (!body.empty()) body.push_back(' ');
@@ -191,7 +156,7 @@ public:
   SegmentTest seg;
   RAMDir queryDir;
   std::unique_ptr<IndexReader> queryReader;
-  SegFieldInfo fieldInfo;
+  const DecodedFieldRecord* fieldInfo = nullptr;
   std::vector<std::string> terms;
   std::vector<int32_t> hitOrds;
   std::vector<int32_t> denseOrds;
@@ -322,7 +287,8 @@ private:
   void writeIndex() {
     seg.initWriter();
     TextWriter writer(*seg.postingsWriter.get());
-    writer.startField(std::string(kFieldName));
+    auto& field = test::addTextField(*seg.postingsWriter, kFieldName);
+    writer.startField(field.space, field);
     for (int32_t ord = 0; ord < nTerms; ord++) {
       TermRef term(seg.pool, terms[ord].data(), (uint32_t)terms[ord].size());
       writer.startTerm(term);
@@ -331,19 +297,20 @@ private:
       writer.endDoc(ord);
       writer.endTerm(term);
     }
-    writer.endField();
+    field.setPostings(writer.endField());
+    test::writeFieldPresence(*seg.postingsWriter, field, std::views::iota(0, nTerms));
   }
 
   void readFieldInfo() {
     seg.initReader();
-    ASSERT_TRUE(seg.fieldReader->readNextField());
-    ASSERT_EQ((std::string_view)kFieldName, seg.fieldReader->name());
-    seg.fieldReader->readFieldInfo(fieldInfo);
-    ASSERT_EQ(nTerms, fieldInfo.nTerms);
+    ASSERT_TRUE(seg.fieldCursor->next());
+    ASSERT_EQ((std::string_view)kFieldName, seg.fieldCursor->name());
+    fieldInfo = seg.reader->fieldInfo(seg.fieldCursor->ordinal());
+    ASSERT_EQ(nTerms, fieldInfo->indexedTotals().numTerms);
   }
 
   void buildStatsReader() {
-    CommitSnapshotRegistry writerSnapshots(queryDir);
+    CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(queryDir));
     IndexWriter writer(writerSnapshots);
     Inverter& inverter = writer.obtainInverter();
     auto& handler = inverter.getIndexHandler(kStatsFieldName);
@@ -391,10 +358,10 @@ private:
     writeIndex();
     readFieldInfo();
 
-    nBlocks = ((fieldInfo.nTerms - 1) / Postings::TERMS_BLOCK_SIZE) + 1;
-    termsRegionBytes = fieldInfo.termBlockIndexLoc.offset() - fieldInfo.termsLoc.offset();
-    termBlockOffsetBytes = (int64_t)nBlocks * (int64_t)sizeof(int64_t);
-    trieBytes = trieRegionBytes(*seg.reader, fieldInfo);
+    nBlocks = fieldInfo->termBlockCount();
+    termsRegionBytes = fieldInfo->terms()->dictionaryBytes;
+    termBlockOffsetBytes = (int64_t)fieldInfo->termBlockOffsets().bytes;
+    trieBytes = fieldInfo->terms()->trieBytes;
   }
 };
 
@@ -432,7 +399,8 @@ uint64_t addStatsFingerprint(uint64_t fp, const Similarity::TermStats& stats) {
   return fp;
 }
 
-bool lookupTermStatsPostings(std::span<TermsEnum*> terms,
+template<bool Postings>
+bool lookupTermStatsStreams(std::span<TermsEnum*> terms,
                              std::string_view term, Similarity::TermStats& result) {
   result = {};
   bool found = false;
@@ -441,9 +409,14 @@ bool lookupTermStatsPostings(std::span<TermsEnum*> terms,
       continue;
     }
     found = true;
-    DocsOnlyEnum docsEnum(*termsEnum);
-    result.docFreq += docsEnum.numDocs();
-    result.totalTermFreq += docsEnum.totalTermFreq();
+    if constexpr (Postings) {
+      DocsOnlyEnum docsEnum(*termsEnum);
+      result.docFreq += docsEnum.numDocs();
+      result.totalTermFreq += docsEnum.totalTermFreq();
+    } else {
+      result.docFreq += termsEnum->docFreq();
+      result.totalTermFreq += termsEnum->totalTermFreq();
+    }
   }
   return found;
 }
@@ -470,10 +443,11 @@ int64_t countScoredFuzzyMatches(IndexReader& reader, std::string_view q) {
 } // namespace
 
 static void BM_TermSeekExact_hit(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   MemPool pool;
-  TermsEnum tenum(pool, *corpus->seg.reader, corpus->fieldInfo);
+  TermsEnum tenum(pool, *corpus->seg.reader, *corpus->fieldInfo);
 
   uint64_t fingerprint = 0;
   for (auto _ : state) {
@@ -495,10 +469,11 @@ static void BM_TermSeekExact_hit(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermSeekExact_miss(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   MemPool pool;
-  TermsEnum tenum(pool, *corpus->seg.reader, corpus->fieldInfo);
+  TermsEnum tenum(pool, *corpus->seg.reader, *corpus->fieldInfo);
 
   uint64_t fingerprint = 0;
   for (auto _ : state) {
@@ -518,10 +493,11 @@ static void BM_TermSeekExact_miss(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermSeekCeil_jump(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   MemPool pool;
-  TermsEnum tenum(pool, *corpus->seg.reader, corpus->fieldInfo);
+  TermsEnum tenum(pool, *corpus->seg.reader, *corpus->fieldInfo);
 
   uint64_t fingerprint = 0;
   for (auto _ : state) {
@@ -543,6 +519,7 @@ static void BM_TermSeekCeil_jump(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermStats_dict(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   IndexReader& reader = corpus->statsReader();
@@ -551,13 +528,18 @@ static void BM_TermStats_dict(benchmark::State& state, TermSource source) {
   CachedFieldInfo* cachedFieldInfo = context.getCachedFieldInfo(kStatsFieldName);
   ASSERT_NE(cachedFieldInfo, nullptr);
 
+  // Keep this cell measuring dictionary decoding after Context stats lookups become cached.
+  std::vector<TermsEnum*> terms;
+  for (auto& segment : reader.segments()) {
+    auto* field = cachedFieldInfo->segInfos.at(segment);
+    terms.push_back(field ? pool.make<TermsEnum>(pool, segment.postingsReader(), *field) : nullptr);
+  }
   uint64_t fingerprint = 0;
   for (auto _ : state) {
     uint64_t fp = 1;
     for (int32_t ord : corpus->hitOrds) {
       Similarity::TermStats stats;
-      [[maybe_unused]] bool found = context.lookupTermStats(
-          *cachedFieldInfo, corpus->terms[(size_t)ord], stats);
+      [[maybe_unused]] bool found = lookupTermStatsStreams<false>(terms, corpus->terms[(size_t)ord], stats);
       assert(found);
       fp = addStatsFingerprint(fp, stats);
     }
@@ -571,6 +553,7 @@ static void BM_TermStats_dict(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermStats_postings(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   IndexReader& reader = corpus->statsReader();
@@ -590,7 +573,7 @@ static void BM_TermStats_postings(benchmark::State& state, TermSource source) {
     for (int32_t ord : corpus->hitOrds) {
       std::string_view term = corpus->terms[(size_t)ord];
       Similarity::TermStats stats;
-      bool found = lookupTermStatsPostings(terms, term, stats);
+      bool found = lookupTermStatsStreams<true>(terms, term, stats);
       assert(found);
       if (luxir::unit_tests) {
         Similarity::TermStats dictStats;
@@ -610,11 +593,61 @@ static void BM_TermStats_postings(benchmark::State& state, TermSource source) {
   state.counters["fp"] = (int64_t)(fingerprint % 100000);
 }
 
+// Cold facts include context/pool cleanup; warm reuses the same request's facts.
+static void BM_TermStats_cache(benchmark::State& state, TermSource source, bool warm) {
+  luxir::test::TestReadScope reads;
+  auto corpus = getTermSeekCorpus(source);
+  if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
+  IndexReader& reader = corpus->statsReader();
+  auto batch = [&](Query::Context& context) {
+    auto* field = context.getCachedFieldInfo(kStatsFieldName);
+    uint64_t fp = 1;
+    for (int32_t ord : corpus->hitOrds) {
+      Similarity::TermStats stats;
+      bool found = context.lookupTermStats(*field, corpus->terms[(size_t)ord], stats);
+      if (luxir::unit_tests) { EXPECT_TRUE(found); }
+      fp = addStatsFingerprint(fp, stats);
+    }
+    return fp;
+  };
+  uint64_t fingerprint = 0;
+  auto measure = [&](Query::Context* context, uint64_t expected) {
+    for (auto _ : state) {
+      if (context) {
+        fingerprint = batch(*context);
+      } else {
+        MemPool requestPool;
+        Query::Context request(requestPool, reader);
+        fingerprint = batch(request);
+      }
+      if (luxir::unit_tests) { EXPECT_EQ(fingerprint, expected); }
+      benchmark::DoNotOptimize(fingerprint);
+    }
+  };
+  if (warm) {
+    MemPool pool;
+    Query::Context context(pool, reader);
+    measure(&context, batch(context));
+  } else {
+    uint64_t expected;
+    {
+      MemPool pool;
+      Query::Context context(pool, reader);
+      expected = batch(context);
+    }
+    measure(nullptr, expected);
+  }
+  state.SetItemsProcessed((int64_t)state.iterations() * (int64_t)corpus->hitOrds.size());
+  addSizingCounters(state, *corpus);
+  state.counters["fp"] = (int64_t)(fingerprint % 100000);
+}
+
 // Whole-enum fuzzy matching: prefix_length=0 (jump-heavy - every prefix stays
 // alive), whole query as the automaton suffix, enumerate ALL matching terms.
 // This is the smart-seek enum's end-to-end cost, which seekBlock is only one
 // component of.
 static void BM_FuzzyEnum(benchmark::State& state, TermSource source, int maxEdits) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
 
@@ -633,8 +666,9 @@ static void BM_FuzzyEnum(benchmark::State& state, TermSource source, int maxEdit
     jumps = 0;
     for (const std::string& q : queries) {
       MemPool pool;
-      TermsEnum tenum(pool, *corpus->seg.reader, corpus->fieldInfo);
-      FuzzySeekEnum fe(pool, tenum, "", q, maxEdits);
+      TermsEnum tenum(pool, *corpus->seg.reader, *corpus->fieldInfo);
+      SimilarPattern pattern(q, maxEdits);
+      FuzzySeekEnum fe(pool, tenum, pattern);
       while (fe.next()) {
         fp = fp * 31 + (uint64_t)fe.terms().ord();
         matched++;
@@ -652,7 +686,46 @@ static void BM_FuzzyEnum(benchmark::State& state, TermSource source, int maxEdit
   state.counters["jumps"] = jumps;
 }
 
+// All terms similar to a word, for a spread of words with one letter wrong: by
+// walking the dictionary, and with its TermHeads table.
+static void BM_SimilarTerms(benchmark::State& state, TermSource source, int maxEdits, bool prefix, bool withTable) {
+  luxir::test::TestReadScope reads;
+  auto corpus = getTermSeekCorpus(source);
+  if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
+
+  std::vector<std::string> queries;
+  int32_t stride = std::max(1, corpus->nTerms / 64);
+  for (int32_t ord = stride / 2; ord < corpus->nTerms; ord += stride) {
+    std::string word = corpus->terms[(size_t)ord];
+    if (prefix) word.resize(std::min<size_t>(word.size(), 7));
+    word[word.size() / 2] = 'x';
+    queries.push_back(std::move(word));
+  }
+
+  MemPool tablePool;
+  TermsEnum all(tablePool, *corpus->seg.reader, *corpus->fieldInfo);
+  auto bytes = luxir::test::buildTermHeads(all);
+  auto table = TermHeads::parse(bytes).value();
+  int64_t matched = 0;
+  for (auto _ : state) {
+    matched = 0;
+    for (const std::string& q : queries) {
+      MemPool pool;
+      TermsEnum tenum(pool, *corpus->seg.reader, *corpus->fieldInfo);
+      SimilarPattern pattern(q, maxEdits, prefix);
+      visitSimilar(pool, tenum, withTable ? &table : nullptr, pattern, nullptr,
+                   [&](const SimilarRange& range) { matched += range.hi - range.lo; });
+    }
+    benchmark::DoNotOptimize(matched);
+  }
+  state.SetItemsProcessed((int64_t)state.iterations() * (int64_t)queries.size());
+  addSizingCounters(state, *corpus);
+  state.counters["tableBytes"] = (double)bytes.size();
+  state.counters["matched"] = (double)matched;
+}
+
 static void BM_FuzzyTopK(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(TermSource::WORDS);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   IndexReader& reader = corpus->statsReader();
@@ -728,19 +801,33 @@ LUXIR_BENCHMARK_CAPTURE(BM_TermSeekExact_miss, decimal, TermSource::DECIMAL);
 LUXIR_BENCHMARK_CAPTURE(BM_TermSeekCeil_jump, decimal, TermSource::DECIMAL);
 LUXIR_BENCHMARK_CAPTURE(BM_TermStats_dict, decimal, TermSource::DECIMAL);
 LUXIR_BENCHMARK_CAPTURE(BM_TermStats_postings, decimal, TermSource::DECIMAL);
+LUXIR_BENCHMARK_CAPTURE(BM_TermStats_cache, decimal_cold, TermSource::DECIMAL, false);
+LUXIR_BENCHMARK_CAPTURE(BM_TermStats_cache, decimal_warm, TermSource::DECIMAL, true);
 LUXIR_BENCHMARK_CAPTURE(BM_TermSeekExact_hit, words, TermSource::WORDS);
 LUXIR_BENCHMARK_CAPTURE(BM_TermSeekExact_miss, words, TermSource::WORDS);
 LUXIR_BENCHMARK_CAPTURE(BM_TermSeekCeil_jump, words, TermSource::WORDS);
 LUXIR_BENCHMARK_CAPTURE(BM_TermStats_dict, words, TermSource::WORDS);
 LUXIR_BENCHMARK_CAPTURE(BM_TermStats_postings, words, TermSource::WORDS);
+LUXIR_BENCHMARK_CAPTURE(BM_TermStats_cache, words_cold, TermSource::WORDS, false);
+LUXIR_BENCHMARK_CAPTURE(BM_TermStats_cache, words_warm, TermSource::WORDS, true);
 LUXIR_BENCHMARK_CAPTURE(BM_TermSeekExact_hit, compound, TermSource::COMPOUND);
 LUXIR_BENCHMARK_CAPTURE(BM_TermSeekExact_miss, compound, TermSource::COMPOUND);
 LUXIR_BENCHMARK_CAPTURE(BM_TermSeekCeil_jump, compound, TermSource::COMPOUND);
 LUXIR_BENCHMARK_CAPTURE(BM_TermStats_dict, compound, TermSource::COMPOUND);
 LUXIR_BENCHMARK_CAPTURE(BM_TermStats_postings, compound, TermSource::COMPOUND);
+LUXIR_BENCHMARK_CAPTURE(BM_TermStats_cache, compound_cold, TermSource::COMPOUND, false);
+LUXIR_BENCHMARK_CAPTURE(BM_TermStats_cache, compound_warm, TermSource::COMPOUND, true);
 LUXIR_BENCHMARK_CAPTURE(BM_FuzzyEnum, compound_e2, TermSource::COMPOUND, 2);
 LUXIR_BENCHMARK_CAPTURE(BM_FuzzyEnum, words_e1, TermSource::WORDS, 1);
 LUXIR_BENCHMARK_CAPTURE(BM_FuzzyEnum, words_e2, TermSource::WORDS, 2);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, compound_e2_walk, TermSource::COMPOUND, 2, false, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, compound_e2_table, TermSource::COMPOUND, 2, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e1_walk, TermSource::WORDS, 1, false, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e1_table, TermSource::WORDS, 1, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_prefix_e1_walk, TermSource::WORDS, 1, true, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_prefix_e1_table, TermSource::WORDS, 1, true, true);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e2_walk, TermSource::WORDS, 2, false, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e2_table, TermSource::WORDS, 2, false, true);
 LUXIR_BENCHMARK(BM_FuzzyTopK);
 // about 1.2% slower when not ommitting frame pointer
 // adding term hashes (without using them) resulted in a slowdown of ~1%
@@ -748,6 +835,7 @@ LUXIR_BENCHMARK(BM_FuzzyTopK);
 //
 
 static void BM_TermFind(benchmark::State& state, uint64_t maxId, int hitPercent) {
+  luxir::test::TestReadScope reads;
   int nPosPerDoc=1;
   // int nTerms=1000000;
   int nTerms=1000000;
@@ -786,7 +874,8 @@ static void BM_TermFind(benchmark::State& state, uint64_t maxId, int hitPercent)
 
   {
     TextWriter w(*seg.postingsWriter.get());
-    w.startField(fname);
+    auto& field = test::addTextField(*seg.postingsWriter, fname);
+    w.startField(field.space, field);
     for (auto docid: sorted) {
       auto term = terms[docid];
       w.startTerm(term);
@@ -801,16 +890,16 @@ static void BM_TermFind(benchmark::State& state, uint64_t maxId, int hitPercent)
       w.endDoc(docid);
       w.endTerm(term);
     }
-    w.endField();
+    field.setPostings(w.endField());
+    test::writeFieldPresence(*seg.postingsWriter, field, std::views::iota(0, (int32_t)sorted.size()));
   }
 
   seg.initReader();
   PostingsReader& postingsReader = *seg.reader;
-  FieldReader& fieldReader = *seg.fieldReader;
-  ASSERT_EQ(true, fieldReader.readNextField());
-  ASSERT_EQ((std::string_view)fname, seg.fieldReader->name());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  FieldCursor& fieldCursor = *seg.fieldCursor;
+  ASSERT_EQ(true, fieldCursor.next());
+  ASSERT_EQ((std::string_view)fname, seg.fieldCursor->name());
+  const auto& fieldInfo = *postingsReader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, postingsReader, fieldInfo);
 
 

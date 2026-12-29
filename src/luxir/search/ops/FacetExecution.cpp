@@ -67,11 +67,10 @@ void FacetBucketBlockExecutor::executeComplete(SearchOp::Calculator& parent,
   for (auto& row : inputs) row.resize(segments.size());
   for (size_t segnum = 0; segnum < segments.size(); segnum++) {
     bucketDomains(segnum, [&](size_t bucket, DomainHandle domain) {
+      domain.assertScope(segments[segnum]);
       if (needInherited) inputs[bucket][segnum] = std::move(domain);
     });
   }
-  std::vector<std::vector<std::unique_ptr<DomainVariantPlan::SegmentSources>>> sourceSets(plans.size());
-  for (auto& sources : sourceSets) sources.resize(segments.size());
   auto releasePlans = scope_guard([&]() noexcept {
     // Complete-input selections need all segments until the block ends.
     for (auto& segment : segments) {
@@ -86,38 +85,32 @@ void FacetBucketBlockExecutor::executeComplete(SearchOp::Calculator& parent,
   SearchOp::SegmentStateRetention retain(children, segments);
   for (size_t bucket = 0; bucket < blockSize; bucket++) {
     open(bucket);
-    auto& first = bindings[bucket * children.size()];
     std::vector<DomainHandle> base;
     std::vector<std::pair<BucketDomainPlan*, std::vector<std::vector<DomainHandle>>>> routed;
     for (size_t child = 0; child < children.size(); child++) {
       auto& binding = bindings[bucket * children.size() + child];
       auto* plan = children[child]->bucketDomain;
       if (!plan) {
-        binding->calcAll(nullptr, inputs[bucket]);
+        binding->acceptAll(nullptr, inputs[bucket]);
         continue;
       }
-      if (base.empty() && plan->variants.hasResetVariants()) base = first->structuralDomains();
+      if (base.empty() && plan->variants.hasResetVariants()) {
+        base = binding->structuralDomains(parent.getOp().view, binding->inputConstraint());
+      }
       auto found = std::ranges::find_if(routed, [&](const auto& entry) { return entry.first == plan; });
       if (found == routed.end()) {
         auto resetBase = base.empty() ? std::span<const DomainHandle>(inputs[bucket])
                                       : std::span<const DomainHandle>(base);
-        size_t planIndex = (size_t)(std::ranges::find(plans, plan) - plans.begin());
-        auto sourcesFor = [&](size_t segnum) -> DomainVariantPlan::SegmentSources& {
-          auto& sources = sourceSets[planIndex][segnum];
-          if (!sources)
-            sources = std::make_unique<DomainVariantPlan::SegmentSources>(
-                plan->variants, reader, *plan->planning, (int32_t)segnum, tracker);
-          return *sources;
-        };
         routed.emplace_back(plan, plan->variants.produceBucketDomains(
-                                      reader, *plan->planning, inputs[bucket], resetBase, false,
-                                      &parent.getOp().req, tracker, sourcesFor, first->structuralFinish()));
+                                      reader, *plan->planning, inputs[bucket], resetBase, nullptr,
+                                      &parent.getOp().record, tracker,
+                                      binding->structuralFinish(parent.getOp().view, binding->inputConstraint())));
         found = std::prev(routed.end());
       }
       size_t variant = plan->variants.variantForChild(children[child]->name);
       std::vector<DomainHandle> domains;
       for (auto& segment : found->second) domains.push_back(segment[variant]);
-      binding->calcAll(nullptr, domains);
+      binding->acceptAll(nullptr, domains);
     }
     close(bucket);
     inputs[bucket].clear();
@@ -128,13 +121,13 @@ void FacetBucketBlockExecutor::executeComplete(SearchOp::Calculator& parent,
 void FacetBucketBlockExecutor::deliverStructural(SearchOp::Calculator& parent,
                                                  std::span<SearchOp* const> children, IndexReader& reader,
                                                  int32_t segnum, Bindings bindings,
-                                                 const DomainHandle& domain, SegmentSources& sources) {
+                                                 const DomainHandle& domain) {
   std::vector<std::pair<BucketDomainPlan*, std::vector<DomainHandle>>> routed;
   for (size_t child = 0; child < children.size(); child++) {
     auto& binding = bindings[child];
     auto* plan = children[child]->bucketDomain;
     if (!plan) {
-      binding->calc(nullptr, (int32_t)segnum, domain);
+      binding->accept(nullptr, (int32_t)segnum, domain);
       continue;
     }
     auto found = std::ranges::find_if(routed, [&](const auto& entry) { return entry.first == plan; });
@@ -142,20 +135,18 @@ void FacetBucketBlockExecutor::deliverStructural(SearchOp::Calculator& parent,
       DomainHandle base = domain;
       if (plan->variants.hasResetVariants()) {
         auto& seg = reader.segments()[(size_t)segnum];
-        base = DomainHandle::pinned(seg.liveDocs() ? &seg.liveDocs()->docset() : nullptr,
-                                    parent.getOp().req.reader);
-        if (auto path = binding->structuralConstraint()) {
+        base = DomainHandle::pinned(seg.liveDocSet(), parent.getOp().view).scoped(seg);
+        if (auto path = binding->inputConstraint()) {
           base = path->prefix((int32_t)segnum, std::move(base));
         }
       }
-      auto foundSources =
-          std::ranges::find_if(sources, [&](const auto& entry) { return entry.first == plan; });
-      routed.emplace_back(plan, plan->variants.produceSegment(*foundSources->second, domain, std::move(base),
-                                                              parent.getOp().req.memoryTracker));
+      DomainVariantPlan::SegmentSources sources{reader, *plan->planning, reader.segments()[(size_t)segnum],
+                                                parent.getOp().req.memoryTracker};
+      routed.emplace_back(plan, plan->variants.produceSegment(sources, domain, std::move(base)));
       found = std::prev(routed.end());
     }
     size_t variant = plan->variants.variantForChild(children[child]->name);
-    binding->calc(nullptr, (int32_t)segnum, found->second[variant]);
+    binding->accept(nullptr, (int32_t)segnum, found->second[variant]);
   }
 }
 

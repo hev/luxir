@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cassert>
+#include <span>
 #include <stdexcept>
 #include <bit>
 #if defined(__aarch64__)
@@ -31,7 +32,7 @@ void usimdunpack(const __m128i* __restrict__ in, uint32_t* __restrict__ out, uin
 namespace luxir {
 
 // The strictest alignment any on-disk structure requires for in-place mmap
-// access (u64 block-offset and range tables, LinearPack words, BKD/points and
+// access (u64 block-offset tables, LinearPack words, BKD/points and
 // ord-map payloads).  Segment-file collapse relocates whole streams by
 // appending them at a MAX_ALIGN-ed base, which preserves every internal
 // alignment up to this value; writers align in-place structures with it so a
@@ -114,6 +115,8 @@ public:
 /// written past the encoded bytes.
 class LuxirSIMDFor : public U32Codec {
 public:
+  static constexpr uint32_t BLOCK_SIZE = 128;
+
   ~LuxirSIMDFor() override = default;
 
   // encodeWithMeta: caller supplies minval + bits (from block metadata); stores no header.
@@ -121,8 +124,8 @@ public:
 
   static constexpr uint64_t byteSize(uint32_t count, uint8_t bits) {
     if (bits == 0) return 0;
-    uint64_t fullBlocks = count / 128;
-    uint32_t tail = count % 128;
+    uint64_t fullBlocks = count / BLOCK_SIZE;
+    uint32_t tail = count % BLOCK_SIZE;
     uint64_t bytes = fullBlocks * 4 * bits * sizeof(uint32_t);
     if (tail != 0) {
       uint64_t rows = (tail + 3) / 4;
@@ -137,7 +140,7 @@ public:
   inline uint32_t decodeWithMeta(const char* encoded, uint32_t* out, uint32_t outSz, uint8_t bits) {
     const uint32_t* in = (const uint32_t*) encoded;
     uint32_t k = 0;
-    for (; k + 128 <= outSz; k += 128) {
+    for (; k + BLOCK_SIZE <= outSz; k += BLOCK_SIZE) {
       FastPForLib::usimdunpack((const __m128i*) in, out + k, bits);  // bits 0 and 32 handled by the kernel
       in += 4 * bits;
     }
@@ -147,8 +150,8 @@ public:
 
   // decode a single block (128) or less.
   inline void decodeSingleBlock(const char* encoded, uint32_t* out, uint32_t outSz, uint8_t bits) {
-    assert(outSz <= 128);
-    if (outSz < 128) [[unlikely]] {
+    assert(outSz <= BLOCK_SIZE);
+    if (outSz < BLOCK_SIZE) [[unlikely]] {
       decodeTailMeta((const uint32_t*)encoded, outSz, out, bits);
     } else {
       FastPForLib::usimdunpack((const __m128i*) encoded, out, bits);
@@ -171,20 +174,21 @@ public:
     if (bits == 0) {
       return minval;  // all values equal minval, nothing encoded (hand-rolled, so guard the read).
     }
-    in += index / 128 * 4 * bits;
-    const uint32_t slot = index % 128;
+    in += index / BLOCK_SIZE * 4 * bits;
+    const uint32_t slot = index % BLOCK_SIZE;
     const uint32_t lane = slot % 4;                /* 4 interleaved lanes */
     const uint32_t bitsinlane = (slot / 4) * bits; /* bits already used in lane */
     const uint32_t firstwordinlane = bitsinlane / 32;
     const uint32_t secondwordinlane = (bitsinlane + bits - 1) / 32;
-    const uint32_t firstpart = in[4 * firstwordinlane + lane] >> (bitsinlane % 32);
+    // `in` points into segment bytes at any offset: read its words unaligned.
+    const uint32_t firstpart = loadUnaligned<uint32_t>(in + 4 * firstwordinlane + lane) >> (bitsinlane % 32);
     const uint32_t mask = (uint32_t)((1ull << bits) - 1);  /* 64-bit shift avoids UB at bits==32 */
     if (firstwordinlane == secondwordinlane) {
       /* easy common case */
       return minval + (firstpart & mask);
     } else {
       /* harder case where we need to combine two words */
-      const uint32_t secondpart = in[4 * firstwordinlane + 4 + lane];
+      const uint32_t secondpart = loadUnaligned<uint32_t>(in + 4 * firstwordinlane + 4 + lane);
       const uint32_t usablebitsinfirstword = 32 - (bitsinlane % 32);
       return minval + ((firstpart | (secondpart << usablebitsinfirstword)) & mask);
     }
@@ -202,10 +206,17 @@ public:
   void encodeBlock(uint32_t* in, uint32_t inSz, char* out, uint32_t& outSz) override;
   uint32_t decodeBlock(const char* in, uint32_t inSz, uint32_t* out, uint32_t& outSz) override;
 
+  // decodeBlock, then add 1 to every value: the term-frequency blocks store
+  // tf - 1 (PostingsWriter::flushDocs).
+  uint32_t decodeBlockPlusOne(const char* in, uint32_t inSz, uint32_t* out, uint32_t& outSz);
+
   // Advance over one encoded block without unpacking it: the 2-3 byte block
   // header fully determines every section's size. Returns the encoded byte
   // length (the same value decodeBlock would return).
   uint32_t skipBlock(const char* in, uint32_t inSz);
+
+  // Frame a bounded block without unpacking it. Zero indicates corruption.
+  static uint32_t checkedBlockBytes(std::span<const char> in);
 };
 
 /// Delta-coded PForDelta -- the documents codec. Applies an adjacent delta over
@@ -222,6 +233,10 @@ public:
   // the first block of a term).  encodeBlock mutates `in`.
   void encodeBlock(uint32_t* in, uint32_t inSz, char* out, uint32_t& outSz, uint32_t base);
   uint32_t decodeBlock(const char* in, uint32_t inSz, uint32_t* out, uint32_t& outSz, uint32_t base);
+
+  // Decode one bounded block. Zero indicates bad framing or doc gaps.
+  static uint32_t decodeCheckedBlock(std::span<const char> in, uint32_t* out,
+                                     uint32_t base, uint32_t lastDoc, bool first);
 
   // U32Codec interface (base == 0): standalone, self-contained blocks, used by
   // the codec round-trip tests / benchmarks.

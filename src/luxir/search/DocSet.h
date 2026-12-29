@@ -3,9 +3,12 @@
 
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -17,6 +20,7 @@ using namespace screaming;
 namespace luxir {
 
 class DocSetBuilder;
+class Segment;
 
 class DocSet {
   friend DocSetBuilder;
@@ -54,17 +58,34 @@ public:
 
   virtual bool get(int32_t docid) const = 0; // returns true if the docid is in the set
 
+  /// Visit members in ascending document order.
+  template <typename Visitor> void forEach(Visitor&& visitor) const;
+
   // Heap bytes owned by this DocSet, including capacity rather than logical
   // cardinality. Cache accounting uses this after immutable publication.
   virtual size_t ramBytesUsed() const = 0;
 
   static std::unique_ptr<DocSet> intersect(std::span<DocSet*> sets);
 
+  /// |a AND b| without building the intersection. Bitsets must share a size.
+  static int64_t intersectionCard(DocSet* a, DocSet* b);
+
+  // The shared immutable empty set: the domain of a segment an op's query
+  // provably cannot match (QueryPruning).
+  static DocSet& emptyInstance();
+
   /// Union two or more DocSets into a single new DocSet.  All BITSET inputs
   /// must share a size (caller's responsibility - typically all from the same
   /// segment's maxDoc).  Result is BITSET if any input is BITSET, otherwise
   /// ARRAY.
   static std::unique_ptr<DocSet> union_(std::span<DocSet*> sets);
+
+  /// Base minus the union of exclusions. Null base means [0, maxDoc);
+  /// exclusions must be non-null. All inputs must be within that range and
+  /// bitsets must have size maxDoc. Always returns a new non-null set:
+  /// array bases use DocSetBuilder's density rule, bitset/null bases stay bits.
+  static std::unique_ptr<DocSet> andNot(
+      DocSet* base, std::span<DocSet*> exclusions, int32_t maxDoc);
 
   virtual ~DocSet() = default;
 };
@@ -87,6 +108,7 @@ class DomainHandle {
   static inline const char chargedLifetime = 0;
 
   DocSet* docs = nullptr;
+  const Segment* leaf = nullptr;
   std::shared_ptr<const void> lifetime;
 
   DomainHandle(DocSet* docs, std::shared_ptr<const void> lifetime)
@@ -160,9 +182,52 @@ public:
   bool isCharged() const noexcept { return lifetime.get() == &chargedLifetime; }
   bool ownsStorage() const noexcept { return docs && lifetime.get() == docs; }
 
+  // Scope borrows the request-pinned view; it never owns a reader or core.
+  const Segment* scope() const noexcept { return leaf; }
+  void assertScope(const Segment& segment) const { assert(leaf == &segment); }
+  void assertSameScope(const DomainHandle& other) const {
+    assert(leaf == other.leaf);
+  }
+  DomainHandle scoped(const Segment& segment) && {
+    assert(leaf == nullptr || leaf == &segment);
+    leaf = &segment;
+    return std::move(*this);
+  }
+  DomainHandle scopedLike(const DomainHandle& other) && {
+    assert(leaf == nullptr || leaf == other.leaf);
+    leaf = other.leaf;
+    return std::move(*this);
+  }
+
   DocSet* get() const { return docs; }
+  DocSet* get(const Segment& segment) const { assertScope(segment); return docs; }
   bool isDeliverable() const { return docs == nullptr || lifetime != nullptr; }
+
+  // A deliverable handle on DocSet::emptyInstance(), which lives forever.
+  static DomainHandle empty();
+
+  // Null pieces are identities. A single restriction retains its storage pin.
+  static DomainHandle intersect(std::span<DomainHandle> parts) {
+    if (parts.empty()) return {};
+    if (parts.size() == 1) return std::move(parts.front());
+    std::vector<DocSet*> sets;
+    sets.reserve(parts.size());
+    DomainHandle* single = nullptr;
+    for (auto& part : parts) {
+      part.assertSameScope(parts.front());
+      if (part.docs) {
+        sets.push_back(part.docs);
+        single = &part;
+      }
+    }
+    if (sets.empty()) return std::move(parts.front());
+    if (sets.size() == 1) return std::move(*single);
+    return DomainHandle(DocSet::intersect(sets)).scopedLike(parts.front());
+  }
 };
+
+// Reduce live-filtered eligibility to the segment identity when both counts are known.
+DomainHandle canonicalLiveDomain(DomainHandle domain);
 
 /// non-owning BitDocSet
 /// Used for segment liveDocs.
@@ -205,10 +270,96 @@ public:
 };
 
 
+/// The words of the bitsets that own theirs. A request makes a set for each
+/// segment and drops it soon after, and the heap takes a large one from an arena
+/// under its lock. So a thread keeps the last few that it released, whoever made
+/// them, and takes from those first.
+class BitSetWords {
+  // For all that a thread keeps. It is not trimmed when idle, so the bound is
+  // low; a segment above it (8M docs) costs far more to clear than to allocate.
+#ifdef __SANITIZE_ADDRESS__
+  static constexpr size_t MAX_BYTES = 0;  // Only freed words show a use after their release.
+#else
+  static constexpr size_t MAX_BYTES = 1 << 20;
+#endif
+
+  struct Spare {
+    uint64_t* data;
+    size_t bytes;
+  };
+  // Oldest first. Its destruction with the thread is up to Cleaner, so that a
+  // set released after that still finds it.
+  struct Spares {
+    std::array<Spare, 8> list;
+    size_t size;
+    size_t bytes;
+    bool closed;
+
+    uint64_t* remove(size_t i) {
+      auto spare = list[i];
+      bytes -= spare.bytes;
+      for (size--; i < size; i++) list[i] = list[i + 1];
+      return spare.data;
+    }
+
+    void dropOldest() {
+      size_t size = list[0].bytes;
+      ::operator delete(remove(0), size);
+    }
+  };
+  static inline constinit thread_local Spares spares{};
+
+  struct Cleaner {
+    ~Cleaner() {
+      while (spares.size > 0) spares.dropOldest();
+      spares.closed = true;
+    }
+  };
+
+  // Four sizes for each doubling, as the heap has them too: segments of about
+  // the same size can use each other's.
+  static size_t bytesFor(int32_t nbits) {
+    size_t bytes = std::max<size_t>(FixedBitSet::sizeInWords(nbits) * sizeof(uint64_t), 64);
+    size_t step = std::bit_floor(bytes) / 4;
+    return (bytes + step - 1) & ~(step - 1);
+  }
+
+public:
+  // Cleared.
+  static uint64_t* take(int32_t nbits) {
+    size_t bytes = bytesFor(nbits);
+    uint64_t* data = nullptr;
+    auto& kept = spares;
+    for (size_t i = kept.size; i-- > 0;) {
+      if (kept.list[i].bytes == bytes) {
+        data = kept.remove(i);
+        break;
+      }
+    }
+    if (data == nullptr) data = (uint64_t*) ::operator new(bytes);
+    std::memset(data, 0, FixedBitSet::sizeInWords(nbits) * sizeof(uint64_t));
+    return data;
+  }
+
+  static void give(uint64_t* data, int32_t nbits) noexcept {
+    if (data == nullptr) return;
+    size_t bytes = bytesFor(nbits);
+    auto& kept = spares;
+    if (bytes > MAX_BYTES || kept.closed) {
+      ::operator delete(data, bytes);
+      return;
+    }
+    if (kept.size == 0) static thread_local Cleaner cleaner;
+    while (kept.size == kept.list.size() || kept.bytes + bytes > MAX_BYTES) kept.dropOldest();
+    kept.list[kept.size++] = {data, bytes};
+    kept.bytes += bytes;
+  }
+};
+
 /// BitDocSet owning the DocSet memory.
 class RAMBitDocSet : public BitDocSet {
 public:
-  RAMBitDocSet(int32_t size) : BitDocSet(FixedBitSet(FixedBitSet::allocate(size, false).release(), size)) {}
+  RAMBitDocSet(int32_t size) : BitDocSet(FixedBitSet(BitSetWords::take(size), size)) {}
 
   RAMBitDocSet(RAMBitDocSet&& other) noexcept : BitDocSet(std::move(other.bits_), other.cachedCard()) {
     other.bits_.words = nullptr;
@@ -217,12 +368,16 @@ public:
   RAMBitDocSet& operator=(RAMBitDocSet&& other) = delete;
 
   ~RAMBitDocSet() override {
-    delete[] bits_.words; // free the allocated memory
+    BitSetWords::give(bits_.words, bits_.size());
+  }
+
+  static size_t ramBytesForSize(int32_t size) {
+    return sizeof(RAMBitDocSet)
+        + FixedBitSet::sizeInWords(size) * sizeof(uint64_t);
   }
 
   size_t ramBytesUsed() const override {
-    return sizeof(RAMBitDocSet)
-        + FixedBitSet::sizeInWords(bits_.size()) * sizeof(uint64_t);
+    return ramBytesForSize(bits_.size());
   }
 };
 
@@ -259,11 +414,30 @@ public:
     return std::binary_search(docs_.begin(), docs_.end(), docid);
   }
 
+  static size_t ramBytesForCapacity(size_t capacity) {
+    return sizeof(ArrDocSet) + capacity * sizeof(int32_t);
+  }
+
   size_t ramBytesUsed() const override {
-    return sizeof(ArrDocSet) + docs_.capacity() * sizeof(int32_t);
+    return ramBytesForCapacity(docs_.capacity());
   }
 
 };
+
+template <typename Visitor>
+void DocSet::forEach(Visitor&& visitor) const {
+  if (type == ARRAY) {
+    for (int32_t doc : ((const ArrDocSet*)this)->docs()) visitor(doc);
+  } else {
+    const auto& bits = ((const BitDocSet*)this)->bits();
+    FixedBitSet::visitOnes(bits.words, FixedBitSet::sizeInWords(bits.size()), std::forward<Visitor>(visitor));
+  }
+}
+
+/// The set as an array of docs, or null: for no set and for a bitset.
+inline const ArrDocSet* asArray(const DocSet* set) {
+  return set != nullptr && set->type == DocSet::ARRAY ? (const ArrDocSet*) set : nullptr;
+}
 
 /// AND a window-local bitset (bit 0 == windowStart) with a segment-wide
 /// FixedBitSet (bit 0 == doc 0). Words outside [windowStart, windowEnd) are
@@ -470,7 +644,9 @@ public:
     }
   }
 
-  bool get(int32_t doc) {
+  bool acceptsAll() const { return words == nullptr && !arr.bound(); }
+
+  LUXIR_INLINE bool get(int32_t doc) {
     if (words != nullptr) {
       return (words[(uint32_t) doc >> 6] >> (doc & 63)) & 1;
     }
@@ -486,7 +662,9 @@ public:
   /// the call site.
   template <class F>
   void intersect(std::span<const int32_t> docs, F&& callback) {
+    // Batches of candidates benefit from amortizing the control of these loops.
     if (words != nullptr) {
+      #pragma GCC unroll 2
       for (int32_t i = 0; i < (int32_t) docs.size(); i++) {
         int32_t doc = docs[(size_t) i];
         if ((words[(uint32_t) doc >> 6] >> (doc & 63)) & 1) {
@@ -496,12 +674,134 @@ public:
       return;
     }
     if (!arr.bound()) {
+      #pragma GCC unroll 2
       for (int32_t i = 0; i < (int32_t) docs.size(); i++) {
         callback(docs[(size_t) i], i);
       }
       return;
     }
     arr.intersect(docs, std::forward<F>(callback));
+  }
+};
+
+// Keep the bits of a window (bit 0 == windowStart) whose docs are in the
+// ascending list, which has no doc outside of the window.
+inline void intersectArrayWindow(std::span<uint64_t> windowWords, int32_t windowStart,
+                                 std::span<const int32_t> docs) {
+  size_t word = 0;
+  uint64_t kept = 0;
+  for (int32_t doc : docs) {
+    size_t index = (size_t) (doc - windowStart);
+    assert(doc >= windowStart && (index >> 6) < windowWords.size());
+    while (word < index >> 6) {
+      windowWords[word++] &= kept;
+      kept = 0;
+    }
+    kept |= 1ULL << (index & 63);
+  }
+  for (; word < windowWords.size(); word++) {
+    windowWords[word] &= kept;
+    kept = 0;
+  }
+}
+
+// Forward position in an array filter.
+class ArrayDocSetCursor {
+  size_t next = 0;
+  size_t past = 0;  // behind the last range, which may be asked for again in part
+
+  // The first doc at or after min.  The indexes are only hints. The current
+  // array may have different docs even when its storage and size are the same
+  // as the previous array's.
+  const int32_t* seek(std::span<const int32_t> docs, int32_t min) {
+    auto passed = [&](size_t index) {
+      return index == 0 || (index <= docs.size() && docs[index - 1] < min);
+    };
+    if (passed(past)) next = past;
+    else if (!passed(next)) next = 0;
+    const int32_t* first = docs.data() + next;
+    const int32_t* limit = docs.data() + docs.size();
+    if (first != limit && *first < min) first = screaming::gallopLowerBound(first + 1, limit, min);
+    next = past = (size_t) (first - docs.data());
+    return first;
+  }
+
+public:
+  // The first doc of the filter at or after min, or INT_MAX (END).
+  int32_t advance(const ArrDocSet& filter, int32_t min) {
+    auto docs = filter.docs();
+    const int32_t* first = seek(docs, min);
+    return first == docs.data() + docs.size() ? std::numeric_limits<int32_t>::max() : *first;
+  }
+
+  // The filter's docs in [min, max).
+  std::span<const int32_t> range(const ArrDocSet& filter, int32_t min, int32_t max) {
+    auto docs = filter.docs();
+    const int32_t* first = seek(docs, min);
+    const int32_t* last = screaming::gallopLowerBound(first, docs.data() + docs.size(), max);
+    past = (size_t) (last - docs.data());
+    return {first, last};
+  }
+
+  // Copy a bounded batch of ordered candidates.
+  int32_t take(const ArrDocSet& filter, int32_t min, int32_t max,
+               std::span<int32_t> outDocs, int32_t& end,
+               int32_t maxWidth = std::numeric_limits<int32_t>::max()) {
+    auto docs = filter.docs();
+    assert(!outDocs.empty() && maxWidth > 0);
+    end = max;
+    const int32_t* limit = docs.data() + docs.size();
+    const int32_t* first = seek(docs, min);
+    if (first == limit || *first >= max) return 0;
+    end = *first + std::min(maxWidth, max - *first);
+    const int32_t* cap = first + std::min(outDocs.size(), (size_t) (limit - first));
+    const int32_t* after = screaming::gallopLowerBound(first, cap, end);
+    // A full batch with more candidates below max resumes after the last
+    // copied candidate, regardless of how far the scorer seeks.
+    if (after == cap && after != limit && *after < end) {
+      end = after[-1] + 1;
+    }
+    next = past = (size_t) (after - docs.data());
+    size_t count = (size_t) (after - first);
+    std::copy_n(first, count, outDocs.begin());
+    return (int32_t) count;
+  }
+};
+
+// How the windows of a producer follow the caller's filter.  An array filter is
+// a domain of few docs, so it leads: a window starts at one of its docs and ends
+// behind the last one in reach, and nothing is produced between two windows.
+// The filter may change from one window to the next.
+class DomainWindow {
+  ArrayDocSetCursor cursor;
+  std::span<const int32_t> docs;
+
+public:
+  // The first doc from min on that the filter can accept, or INT_MAX (END).
+  int32_t next(const DocSet* filter, int32_t min) {
+    const ArrDocSet* array = asArray(filter);
+    return array != nullptr ? cursor.advance(*array, min) : min;
+  }
+
+  // Where a window from start ends, up to limit.
+  int32_t end(const DocSet* filter, int32_t start, int32_t limit) {
+    const ArrDocSet* array = asArray(filter);
+    if (array == nullptr) return limit;
+    docs = cursor.range(*array, start, limit);
+    return docs.empty() ? start : docs.back() + 1;
+  }
+
+  // The docs of an array filter in that window.
+  std::span<const int32_t> arrayDocs() const { return docs; }
+
+  // Clear the bits (bit 0 == start) of docs that the filter does not accept.
+  void intersect(const DocSet* filter, std::span<uint64_t> words, int32_t start, int32_t end) const {
+    if (filter == nullptr) return;
+    if (filter->type == DocSet::BITSET) {
+      intersectBitSetWindow(words, start, end, ((const BitDocSet*) filter)->bits());
+    } else {
+      intersectArrayWindow(words, start, docs);
+    }
   }
 };
 
@@ -572,15 +872,20 @@ class DocSetBuilder {
     }
     int32_t nbits = windowEnd - windowStart;
     int32_t nwords = (nbits + 63) >> 6;
-    for (int32_t wordIdx = 0; wordIdx < nwords && maxDocsToAppend > 0; wordIdx++) {
-      uint64_t word = maskedWindowWord(words[wordIdx], wordIdx, nwords, nbits);
-      while (word != 0 && maxDocsToAppend > 0) {
-        int32_t bit = (int32_t) std::countr_zero(word);
-        docs.emplace_back(windowStart + (wordIdx << 6) + bit);
-        maxDocsToAppend--;
-        word &= word - 1;
+    size_t size = docs.size();
+    docs.resize(size + (size_t) maxDocsToAppend);
+    int32_t* out = docs.data() + size;
+    int32_t* end = out + maxDocsToAppend;
+    for (int32_t from = 0; from < nwords && out != end; from += 8) {
+      uint32_t found = screaming::nonzeroWords(words + from, std::min(8, nwords - from));
+      for (; found != 0; found &= found - 1) {
+        int32_t wordIdx = from + std::countr_zero(found);
+        uint64_t word = maskedWindowWord(words[wordIdx], wordIdx, nwords, nbits);
+        int32_t wordStart = windowStart + (wordIdx << 6);
+        for (; word != 0 && out != end; word &= word - 1) *out++ = wordStart + (int32_t) std::countr_zero(word);
       }
     }
+    docs.resize((size_t) (out - docs.data()));
   }
 
   void orWindowWordsToBits(const uint64_t* words, int32_t windowStart,
@@ -628,8 +933,27 @@ public:
     return (maxDoc + 31) >> 5;
   }
 
+  // build() compacts arrays; empty arrays retain one element of storage.
+  static size_t estimateBytes(int32_t maxDoc, int32_t card) {
+    assert(card >= 0 && card <= maxDoc);
+    return card <= arrayLimitFor(maxDoc)
+        ? ArrDocSet::ramBytesForCapacity((size_t)std::max(1, card))
+        : RAMBitDocSet::ramBytesForSize(maxDoc);
+  }
+
   int32_t arrayLimit() const noexcept {
     return arrayLimitFor(max);
+  }
+
+  // The members of a bitset, at most `most` and so few enough for build() to
+  // make an array of them.
+  static std::unique_ptr<DocSet> toArray(const FixedBitSet& bits, int32_t most) {
+    int32_t maxDoc = bits.size();
+    assert(most <= arrayLimitFor(maxDoc));
+    DocSetBuilder builder(maxDoc);
+    builder.docs.reserve((size_t) most);
+    builder.addWindowWords(bits.words, 0, maxDoc, most);
+    return builder.build();
   }
 
   void add(int32_t docid) LUXIR_INLINE {
@@ -770,6 +1094,31 @@ public:
   }
 };
 
+inline int64_t DocSet::intersectionCard(DocSet* a, DocSet* b) {
+  if (a == b) return a->card();
+  if (a->type == BITSET && b->type == BITSET) {
+    const FixedBitSet& x = ((BitDocSet*) a)->bits();
+    const FixedBitSet& y = ((BitDocSet*) b)->bits();
+    if (x.size() != y.size()) {
+      throw std::invalid_argument("DocSet bitset sizes differ");
+    }
+    size_t nWords = FixedBitSet::sizeInWords(x.size());
+    int64_t count = 0;
+    for (size_t word = 0; word < nWords; word++) {
+      count += std::popcount(x.words[word] & y.words[word]);
+    }
+    return count;
+  }
+  // Drive an array (the smaller one when both are) and probe the other set.
+  if (a->type != ARRAY || (b->type == ARRAY && b->card() < a->card())) {
+    std::swap(a, b);
+  }
+  DocSetProbe probe(b);
+  int64_t count = 0;
+  probe.intersect(((ArrDocSet*) a)->docs(), [&](int32_t, auto) LUXIR_INLINE { count++; });
+  return count;
+}
+
 /// Merge two or more DocSets into a single new DocSet.
 inline std::unique_ptr<DocSet> DocSet::intersect(std::span<DocSet*> sets) {
   assert(sets.size() > 1);
@@ -812,11 +1161,17 @@ inline std::unique_ptr<DocSet> DocSet::intersect(std::span<DocSet*> sets) {
     auto result = std::make_unique<RAMBitDocSet>(nbits);
     auto& bits = result->mutableBits();
     memcpy(bits.words, firstBits.words, nWords * sizeof(*bits.words));
-    for (size_t i = 1; i < sets.size(); i++) {
+    for (size_t i = 1; i + 1 < sets.size(); i++) {
       for (size_t word = 0; word < nWords; word++) {
         bits.words[word] &= ((BitDocSet*)sets[i])->bits().words[word];
       }
     }
+    const auto& last = ((BitDocSet*)sets.back())->bits();
+    int32_t card = 0;
+    for (size_t word = 0; word < nWords; word++) {
+      card += std::popcount(bits.words[word] &= last.words[word]);
+    }
+    result->setCard(card);
     return result;
   }
 
@@ -863,6 +1218,68 @@ inline std::unique_ptr<DocSet> DocSet::intersect(std::span<DocSet*> sets) {
   return std::make_unique<ArrDocSet>(std::move(outputDocs));
 }
 
+inline std::unique_ptr<DocSet> DocSet::andNot(
+    DocSet* base, std::span<DocSet*> exclusions, int32_t maxDoc) {
+  auto validate = [maxDoc](DocSet* set) {
+    if (set->type == BITSET) {
+      if (((BitDocSet*) set)->bits().size() != maxDoc) {
+        throw std::invalid_argument("DocSet bitset sizes differ");
+      }
+    } else {
+      auto docs = ((ArrDocSet*) set)->docs();
+      if (!docs.empty() && (docs.front() < 0 || docs.back() >= maxDoc)) {
+        throw std::invalid_argument("DocSet array is outside bitset range");
+      }
+    }
+  };
+  if (base != nullptr) validate(base);
+  for (DocSet* excluded : exclusions) validate(excluded);
+
+  if (base != nullptr && base->type == ARRAY) {
+    DocSetBuilder builder(maxDoc);
+    // Ascending base docs let array probes gallop forward through exclusions.
+    std::vector<DocSetProbe> probes(exclusions.begin(), exclusions.end());
+    for (int32_t doc : ((ArrDocSet*) base)->docs()) {
+      bool excluded = false;
+      for (auto& probe : probes) {
+        if (probe.get(doc)) {
+          excluded = true;
+          break;
+        }
+      }
+      if (!excluded) builder.add(doc);
+    }
+    return builder.build();
+  }
+
+  auto result = std::make_unique<RAMBitDocSet>(maxDoc);
+  auto& bits = result->mutableBits();
+  size_t numWords = FixedBitSet::sizeInWords(maxDoc);
+  if (base == nullptr) {
+    std::fill(bits.words, bits.words + numWords, ~0ULL);
+  } else {
+    const auto& from = ((BitDocSet*) base)->bits();
+    std::copy(from.words, from.words + FixedBitSet::sizeInWords(from.size()), bits.words);
+  }
+  for (DocSet* excluded : exclusions) {
+    if (excluded->type == BITSET) {
+      const auto& drop = ((BitDocSet*) excluded)->bits();
+      for (size_t word = 0; word < numWords; word++) {
+        bits.words[word] &= ~drop.words[word];
+      }
+    } else {
+      for (int32_t doc : ((ArrDocSet*) excluded)->docs()) {
+        bits.words[doc >> 6] &= ~(1ULL << (doc & 63));
+      }
+    }
+  }
+  if ((maxDoc & 63) != 0) {
+    bits.words[numWords - 1] &= (1ULL << (maxDoc & 63)) - 1;
+  }
+  if (exclusions.empty()) result->setCard(base ? base->cachedCard() : maxDoc);
+  return result;
+}
+
 inline std::unique_ptr<DocSet> DocSet::union_(std::span<DocSet*> sets) {
   assert(sets.size() > 1);
 
@@ -882,8 +1299,6 @@ inline std::unique_ptr<DocSet> DocSet::union_(std::span<DocSet*> sets) {
     auto nWords = firstBits.sizeInWords(nbits);
     auto result = std::make_unique<RAMBitDocSet>(nbits);
     auto& bits = result->mutableBits();
-    memcpy(bits.words, firstBits.words, nWords * sizeof(*bits.words));
-
     for (size_t i = 0; i < sets.size(); i++) {
       if (i == firstBitset) continue;
       if (sets[i]->type == BITSET) {
@@ -903,6 +1318,11 @@ inline std::unique_ptr<DocSet> DocSet::union_(std::span<DocSet*> sets) {
         }
       }
     }
+    int32_t card = 0;
+    for (size_t word = 0; word < nWords; word++) {
+      card += std::popcount(bits.words[word] |= firstBits.words[word]);
+    }
+    result->setCard(card);
     return result;
   }
 
@@ -930,5 +1350,18 @@ inline std::unique_ptr<DocSet> DocSet::union_(std::span<DocSet*> sets) {
   return std::make_unique<ArrDocSet>(std::move(*current));
 }
 
+
+inline DocSet& DocSet::emptyInstance() {
+  static ArrDocSet instance(std::vector<int32_t>{});
+  return instance;
+}
+
+inline DomainHandle DomainHandle::empty() {
+  // A non-owning pin: the static set needs no lifetime, and the alias keeps
+  // ownsStorage() false.
+  static const char tag = 0;
+  static const std::shared_ptr<const void> pin(std::shared_ptr<const void>{}, &tag);
+  return DomainHandle(&DocSet::emptyInstance(), pin);
+}
 
 }

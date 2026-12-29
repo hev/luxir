@@ -47,26 +47,38 @@ state, and commits are crash-safe on immutable segments.
 6. [Query language](guide/query-language.md) - the developer's query string:
    real precedence, almost no escaping, functions, and injection-safe
    variables.
-7. [Schema and fields](guide/schema.md) - explicit fields, templates for dynamic
+7. [Value expressions](guide/value-expressions.md) - operators, math, date
+   parts, geo, hashing, local variables and loops for sort and score
+   expressions, and the Lucene expressions and Painless spellings.
+8. [Schema and fields](guide/schema.md) - explicit fields, templates for dynamic
    fields, variants and bindings, analyzers and normalizers, storage, and indexes.
-8. [Faceting](guide/faceting.md) - field, range, date, and query facets;
+9. [Nested documents](guide/nested.md) - lists of structured children:
+   matching within one child, scoring by the best child, and operations over
+   child rows.
+10. [Faceting](guide/faceting.md) - field, range, date, and query facets;
    nested facets, metrics, top documents per bucket, and multi-select.
-9. [Vector and hybrid search](guide/vector-search.md) - exact and approximate
-   kNN, filters inside the search, and rank or score fusion.
-10. [Geo search](guide/geo-search.md) - points, bounding boxes, distance
+11. [Typo tolerance](guide/typo-tolerance.md) - misspelled, split and joined
+    words in a search box: what is found, which fields suit it, and tuning.
+12. [Instant search](guide/instant-search.md) - a search box with results from the
+    first letter on, up to the code in the browser.
+13. [Vector and hybrid search](guide/vector-search.md) - exact and approximate
+    kNN, filters inside the search, and rank or score fusion.
+14. [Geo search](guide/geo-search.md) - points, bounding boxes, distance
     queries, and the dateline.
-11. [Dates and time zones](guide/dates.md) - date values, date math, civil
+15. [Dates and time zones](guide/dates.md) - date values, date math, civil
     time, and calendar buckets.
-12. [HTTP API conventions](guide/http-api.md) - endpoints, framing, strict
+16. [HTTP API conventions](guide/http-api.md) - endpoints, framing, strict
     JSON, explain modes, and errors.
-13. [gRPC API](guide/grpc.md) - services, streams, and how the typed surface
+17. [gRPC API](guide/grpc.md) - services, streams, and how the typed surface
     maps onto the JSON one.
-14. [Operating Luxir](guide/operations.md) - persistence, ports, memory
+18. [Operating Luxir](guide/operations.md) - persistence, ports, memory
     budgets, read-only nodes, and the current security and availability
     boundary.
 
-15. [Index replication](guide/replication.md) - following a source, discovery,
+19. [Index replication](guide/replication.md) - following a source, discovery,
     pinned snapshots, resumable downloads, and installation status.
+20. [Security](guide/security.md) - data and admin listeners, TLS and mutual
+    TLS, replication over TLS, FIPS mode, and error redaction.
 
 ## Reference
 
@@ -78,6 +90,9 @@ state, and commits are crash-safe on immutable segments.
 - [Architecture](design/architecture.md) explains how the engine is put
   together and why: immutable segments, mmap, work stealing, adaptive query
   execution, and native vector integration.
+- [Source store](design/source-store.md) describes the optional `_source_`
+  stored resource: its separated files, merges, file lifetime, capture and
+  recovery.
 - [Vector search design](design/vector-search.md) covers segment overlays and
   the ANN execution model.
 - [Storage and object stores](design/storage.md) lays out the storage
@@ -87,8 +102,14 @@ state, and commits are crash-safe on immutable segments.
   flow.
 - [Build setup](dev/build-setup.md) covers toolchains, dependencies, presets,
   and runtime time-zone data.
+- [Fuzzing](dev/fuzzing.md) covers the fuzz targets, their corpora, and the
+  libFuzzer preset.
 - [Container build](dev/container-build.md) provides the shared Ubuntu 22.04
   compiler and dependency environment, including ASan.
+- [Read path gates](dev/read-path-gates.md) lists what a read path or cache
+  change is held to, how to measure it, and the measured noise floors.
+- [Vector comparison](dev/vector-comparison.md) explains dependency images and
+  interleaved HTTP measurements across source refs.
 - [Building a release](dev/releases.md) covers branches, tags, CPU tiers,
   validation, and binary packaging.
 - [Plugins](dev/plugins.md) explains the compiled-in plugin model and how to

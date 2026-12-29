@@ -3,7 +3,8 @@
 The development image uses Ubuntu 22.04 (glibc 2.35), GCC 16.2, CMake 4.4.3,
 Ninja, ccache, and one pinned vcpkg checkout. It contains normal and
 AddressSanitizer dependencies, each with Debug and Release libraries.
-Linux x86-64 is the current target.
+Linux x86-64 and native Linux ARM64 are supported. GitHub builds them on
+`ubuntu-24.04` and `ubuntu-24.04-arm`, respectively.
 
 The two installs live at `/opt/vcpkg/installed` and `/opt/vcpkg/installed-asan`
 in the same checkout. They share source pins and the build's binary cache.
@@ -20,7 +21,9 @@ Inside the dev container, run CMake and test binaries directly; the
 
 Install Docker with BuildKit and confirm that `docker info` works in your current
 login. If you just joined the `docker` group, start a new login session to activate
-that membership. Then run from a source checkout:
+that membership. When the checkout's dependency recipe has a published image,
+`tools/dev-container` pulls it on first use and no image build is needed (see
+[Registry images](#registry-images)). Otherwise run from a source checkout:
 
 ```bash
 git submodule update --init
@@ -41,11 +44,15 @@ and a symbolized deliberate ASan error on Ubuntu 22.04. It also checks all ten
 LAPACK entry points referenced by FAISS, including numerical reconstruction.
 
 Compiler and CMake archives are verified against recorded checksums, and the
-Ubuntu base is pinned by image digest. The compiler is a prebuilt Compiler
-Explorer archive. Ubuntu packages receive current security updates when that
+Ubuntu base is pinned by image digest. On x86-64 the compiler is a prebuilt Compiler
+Explorer archive; ARM64 builds the GCC 16.2.0 release source with a recorded
+SHA-512 checksum in its own stage. CMake uses a checksum-verified native archive. Ubuntu packages receive current security updates when that
 apt layer is rebuilt; the Dockerfile is not a bit-for-bit reproducibility claim.
 The vcpkg source pin is `builtin-baseline` in [the manifest](../../deps/vcpkg.json).
-The FAISS and OpenBLAS overlays retain the upstream port structure and patches.
+Rebuild the dependency image when adopting the S3 client so both architectures
+get the manifest's OpenSSL libcurl build. The base includes TLS trust roots.
+The FAISS and OpenBLAS overlays retain the upstream port structure; OpenBLAS also
+keeps its upstream patches.
 The jemalloc overlay uses the release tarball, embeds allocator defaults, and
 enables profiling and debug checks; see [dependency settings](../../deps/README.txt).
 The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
@@ -55,22 +62,27 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ```bash
 ./tools/dev-container cmake --preset container-debug
 ./tools/dev-container cmake --build --preset container-debug
-./tools/dev-container build/container-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-debug -j 8 --output-on-failure
 
 ./tools/dev-container cmake --preset container-release
 ./tools/dev-container cmake --build --preset container-release
-./tools/dev-container build/container-release/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-release -j 8 --output-on-failure
 
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
-./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 build/container-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 ctest --test-dir build/container-asan -j 8 --output-on-failure
+
+./tools/dev-container cmake --preset container-ubsan
+./tools/dev-container cmake --build --preset container-ubsan
+./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/container-ubsan --output-on-failure
 ```
 
-The compile job limit accounts for physical cores, container CPU and memory
-limits, and ASan's larger compiler processes. Concurrent container and host
-builds share it through the build slots in the shared Luxir cache; see
+The compile pool defaults to one job per physical core, subject to the
+container CPU limit. The compiler launcher accounts for memory separately
+and shares reservations with host builds. See
 [Parallelism and shared caches](build-setup.md#parallelism-and-shared-caches).
-Override it with `-DLUXIR_COMPILE_JOBS=N` when configuring if necessary.
+`-DLUXIR_COMPILE_JOBS=N` overrides the job count while preserving the memory
+budget.
 
 CMake downloads checksum-verified book and Unicode fixtures into each build's
 `test/data/` directory, so they survive between container commands. If a download
@@ -78,28 +90,42 @@ is unavailable, configure reports it and the affected tests/benchmarks skip.
 The image also includes the word list used by the dictionary benchmarks.
 
 With no arguments, `tools/dev-container` opens a shell. It mounts the checkout
-at `/workspace/luxir`, runs as your UID/GID, and puts its home under
+at `/workspace/luxir` (and, for a linked worktree, its repository's Git
+directory at the same absolute path), runs as your UID/GID, and puts its home under
 `build/container-cache/`. It also mounts the shared Luxir cache
 (`LUXIR_CACHE_DIR`, default `~/.cache/luxir`) at `/luxir-cache`, which holds
 the container's ccache (shared by all worktrees) and the build slots.
 Native build directories and presets remain usable.
 The wrapper grants `SYS_PTRACE` for debugging within the container. It honors
 Docker's `DOCKER_CONTEXT`, `CONTAINER_ENGINE` (default `docker`), and
-`LUXIR_DEV_IMAGE` (default `luxir-dev:jammy-gcc16`).
-With a remote Docker context, the checkout and the shared cache must exist at
-the same absolute paths on the daemon host so the bind mounts resolve.
+`LUXIR_DEV_IMAGE`. Without `LUXIR_DEV_IMAGE`, the image is the one for this
+checkout's dependency recipe (see [Registry images](#registry-images));
+`tools/dev-container image` prints its name.
+With a remote Docker context, the checkout, its Git directory, and the shared
+cache must exist at the same absolute paths on the daemon host so the bind
+mounts resolve.
 
 ## CPU targets and runtime libraries
 
-The container presets compile Luxir at `x86-64-v2`, including vendored C/C++
-sources. Change only the engine target for a separate experiment:
+The image exports `LUXIR_CONTAINER_TRIPLET`, `LUXIR_CONTAINER_ASAN_TRIPLET`,
+and `LUXIR_CONTAINER_CPU`. The same `container-debug`, `container-release`,
+and `container-asan` presets read them: x86 uses `x64-linux-luxir-v2` and
+`x86-64-v2`; ARM64 uses `arm64-linux-luxir-v8` and `armv8-a`. Both use generic
+tuning and provide Debug and Release dependencies. The ASan triplets append
+`-asan`. The native ARM container path is separate from the
+[cross build](arm64-build.md).
+
+On x86, change only the engine target for a separate experiment:
 
 ```bash
 ./tools/dev-container cmake --preset container-release -B build/container-v3 -DLUXIR_CPU_TARGET=x86-64-v3
 ./tools/dev-container cmake --build build/container-v3
 ```
 
-Dependencies stay at v2. FAISS and OpenBLAS contain runtime-selected kernels.
+Dependencies stay at the image baseline. FAISS and OpenBLAS contain runtime-selected kernels.
+The x86-64 OpenBLAS kernels are Nehalem, Sandy Bridge, Haswell, Zen, and the
+AVX-512 cores; kernels for CPUs older than x86-64-v2 are left out, and the
+Bulldozer family runs the Sandy Bridge kernels.
 The OpenBLAS overlay includes C LAPACK with 32-bit LAPACK integers and keeps
 BLAS single-threaded, with locking for concurrent callers. Its ASan build
 excludes AVX-512 OpenBLAS kernels because GCC cannot instrument their inline
@@ -125,7 +151,7 @@ are omitted from the image; retrieve the matching sources when
 stepping into them in GDB.
 
 `container-release-v3` and `container-release-v4` select the other optimized
-CPU tiers. See [Building a release](releases.md) for packaging, symbols, and
+CPU tiers on x86 only. See [Building a release](releases.md) for packaging, symbols, and
 CPU compatibility validation.
 
 ## Share an already-built environment
@@ -133,17 +159,38 @@ CPU compatibility validation.
 Others can use the same image without compiling the dependencies:
 
 ```bash
-docker save luxir-dev:jammy-gcc16 | gzip > luxir-dev-jammy-gcc16.tar.gz
+docker save "$(./tools/dev-container image)" | gzip > luxir-dev.tar.gz
 # On another machine:
-gunzip -c luxir-dev-jammy-gcc16.tar.gz | docker load
+gunzip -c luxir-dev.tar.gz | docker load
 ```
 
 They still initialize the source checkout and run the same wrapper commands.
-An image can also be stored in a registry; set `LUXIR_DEV_IMAGE` to its pinned
-registry digest. No registry publication is part of the local build.
+
+### Registry images
+
+The Dependency image workflow publishes the full `dev` target as
+`ghcr.io/<repository-owner>/luxir-dev:<key>-<arch>`, where the key is
+`python3 tools/benchmarks/deps-key.py .` for the checkout. `tools/dev-container`
+uses that name by default and pulls the image when it is missing, so a checkout
+whose dependency recipe changed gets the matching image rather than a stale one.
+`tools/dev-container build-image` builds and tags the same name locally, for a
+recipe with no published image. Set `LUXIR_DEV_REGISTRY` (default
+`ghcr.io/luxir-search/luxir-dev`) to use a fork's images, or `LUXIR_DEV_IMAGE`
+to a pinned registry digest to use one image regardless of the recipe.
+The key covers all seven Dockerfile stages and their copied inputs, including
+ASan dependencies; only the `BUILD_JOBS` default is normalized. The workflow
+skips existing tags independently for `amd64` and `arm64`. Each architecture
+publishes `<key>-<arch>-toolchain`, then `<key>-<arch>-normal`, then the final
+image with the ASan dependencies, each in its own job built on the stage before
+it, so GCC is compiled once and no job exceeds the hosted time limit. A failure
+on one architecture does not block the other from publishing. No registry publication is part of the local build.
 
 When updating dependencies, change the manifest baseline, review the overlay
 ports against that checkout, and rebuild/test the image. Native builds share
 these ports and the manifest, using native CPU triplets and separate install
 directories. `deps/make_deps.sh` builds those native variants on the host; the
 Dockerfile builds the portable variants for this image.
+
+The nightly also has a native macOS Apple silicon leg; it does not use this
+container. See [releases](releases.md#macos-nightly) for its dependency artifact,
+macOS 15 baseline and asset validation.

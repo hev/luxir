@@ -12,8 +12,11 @@
 #include "luxir/api/build.h"
 #include "luxir/api/padded_input.h"
 #include "LocalReq.h"
+#include <functional>
+#include <future>
 #include <initializer_list>
 #include <memory_resource>
+#include <optional>
 
 #include "luxir/util/thread.h"
 
@@ -34,6 +37,7 @@ struct IndexResult {
   };
 
   uint64_t updateVersion = 0;
+  uint64_t writerEpoch = 0;
   std::optional<CommitId> commit;
   bool success = false;  // false if the message errored or the response status is ERROR
   Status status = Status::UNKNOWN;
@@ -55,6 +59,7 @@ private:
   static void fillResult(ProtoUpdateMessage& msg, IndexResult& out) {
     auto* rsp = msg.finishResponse();
     out.updateVersion = rsp->update_version;
+    out.writerEpoch = rsp->writer_epoch;
     if (!rsp->commit.empty()) out.commit = CommitId::parse(rsp->commit);
     out.status = rsp->status;
     out.error_message.clear();
@@ -80,15 +85,15 @@ private:
 
   // Run a fully-built (arena-backed) concrete UpdateRequest synchronously. `request` and its
   // backing arena must outlive this call (they do: the caller holds them on the stack).
-  IndexResult runSync(const luxir::api::UpdateRequest& request) {
+  IndexResult runSync(const luxir::api::UpdateRequest& request, std::optional<int64_t> dateMathNow = std::nullopt) {
     auto writer = collection().getShard()->getIndexWriter();
 
     class BlockingProtoUpdateMessage : public ProtoUpdateMessage {
     public:
       Blocker blocker;
       IndexResult* out;
-      BlockingProtoUpdateMessage(const RequestProto* req, IndexResult* out)
-        : ProtoUpdateMessage(req), out(out) {}
+      BlockingProtoUpdateMessage(const RequestProto* req, IndexResult* out, std::optional<int64_t> dateMathNow)
+        : ProtoUpdateMessage(req, dateMathNow), out(out) {}
       void done(IndexWriter& iw) override {
         unused(iw);
         fillResult(*this, *out);
@@ -97,7 +102,7 @@ private:
     };
 
     IndexResult result;
-    BlockingProtoUpdateMessage msg(&request, &result);
+    BlockingProtoUpdateMessage msg(&request, &result, dateMathNow);
     bool ok = writer->submitUpdate(&msg);
     assert(ok);
     unused(ok);
@@ -122,9 +127,9 @@ public:
         [&](float v) { val->kind = v; },
         [&](double v) { val->kind = v; },
         [&](const std::string& v) { val->kind = build::arenaStr(mr, v); },
-        [&](const std::vector<bool>&) {
-          // No bool-array wire encoding exists; fail loudly rather than silently drop the field.
-          throw std::runtime_error("convertDocToProto: bool-array field values are not supported");
+        [&](const std::vector<bool>& v) {
+          auto* a = build::allocArray(val->kind.emplace<ArrVal>().v, v.size(), mr);
+          for (size_t i = 0; i < v.size(); i++) a[i].kind = (bool)v[i];
         },
         [&](const std::vector<int64_t>& v) {
           auto& arr = val->kind.emplace<ArrInt>();
@@ -156,6 +161,15 @@ public:
             float* fa = build::allocArray(f32.v, v[i].size(), mr);
             std::copy(v[i].begin(), v[i].end(), fa);
           }
+        },
+        [&](const std::vector<std::vector<double>>& v) {
+          // A list of double arrays, the multi-valued GEO_POINT form.
+          auto& arr = val->kind.emplace<ArrVal>();
+          Val* a = build::allocArray(arr.v, v.size(), mr);
+          for (std::size_t i = 0; i < v.size(); i++) {
+            double* da = build::allocArray(a[i].kind.emplace<ArrDouble>().v, v[i].size(), mr);
+            std::copy(v[i].begin(), v[i].end(), da);
+          }
         }
       }, nv.val);
       fields[fi++] = Pair{build::arenaStr(mr, nv.name), {val}};
@@ -186,8 +200,6 @@ public:
       deleteIds_.push_back(build::arenaStr(mr_, id));
       return *this;
     }
-    UpdateBuilder& overwrite(bool v = true) { request_.allow_dups = !v; return *this; }
-    UpdateBuilder& allowDups(bool v = true) { request_.allow_dups = v; return *this; }
     UpdateBuilder& allOrNone(bool v = true) { request_.all_or_none = v; return *this; }
     UpdateBuilder& returnIds(bool v = true) { request_.return_ids = v; return *this; }
     UpdateBuilder& fieldMap(std::initializer_list<std::pair<std::string_view, std::string_view>> entries) {
@@ -210,10 +222,11 @@ public:
       request_.request_id = build::arenaStr(mr_, id);
       return *this;
     }
-    UpdateBuilder& commit(bool waitForMerges = false, uint32_t maxSegments = 0) {
+    UpdateBuilder& commit(bool waitForMerges = false, uint32_t maxSegments = 0, bool respectMergeCaps = false) {
       auto& p = request_.commit.emplace();
       p.wait_for_merges = waitForMerges;
       p.max_segments = maxSegments;
+      p.respect_merge_caps = respectMergeCaps;
       return *this;
     }
     UpdateBuilder& commitWithin(uint64_t ms) {
@@ -246,7 +259,11 @@ public:
   CollectionHelper(LuxirNode& node, const CollectionId& id)
     : node_(&node) {
     collection_ = node.getOrCreateCollection(id);
-    getIndexWriter()->mergePolicy->setMergeFactor(node.getConfig().index.merge_factor);
+    getIndexWriter()->setMergeFactor(node.getConfig().index.merge_factor);
+    getIndexWriter()->setAutomaticMerges(true);
+    getIndexWriter()->rabitqBlocks.reset();
+    // Tests lay out segments one update message at a time (see LuxirTest.cpp).
+    getIndexWriter()->parallelUpdateChunkDocs = 0;
   }
 
   Collection& collection() { return *collection_; }
@@ -261,30 +278,32 @@ public:
   }
 
   IndexResult index(const Doc& doc, UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT,
-                    bool overwrite = false, uint32_t maxSegments = 0) {
-    return indexAll({&doc, 1}, commitType, overwrite, maxSegments);
+                    uint32_t maxSegments = 0) {
+    return indexAll({&doc, 1}, commitType, maxSegments);
   }
 
   // Submit a fully-built UpdateBuilder (for cases the convenience methods don't cover:
   // all_or_none, return_ids, mixed adds + deletes); build docs with builder.add().
-  IndexResult submit(UpdateBuilder& builder) { return runSync(builder.finish()); }
+  // dateMathNow, when set, is the clock NOW-relative dates resolve against.
+  IndexResult submit(UpdateBuilder& builder, std::optional<int64_t> dateMathNow = std::nullopt) {
+    return runSync(builder.finish(), dateMathNow);
+  }
 
   // Distinct names keep a single document's braced fields unambiguous.
   // Consume initializer lists synchronously, before their backing array expires.
   IndexResult indexAll(std::initializer_list<Doc> docs,
                        UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT,
-                       bool overwrite = false, uint32_t maxSegments = 0) {
+                       uint32_t maxSegments = 0) {
     return indexAll(std::span<const Doc>(docs.begin(), docs.size()),
-                    commitType, overwrite, maxSegments);
+                    commitType, maxSegments);
   }
 
   IndexResult indexAll(std::span<const Doc> docs,
                        UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT,
-                       bool overwrite = false, uint32_t maxSegments = 0) {
+                       uint32_t maxSegments = 0) {
     UpdateBuilder b;
     for (const auto& doc : docs) b.add(doc);
     if (commitType != UpdateMessage::NO_COMMIT) b.commit(false, maxSegments);
-    b.overwrite(overwrite);
     return runSync(b.finish());
   }
 
@@ -312,51 +331,57 @@ public:
 
   // Async version of index.  Docs are copied into the update message's arena.
   void index(Doc&& doc, std::function<void(const IndexResult& result)>&& callback,
-             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT, bool overwrite = false) {
-    index(std::vector<Doc>{std::move(doc)}, std::move(callback), commitType, overwrite);
+             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT) {
+    index(std::vector<Doc>{std::move(doc)}, std::move(callback), commitType);
   }
 
   void index(std::vector<Doc>&& docs, std::function<void(const IndexResult& result)>&& callback,
-             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT, bool overwrite = false) {
-    auto writer = collection().getShard()->getIndexWriter();
+             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT) {
+    runAsync([&](UpdateBuilder& builder) {
+      for (const auto& doc : docs) builder.add(doc);
+      if (commitType != UpdateMessage::NO_COMMIT) builder.commit();
+    }, std::move(callback));
+  }
 
-    // Builds (and owns) the concrete request + its arena BEFORE the ProtoUpdateMessage base
-    // ctor runs (it reads req->commit), so the builder is a base-from-member holder.
+  // The message owns the request until completion, even if the caller times out.
+  std::future<IndexResult> submitAsync(std::function_ref<void(UpdateBuilder&)> build) {
+    std::promise<IndexResult> done;
+    auto future = done.get_future();
+    runAsync(build, [done = std::move(done)](IndexResult&& result) mutable { done.set_value(std::move(result)); });
+    return future;
+  }
+
+private:
+  void runAsync(std::function_ref<void(UpdateBuilder&)> build, std::move_only_function<void(IndexResult&&)> callback) {
+    // ProtoUpdateMessage reads the completed request in its constructor.
     struct ReqHolder {
       UpdateBuilder builder;
-      ReqHolder(std::span<const Doc> docs, bool commit, bool overwrite) {
-        for (const auto& doc : docs) builder.add(doc);
-        if (commit) builder.commit();
-        builder.overwrite(overwrite);
-      }
+      explicit ReqHolder(std::function_ref<void(UpdateBuilder&)> build) { build(builder); }
     };
 
     class ProtoUpdateMessageWithCallback : ReqHolder, public ProtoUpdateMessage {
     public:
-      std::function<void(const IndexResult& result)> callback;
-      ProtoUpdateMessageWithCallback(std::span<const Doc> docs, bool commit, bool overwrite,
-                                     std::function<void(const IndexResult& result)> cb)
-        : ReqHolder(docs, commit, overwrite),
-          ProtoUpdateMessage(&this->builder.finish()), callback(std::move(cb)) {}
+      std::move_only_function<void(IndexResult&&)> callback;
+      ProtoUpdateMessageWithCallback(std::function_ref<void(UpdateBuilder&)> build, std::move_only_function<void(IndexResult&&)> cb)
+        : ReqHolder(build), ProtoUpdateMessage(&this->builder.finish()), callback(std::move(cb)) {}
       void done(IndexWriter& iw) override {
         unused(iw);
+        std::unique_ptr<ProtoUpdateMessageWithCallback> self(this);
         IndexResult result;
         fillResult(*this, result);
-        callback(result);
-        delete this;  // frees the owned builder (and thus the request arena) after done()
+        callback(std::move(result));
       }
     };
 
-    auto* msg = new ProtoUpdateMessageWithCallback(docs, commitType != UpdateMessage::NO_COMMIT,
-                                                   overwrite, std::move(callback));
-    bool ok = writer->submitUpdate(msg);
-    assert(ok);
-    unused(ok);
+    auto writer = getIndexWriter();
+    auto msg = std::make_unique<ProtoUpdateMessageWithCallback>(build, std::move(callback));
+    if (!writer->submitUpdate(msg.get())) throw std::runtime_error("Update submission rejected");
+    msg.release();
   }
 
+public:
   void clear() {
-    auto writer = collection().getShard()->getIndexWriter();
-    writer->testDeleteAllData();
+    LuxirTest::resetCollectionData(*node_, collection());
     if (!LuxirTest::isDefaultSchema(collection().getSchema())) {
       collection().setSchema(Schema::createDefaultSchema());
     }
@@ -406,15 +431,18 @@ public:
   }
 
   // True if the current index matches the shape of docsPerSeg (for index reuse).
+  // Merges stay off until the collection gets its next helper, so that a
+  // benchmark measures the shape it asked for.
   bool indexMatchesShape(std::span<const int32_t> docsPerSeg) {
     auto iw = getIndexWriter();
+    iw->setAutomaticMerges(false);
     auto reader = iw->snapshots.readers.getReader();
     auto readerSegs = reader->segments().size();
     bool reuseIndex = readerSegs == docsPerSeg.size();
     if (reuseIndex) {
       for (size_t i = 0; i < docsPerSeg.size(); i++) {
         auto& seg = reader->segments()[i];
-        if (seg.postingsReader().maxDoc() != docsPerSeg[i]) { reuseIndex = false; break; }
+        if (seg.maxDoc() != docsPerSeg[i]) { reuseIndex = false; break; }
       }
     }
     return reuseIndex;
@@ -426,7 +454,7 @@ inline std::vector<std::string> allIds(CollectionHelper& helper) {
   request->collection("main").topDocs("q").allQuery().fields({"id"}).limit(-1);
   request->execute();
   std::vector<std::string> ids;
-  for (const auto& doc : request->getDocs()) {
+  for (const auto& doc : request->getAllDocs()) {
     if (auto* value = find(doc, "id")) {
       ids.push_back(std::get<std::string>(*value));
     }

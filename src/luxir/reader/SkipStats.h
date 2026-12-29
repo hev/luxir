@@ -23,8 +23,49 @@ struct SkipStats {
 
   static inline bool enabled = false;
 
+  enum class Collector { COUNT_WINDOWS, SCORE_WINDOWS, PULL };
+  struct CollectorSelection {
+    int32_t segment;
+    int32_t maxDoc;
+    Collector collector;
+  };
+  struct ConjunctionSelection {
+    int32_t segment;
+    int64_t leadCost;
+    size_t clauses;
+    int route; // A negative route denotes the pull conjunction.
+  };
+  static inline int32_t collectingSegment = -1;
+  static inline bool trackAdvanceDfs = false;
+  static inline std::array<int32_t, 16> advanceDfs{};
+  static inline size_t advanceDfCount = 0;
+
+  static void countAdvance(int32_t df) {
+    ++advanceCalls;
+    if (!trackAdvanceDfs || advanceDfCount == advanceDfs.size()) return;
+    for (size_t i = 0; i < advanceDfCount; ++i) {
+      if (advanceDfs[i] == df) return;
+    }
+    advanceDfs[advanceDfCount++] = df;
+  }
+
+  // Catalog probes and words allocated for segment membership in weight planning.
+  static inline int64_t catalogVisits = 0;
+  static inline int64_t segmentMaskWords = 0;
+  static inline int64_t proofMemoEntries = 0;
+  static inline int64_t proofFrames = 0;
+
+  // Boolean scorer shapes described while planning. A description covers the
+  // Booleans nested below it, so repeats multiply with depth.
+  static inline int64_t booleanDescriptions = 0;
+
   // Calls to TermsEnum::seek(), including unsuccessful seeks.
   static inline int64_t termDictionarySeeks = 0;
+
+  // Returned rows a row operation ran for, and scorers it planned for them
+  // (one per operation and segment run of a batch, not one per row).
+  static inline int64_t rowOperationRows = 0;
+  static inline int64_t rowOperationLeafPlans = 0;
 
   // Docs-block body decodes (full 128-doc blocks + the StreamVByte tail). This is
   // the real decode work; blocks_decoded(pruned) / blocks_decoded(exhaustive) is
@@ -33,6 +74,14 @@ struct SkipStats {
   // Documents pulled by collapsed bounded constant-score collection (added
   // per pull), and retained-group remap probes (per segment switch).
   static inline int64_t collapseDocsVisited = 0;
+  // Point reads of persisted child-to-owner columns, excluding family reuse.
+  static inline int64_t ownershipReverseReads = 0;
+  // Child suppliers requested by ownership reductions.
+  static inline int64_t joinChildSuppliers = 0;
+  // Candidate-family boundary work, accumulated once per owner window.
+  static inline int64_t joinBoundaryPointFamilies = 0;
+  static inline int64_t joinBoundaryRuns = 0;
+  static inline int64_t joinCandidatesVisited = 0;
   static inline int64_t collapseRemapProbes = 0;
   // Full 128-value tfreq block decodes. StreamVByte tails are excluded because
   // their docs/freq streams have no independently skippable block boundary.
@@ -42,9 +91,9 @@ struct SkipStats {
   static inline int64_t l0HeaderSteps = 0;
   // Direct jumps to sampled L0 headers within an L1 group.
   static inline int64_t l0CheckpointJumps = 0;
-  // L1 group headers walked in skipToBlock. The level2 decision metric: if this
-  // dominates on long-list queries, a coarser third level pays off.
+  // Group bodies entered at their checkpoint prefix by skipToBlock.
   static inline int64_t l1GroupSteps = 0;
+  static inline int64_t groupTableConsults = 0;
   // DocsEnum::advance() and advance-or-begin probe invocations (leapfrog /
   // impact-skip driver calls).
   static inline int64_t advanceCalls = 0;
@@ -62,6 +111,9 @@ struct SkipStats {
   // Competitive conjunction evaluations whose certified horizon was extended
   // by the adaptive geometric back-off.
   static inline int64_t conjEvalBackoffs = 0;
+  // Docs that a conjunction with verifiers or a min_match decided in bounded
+  // membership.
+  static inline int64_t boundedVerifies = 0;
   static inline int64_t posBlocksSkipped = 0;
   static inline int64_t posBlocksDecoded = 0;
   // Phrase per-candidate outcomes: docs rejected by the pre-position score
@@ -116,10 +168,20 @@ struct SkipStats {
   static inline int64_t mandOptBulkCompactions = 0;
   static inline int64_t mandOptBulkOptDrivenWindows = 0;
   static inline int64_t mandOptBulkScalarFillFallbacks = 0;
+  static inline int64_t rescoreWindowDocs = 0;
+  static inline int64_t rescoreRawDocs = 0;
+  static inline int64_t rescoreZoneProbes = 0;
   // Min-score child windows filtered, and candidate scores checked. Bulk
   // checks are added once per window; pull checks count verifier calls.
   static inline int64_t minScoreBulkWindows = 0;
   static inline int64_t minScoreChecks = 0;
+  // Score-block bulk windows whose candidates came from an ARRAY filter, and
+  // windows the scorer led, probing a BITSET filter before scoring.
+  static inline int64_t scoreBlockArrayWindows = 0;
+  static inline int64_t scoreBlockProbeWindows = 0;
+  // Filtered term windows by lead.
+  static inline int64_t termArrayLeadWindows = 0;
+  static inline int64_t termPostingsLeadWindows = 0;
   static inline int64_t countBulkFillCalls = 0;
   static inline int64_t countBulkFillBlocks = 0;
   static inline int64_t countBulkFillDocs = 0;
@@ -164,6 +226,9 @@ struct SkipStats {
   static inline int64_t conjDenseScoredFilterRejects = 0;
   static inline int64_t conjExactScoredBoundsBypasses = 0;
   static inline int64_t conjExactDirectApproxEngagements = 0;
+  // Verifiers a pull conjunction confirms inside its leading exact group
+  // (BooleanWeight sourceGroupVerifier), one per verifier per build.
+  static inline int64_t conjSourceGroupedVerifiers = 0;
   static inline int64_t conjDirectDenseEngagements = 0;
   static inline int64_t conjDisjGroupCountWindows = 0;
   static inline int64_t conjDisjGroupScoreWindows = 0;
@@ -202,6 +267,10 @@ struct SkipStats {
   static inline int64_t exactCountTopKProfitabilityRejects = 0;
   static inline int64_t exactCountTopKSparseFilterSinglePassRejects = 0;
   static inline int64_t exactCountTopKBulkFallbacks = 0;
+  // Bounded counts counted apart from ranking: segments whose count pass
+  // ran, and passes stopped by the limit before their segment's end.
+  static inline int64_t boundedCountSegments = 0;
+  static inline int64_t boundedCountStops = 0;
   static inline int64_t bulkBuiltThenRejected = 0;
   static inline int64_t bulkBuiltThenRejectedWrapperRoute = 0;
   static inline int64_t bulkBuiltThenRejectedMandOptTwoPhase = 0;
@@ -219,6 +288,9 @@ struct SkipStats {
   static inline int64_t conjPlanUnknownIslandNumericGeo = 0;
   static inline int64_t conjPlanUnknownIslandOther = 0;
   static inline int64_t multitermExpansions = 0;
+  static inline int64_t multitermUnionBuilds = 0;
+  static inline int64_t multitermOrdinalVerifies = 0;
+  static inline int64_t prefixProofDocs = 0;
   static inline int64_t sparseFilteredTopKReroutes = 0;
   static inline int64_t sparseFilteredTopKUnionReroutes = 0;
   static inline int64_t sparseFilteredTopKDensityRejects = 0;
@@ -235,6 +307,8 @@ struct SkipStats {
   static inline int64_t constantPullDomainCollections = 0;
   static inline int64_t constantWindowCaptures = 0;
   static inline int64_t constantLimitOnlyCollections = 0;
+  // Segments a constant-scoring ranking skipped: its hits and count are settled.
+  static inline int64_t constantSettledSegments = 0;
   static inline int64_t fieldSortBlocksSkipped = 0;
   static inline int64_t fieldSortCandidateActivations = 0;
   static inline int64_t fieldSortCandidateTerminations = 0;
@@ -291,6 +365,9 @@ struct SkipStats {
   static inline int64_t fieldSortDocOrderSweeps = 0;
   static inline int64_t fieldSortSweepLeaves = 0;
   static inline int64_t fieldSortWalkHandOffs = 0;
+  // Segments whose domain was a value range of the sort column, read off the
+  // column with no set or scorer built.
+  static inline int64_t fieldSortRangeDomains = 0;
   // Seeded two-pass query-driven driver: route activations, seed leaves the
   // scorer actually enumerated, seeds the maturing bottom classified away
   // before any postings work, seed-schedule aborts (underfilled heap or a
@@ -301,6 +378,16 @@ struct SkipStats {
   static inline int64_t fieldSortSeedFillAborts = 0;
   static inline int64_t fieldSortSeedRounds = 0;
   static inline int64_t fieldSortSeedPass2Skips = 0;
+  // Sparse numeric columns and plugin sort keys: segments seeded by windows,
+  // and the windows run before their sweep; the seeded segments that ran
+  // through a pull scorer (no match-window product); the rounds after the
+  // first one asked for more windows because the heap was not full; the
+  // competitiveDocs answers that ended a segment.
+  static inline int64_t fieldSortSeedWindowActivations = 0;
+  static inline int64_t fieldSortSeedWindows = 0;
+  static inline int64_t fieldSortSeedWindowPullActivations = 0;
+  static inline int64_t fieldSortSeedWindowRounds = 0;
+  static inline int64_t fieldSortPrunerTerminations = 0;
   static inline int64_t filterDocSetIdentityCollections = 0;
   static inline int64_t exactDomainDocSetCollections = 0;
   static inline int64_t exactDomainStreamFallbacks = 0;
@@ -316,16 +403,34 @@ struct SkipStats {
   static inline int64_t cacheFirstTopKRankingWeights = 0;
   static inline int64_t cacheFirstFieldSortWeightSkips = 0;
   static inline int64_t queryContextsCreated = 0;
+  static inline int64_t termSourceSelectionSweeps = 0;
+  static inline int64_t termReadProjections = 0;
+  static inline int64_t termReadBatches = 0;
+  static inline int64_t termReadRounds = 0;
+  static inline int64_t termWindowSegments = 0; // Conjunction segments read by postings group windows.
+  static inline int64_t termWindowGroups = 0; // Follower groups those segments read.
   static inline int64_t cacheFirstQueryContextsOmitted = 0;
   static inline int64_t wholeTopKCountHits = 0;
   static inline int64_t wholeTopKCountBuilds = 0;
   static inline int64_t wholeTopKCountBypasses = 0;
   static inline int64_t wholeTopKCountConstant = 0;
   static inline int64_t wholeTopKCountFallbackSuppliers = 0;
+  static inline int64_t wholeTopKCountLocalCounts = 0;
+  static inline int64_t forcedExactCountTopKCompositions = 0;
+  static inline int64_t provedDensityCompositions = 0;
+  static inline int64_t canonicalCountFactsRecorded = 0;
+  static inline int64_t canonicalCountFactsRead = 0;
+  static inline int64_t provedDensityCompositionCertificateRejects = 0;
+  static inline int64_t exactCountTopKCountSuppliers = 0;
+  static inline int64_t forcedExactCountTopKCertificateRejects = 0;
+  static inline int64_t forcedExactCountTopKCapabilityRejects = 0;
+  static inline int64_t scalarCountConstants = 0;
+  static inline int64_t scalarCountWindows = 0;
+  static inline int64_t scalarCountPulls = 0;
+  static inline int64_t wholeMembershipCardinalityCounts = 0;
   static inline int64_t wholeFieldSortHits = 0;
   static inline int64_t wholeFieldSortBuilds = 0;
   static inline int64_t wholeFieldSortBypasses = 0;
-  static inline int64_t wholeFieldSortRoutingBypasses = 0;
   static inline int64_t wholeFieldSortConstant = 0;
   static inline int64_t wholeFieldSortFallbackSuppliers = 0;
   static inline int64_t wholeFieldSortBestFirstActivations = 0;
@@ -333,18 +438,33 @@ struct SkipStats {
   static inline int64_t numericPredicateSparseVerifyArms = 0;
   static inline int64_t numericPredicateComplementArms = 0;
   static inline int64_t numericPredicatePointsArms = 0;
+  static inline int64_t numericPredicatePostingsArms = 0;
+  // Matching dictionary candidates examined, including the budget's rejecting term.
+  static inline int64_t numericPredicatePostingsTerms = 0;
   static inline int64_t numericPredicateZoneArms = 0;
   static inline int64_t numericPredicateScanArms = 0;
   static inline int64_t numericPredicateClassifiedBlocks = 0;
   static inline int64_t numericPredicateProofIndexes = 0;
+  static inline int64_t numericPartRounds = 0;
+  static inline int64_t existsPartRounds = 0;
+  static inline int64_t pointPartRounds = 0;  // Rounds of geo and range field queries.
   static inline int64_t rangeFacetPointsArms = 0;
+  static inline int64_t rangeExtremePointsArms = 0;
   // Range facet zones (blocks or leaves) counted whole, without a decode.
   static inline int64_t rangeFacetZoneRuns = 0;
   // Range facet zones added whole to sub-op bucket domains.
   static inline int64_t rangeFacetZoneDomainRuns = 0;
+  // Documents a stopping consumer's scan read ahead of materializing a BKD.
+  static inline int64_t bkdPrefixScanDocs = 0;
   static inline int64_t geoBKDArms = 0;
   static inline int64_t geoScanArms = 0;
   static inline int64_t geoSparseVerifyArms = 0;
+  static inline int64_t rangeFieldBKDArms = 0;
+  static inline int64_t rangeFieldScanArms = 0;
+  static inline int64_t rangeFieldSparseVerifyArms = 0;
+  // Column leaves a range field scan passed over, or accepted whole, by zone.
+  static inline int64_t rangeFieldLeavesSkipped = 0;
+  static inline int64_t rangeFieldLeavesAccepted = 0;
   // Codec skipBlock calls on landing-block traversal only: header-level
   // leaps (skipToBlock over whole blocks) bypass freq planes by byte length
   // without charging this counter, so it undercounts under jumped windows.
@@ -389,16 +509,56 @@ struct SkipStats {
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreMatchesByLevel{};
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionInputByLevel{};
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionKeptByLevel{};
+  // Dictionary terms examined for the corrections of typed words (Spellings).
+  static inline int64_t typoTermsExamined = 0;
+  static inline int64_t typoPairSampleDocs = 0;  // documents in blocks read to sample neighboring words
+  static inline int64_t quoteListsRead = 0;      // of the words that end an open quote, again for each span
+  // Documents scored by each reading of typed words that all have to match.
+  static inline std::array<int64_t, 3> typoDocsByReading{};
+  static inline int64_t typoDocsPassedOver{};
+  static inline int64_t typoCeilingCuts{};      // of those, by the lengths and codes of a factor
+  static inline int64_t typoFactorCuts{};       // of those, by the factor alone
+  static inline int64_t typoCeilingRuns{};      // windows they were cut from that were read in several runs
+  static inline int64_t typoDocsScored{};       // by any reading, for a list or its front
+  static inline int64_t proximityPositionDocs{};
+  static inline int64_t proximityTextCuts{};
+  static inline int64_t proximityFactCuts{};
+  static inline int64_t proximitySingletonProofs{};
+  static inline int64_t proximityEssentialCuts{};
+  static inline int64_t proximityUnionWalks{};
+  static inline int64_t proximityUnionPostings{};
+  static inline int64_t proximityTexts{};       // documents read from their stored text
+  static inline int64_t proximityAnalysisMismatch{};  // segment fields rejected before reading text
+  static inline int64_t proximityOtherTexts{};  // stored texts with other words than the postings
+  static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
   static void reset() {
+    typoTermsExamined = typoPairSampleDocs = quoteListsRead = 0;
+    typoDocsByReading = {};
+    typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
+    typoDocsScored = typoFrontDocsScored = 0;
+    proximityPositionDocs = proximityTextCuts = proximityFactCuts = proximitySingletonProofs = 0;
+    proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = proximityTexts = 0;
+    proximityAnalysisMismatch = proximityOtherTexts = 0;
+    rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
+    catalogVisits = 0;
+    segmentMaskWords = 0;
+    proofMemoEntries = proofFrames = 0;
+    booleanDescriptions = 0;
     termDictionarySeeks = 0;
     collapseDocsVisited = 0;
+    ownershipReverseReads = 0;
+    joinChildSuppliers = 0;
+    joinBoundaryPointFamilies = 0;
+    joinBoundaryRuns = 0;
+    joinCandidatesVisited = 0;
     collapseRemapProbes = 0;
     tfreqBlocksDecoded = 0;
     l0HeaderSteps = 0;
     l0CheckpointJumps = 0;
     l1GroupSteps = 0;
+    groupTableConsults = 0;
     advanceCalls = 0;
     posSeeks = 0;
     conjRangeEvals = 0;
@@ -406,6 +566,7 @@ struct SkipStats {
     wandAdvancePrunes = 0;
     wandCandidatePrunes = 0;
     conjEvalBackoffs = 0;
+    boundedVerifies = 0;
     posBlocksSkipped = 0;
     posBlocksDecoded = 0;
     phraseBoundRejects = 0;
@@ -454,8 +615,15 @@ struct SkipStats {
     mandOptBulkCompactions = 0;
     mandOptBulkOptDrivenWindows = 0;
     mandOptBulkScalarFillFallbacks = 0;
+    rescoreWindowDocs = 0;
+    rescoreRawDocs = 0;
+    rescoreZoneProbes = 0;
     minScoreBulkWindows = 0;
     minScoreChecks = 0;
+    scoreBlockArrayWindows = 0;
+    scoreBlockProbeWindows = 0;
+    termArrayLeadWindows = 0;
+    termPostingsLeadWindows = 0;
     countBulkFillCalls = 0;
     countBulkFillBlocks = 0;
     countBulkFillDocs = 0;
@@ -498,6 +666,7 @@ struct SkipStats {
     conjDenseScoredFilterRejects = 0;
     conjExactScoredBoundsBypasses = 0;
     conjExactDirectApproxEngagements = 0;
+    conjSourceGroupedVerifiers = 0;
     conjDirectDenseEngagements = 0;
     conjDisjGroupCountWindows = 0;
     conjDisjGroupScoreWindows = 0;
@@ -535,6 +704,8 @@ struct SkipStats {
     exactCountTopKProfitabilityRejects = 0;
     exactCountTopKSparseFilterSinglePassRejects = 0;
     exactCountTopKBulkFallbacks = 0;
+    boundedCountSegments = 0;
+    boundedCountStops = 0;
     bulkBuiltThenRejected = 0;
     bulkBuiltThenRejectedWrapperRoute = 0;
     bulkBuiltThenRejectedMandOptTwoPhase = 0;
@@ -552,6 +723,9 @@ struct SkipStats {
     conjPlanUnknownIslandNumericGeo = 0;
     conjPlanUnknownIslandOther = 0;
     multitermExpansions = 0;
+    multitermUnionBuilds = 0;
+    multitermOrdinalVerifies = 0;
+    prefixProofDocs = 0;
     sparseFilteredTopKReroutes = 0;
     sparseFilteredTopKUnionReroutes = 0;
     sparseFilteredTopKDensityRejects = 0;
@@ -568,6 +742,7 @@ struct SkipStats {
     constantPullDomainCollections = 0;
     constantWindowCaptures = 0;
     constantLimitOnlyCollections = 0;
+    constantSettledSegments = 0;
     fieldSortBlocksSkipped = 0;
     fieldSortCandidateActivations = 0;
     fieldSortCandidateTerminations = 0;
@@ -596,12 +771,18 @@ struct SkipStats {
     fieldSortSweepLeaves = 0;
     fieldSortDomainScans = 0;
     fieldSortWalkHandOffs = 0;
+    fieldSortRangeDomains = 0;
     fieldSortSeededActivations = 0;
     fieldSortSeedLeaves = 0;
     fieldSortSeedClassifiedOut = 0;
     fieldSortSeedFillAborts = 0;
     fieldSortSeedRounds = 0;
     fieldSortSeedPass2Skips = 0;
+    fieldSortSeedWindowActivations = 0;
+    fieldSortSeedWindows = 0;
+    fieldSortSeedWindowPullActivations = 0;
+    fieldSortSeedWindowRounds = 0;
+    fieldSortPrunerTerminations = 0;
     filterDocSetIdentityCollections = 0;
     exactDomainDocSetCollections = 0;
     exactDomainStreamFallbacks = 0;
@@ -617,16 +798,34 @@ struct SkipStats {
     cacheFirstTopKRankingWeights = 0;
     cacheFirstFieldSortWeightSkips = 0;
     queryContextsCreated = 0;
+    termSourceSelectionSweeps = 0;
+    termReadProjections = 0;
+    termReadBatches = 0;
+    termReadRounds = 0;
+    termWindowSegments = 0;
+    termWindowGroups = 0;
     cacheFirstQueryContextsOmitted = 0;
     wholeTopKCountHits = 0;
     wholeTopKCountBuilds = 0;
     wholeTopKCountBypasses = 0;
     wholeTopKCountConstant = 0;
     wholeTopKCountFallbackSuppliers = 0;
+    wholeTopKCountLocalCounts = 0;
+    forcedExactCountTopKCompositions = 0;
+    provedDensityCompositions = 0;
+    canonicalCountFactsRecorded = 0;
+    canonicalCountFactsRead = 0;
+    provedDensityCompositionCertificateRejects = 0;
+    exactCountTopKCountSuppliers = 0;
+    forcedExactCountTopKCertificateRejects = 0;
+    forcedExactCountTopKCapabilityRejects = 0;
+    scalarCountConstants = 0;
+    scalarCountWindows = 0;
+    scalarCountPulls = 0;
+    wholeMembershipCardinalityCounts = 0;
     wholeFieldSortHits = 0;
     wholeFieldSortBuilds = 0;
     wholeFieldSortBypasses = 0;
-    wholeFieldSortRoutingBypasses = 0;
     wholeFieldSortConstant = 0;
     wholeFieldSortFallbackSuppliers = 0;
     wholeFieldSortBestFirstActivations = 0;
@@ -634,16 +833,28 @@ struct SkipStats {
     numericPredicateSparseVerifyArms = 0;
     numericPredicateComplementArms = 0;
     numericPredicatePointsArms = 0;
+    numericPredicatePostingsArms = 0;
+    numericPredicatePostingsTerms = 0;
     numericPredicateZoneArms = 0;
     numericPredicateScanArms = 0;
     numericPredicateClassifiedBlocks = 0;
     numericPredicateProofIndexes = 0;
+    numericPartRounds = 0;
+    existsPartRounds = 0;
+    pointPartRounds = 0;
     rangeFacetPointsArms = 0;
+    rangeExtremePointsArms = 0;
     rangeFacetZoneRuns = 0;
     rangeFacetZoneDomainRuns = 0;
+    bkdPrefixScanDocs = 0;
     geoBKDArms = 0;
     geoScanArms = 0;
     geoSparseVerifyArms = 0;
+    rangeFieldBKDArms = 0;
+    rangeFieldScanArms = 0;
+    rangeFieldSparseVerifyArms = 0;
+    rangeFieldLeavesSkipped = 0;
+    rangeFieldLeavesAccepted = 0;
     docsOnlyFreqBlocksSkipped = 0;
     docsOnlyWordProbeAdvances = 0;
     scoredWordProbeAdvances = 0;

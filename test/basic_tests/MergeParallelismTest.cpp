@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "luxir/index/MergeCostModel.h"
+#include "luxir/index/SegmentMerger.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/server/LuxirNode.h"
 #include "test/CollectionHelper.h"
@@ -64,10 +65,10 @@ void sortById(std::vector<Doc>& docs) {
 void buildMergedIndex(CollectionHelper& helper) {
   helper.clear();
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(1000);
+  iw->setMergeFactor(1000);
   auto docs = mergeCorpus();
   for (const auto& doc : docs) {
-    auto result = helper.index(doc, UpdateMessage::COMMIT, true);
+    auto result = helper.index(doc, UpdateMessage::COMMIT);
     ASSERT_TRUE(result.success);
   }
   iw->mergeSegments();
@@ -108,14 +109,16 @@ int mergedSegmentFileCount(CollectionHelper& helper) {
   auto iw = helper.getIndexWriter();
   auto reader = iw->snapshots.readers.getReader();
   assert(reader->segments().size() == 1);
-  uint64_t segId = reader->segments()[0].segInfo.seg_id;
-  std::string prefix = Postings::getIndexFileNamePrefix(segId);
+  auto& segment = reader->segments()[0];
+  std::string prefix = Postings::getIndexFileNamePrefix(segment.segInfo.seg_id,
+                                                       segment.segmentCore().epoch());
+  std::string sidecarPrefix = prefix + '_';
 
   std::vector<Directory::FileInfo> files;
   iw->dir.listFiles(files);
   int count = 0;
   for (const auto& file : files) {
-    if (file.name.starts_with(prefix)) {
+    if (file.name.starts_with(prefix) && !file.name.starts_with(sidecarPrefix)) {
       count++;
     }
   }
@@ -129,7 +132,7 @@ TEST(MergeParallelismTest, SerialAndParallelMergedContentEquivalent) {
   BudgetTotalGuard guard(budget);
   CollectionHelper helper("main");
 
-  budget.setTotalBytes(1);
+  budget.setTotalBytes(4 << 20);
   buildMergedIndex(helper);
   auto serialDocs = allMergedDocs(helper);
   int64_t serialOdd = countTitleMatches(helper, "odd");
@@ -146,17 +149,89 @@ TEST(MergeParallelismTest, SerialAndParallelMergedContentEquivalent) {
   EXPECT_EQ(serialEven, parallelEven);
 }
 
-TEST(MergeParallelismTest, MergedSegmentFileCountStaysWithinStreamCap) {
+TEST(MergeParallelismTest, SmallNestedMergeUsesOneDataFile) {
   auto& budget = LuxirTest::luxirNode->getIndexRamBudget();
   BudgetTotalGuard guard(budget);
   budget.setTotalBytes(0);
 
   CollectionHelper helper("main");
   buildMergedIndex(helper);
+  CollectionHelper::UpdateBuilder nested;
+  nested.addRaw([](auto& doc, auto& arena) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"nested","items_nested":[{"text_w":"alpha beta","parts_nested":{"n_i":2}},{}]})", arena));
+  });
+  nested.commit(); ASSERT_TRUE(helper.submit(nested).success);
+  helper.getIndexWriter()->mergeSegments();
 
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(1, reader->segments().size());
-  EXPECT_LE(mergedSegmentFileCount(helper), MergeCostModel::STREAM_BUDGET_FLOOR);
+  EXPECT_EQ(1, mergedSegmentFileCount(helper));
+}
+
+TEST(MergeParallelismTest, RowMapsShareOneReservationUntilMergerDestruction) {
+  for (bool nested : {false, true}) {
+    CollectionHelper helper(nested ? "maps_nested" : "maps_root");
+    helper.getIndexWriter()->setMergeFactor(1000);
+    CollectionHelper::UpdateBuilder input;
+    for (auto id : {"a", "b", "c"}) {
+      std::string json = "{\"id\":\"" + std::string(id) + "\"";
+      if (nested && *id != 'c') json += *id == 'a' ? R"(,"items_nested":[{},{}])" : R"(,"items_nested":[{},{},{}])";
+      json += '}';
+      input.addRaw([&](auto& doc, auto& arena) { ASSERT_TRUE(api::read_json(doc, json, arena)); });
+    }
+    input.commit(); ASSERT_TRUE(helper.submit(input).success);
+    for (bool deleted : {false, true}) {
+      if (deleted) {
+        ASSERT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
+      }
+      auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+      const auto& segment = reader->segments()[0];
+      std::array inputs{MergeInput{segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort}};
+      for (bool fail : {false, true}) {
+        if (fail && !deleted) continue;
+        SCOPED_TRACE(::testing::Message() << nested << '/' << deleted << '/' << fail);
+        RAMDir output;
+        IndexRamBudget budget;
+        StoredDictionaryRegistry dictionaries;
+        bool seen = false;
+        size_t bytes = deleted ? (size_t)(1 + (nested ? 5 : 0)) * sizeof(int32_t) : 0;
+        Signal::listen("mergeRowMaps", [&](void* value, void*, void*) -> void* {
+          seen = true;
+          EXPECT_EQ(bytes, ((SegmentMerger*)value)->rowMapBytes());
+          EXPECT_EQ((int64_t)bytes + ((SegmentMerger*)value)->outputReservation(), budget.reservedBytes());
+          if (fail) throw std::runtime_error("row map failure");
+          return nullptr;
+        });
+        auto unlisten = scope_guard([] { Signal::unlisten("mergeRowMaps"); });
+        {
+          PostingsWriter writer(output, 100, 1);
+          MergeReservations reserves(budget);
+          SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
+          if (fail) {
+            EXPECT_THROW(merger.merge(), std::runtime_error);
+          } else {
+            merger.merge();
+            EXPECT_TRUE(writer.finish());
+          }
+          EXPECT_TRUE(seen);
+          EXPECT_EQ((int64_t)bytes + merger.outputReservation(), budget.reservedBytes());
+        }
+        EXPECT_EQ(0, budget.reservedBytes());
+      }
+    }
+  }
+}
+
+TEST(MergeCostModelTest, NumericIndexBuffersScaleWithBlocksAndLeaves) {
+  constexpr int64_t values = 1'000'000'000;
+  int64_t blocks = NumColumnFormat::blockCount(values);
+  int64_t leaves = NumColumnFormat::LeafMeta::leafCount(values);
+  int64_t sidecar = NumColumnWriter::indexBufferBytes(values, false, false);
+  int64_t zones = NumColumnWriter::indexBufferBytes(values, true, false);
+  int64_t sums = NumColumnWriter::indexBufferBytes(values, true, true);
+  EXPECT_GE(sidecar, blocks * (int64_t)(sizeof(NumBlockInfo) + sizeof(NumBlockZone)));
+  EXPECT_GE(zones, sidecar + leaves * (int64_t)(sizeof(NumBlockZone) + sizeof(uint32_t)));
+  EXPECT_GE(sums, zones + leaves * (int64_t)sizeof(NumColumnFormat::LeafSum));
 }
 
 TEST(MergeCostModelTest, StreamBudgetAndRangeLimitScaleWithOutputBytes) {

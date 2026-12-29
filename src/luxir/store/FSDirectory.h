@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
+#include <limits>
+#include <mutex>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -13,12 +17,13 @@
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
 #include "Directory.h"
+#include "FSReadHandle.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
-
-class RAMDelegatingFile;
 
 /// InputFile backed by mmap. The mapping remains valid after its fd is closed
 /// and after the underlying file is unlinked.
@@ -59,7 +64,7 @@ public:
   }
 
   MMapInputFile(char* data, size_t size, bool checkResidency = false)
-    : data_(data), sz_(size), checkResidency_(checkResidency) {}
+    : InputFile(data, size), data_(data), sz_(size), checkResidency_(checkResidency) {}
 
   ~MMapInputFile() override {
     if (data_ && sz_ > 0) {
@@ -72,7 +77,10 @@ public:
 
   size_t size() override { return sz_; }
 
-  void prefetch(size_t offset, size_t length) override {
+private:
+  void adviseDirect(ReadExtent extent) override {
+    auto offset = extent.offset();
+    auto length = extent.length();
     if (offset >= sz_ || length == 0) return;
     static const size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
     char* start = data_ + offset / pageSize * pageSize;
@@ -97,14 +105,6 @@ public:
     }
   }
 
-  std::string_view read() override {
-    return {data_, sz_};
-  }
-
-  InputStream getInputStream() override {
-    return {data_, data_ + sz_};
-  }
-
 private:
   static void advise(char* start, char* end) {
     for (; start < end; start += ADVISE_BYTES) {
@@ -123,96 +123,21 @@ private:
 /// without alignment rules.
 class FSChecksumReader : public ChecksumReader {
   std::filesystem::path path;
-  int fd;
-  uint64_t size_;
-  bool direct;
-
+  std::shared_ptr<FSReadHandle> file;  // Owns the descriptor and identity handed to a positional source.
+  std::shared_ptr<FSReadContext> reads;
   static constexpr size_t kChunk = 1 << 20;
-  static constexpr size_t kAlignment = 4096; // covers every common logical block size
-
-  // Clears direct when the descriptor reads through the page cache after all.
-  static int openPath(const std::filesystem::path& path, bool& direct) {
-#if defined(__APPLE__)
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd >= 0 && direct) direct = fcntl(fd, F_NOCACHE, 1) == 0;
-#else
-    int fd = ::open(path.c_str(), O_RDONLY | (direct ? O_DIRECT : 0));
-    if (fd < 0 && direct && errno == EINVAL) fd = ::open(path.c_str(), O_RDONLY);
-    // fcntl tells whether the direct open stuck (the fallback above cleared it).
-    if (fd >= 0 && direct) {
-      int flags = fcntl(fd, F_GETFL);
-      direct = flags >= 0 && (flags & O_DIRECT);
-    }
-#endif
-    return fd;
-  }
-  [[noreturn]] static void fail(const std::filesystem::path& path, const char* operation, int error) {
-    auto message = "FSChecksumReader: " + std::string(operation) + " failed for " + path.string() + ": " + strerror(error);
-    if (error == EIO) throw FileEIOError(message);
-    throw FileIOException(message);
-  }
-  void useBuffered() {
-#if defined(__APPLE__)
-    if (fcntl(fd, F_NOCACHE, 0) < 0) fail(path, "fcntl", errno);
-#else
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_DIRECT) < 0) fail(path, "fcntl", errno);
-#endif
-    direct = false;
-  }
-
+  static constexpr size_t kAlignment = 4096; // Covers every common logical block size.
+  [[noreturn]] static void fail(const std::filesystem::path& path, const char* operation, int error);
 public:
-  // Null when the file does not exist.
-  static std::shared_ptr<FSChecksumReader> open(const std::filesystem::path& path, bool direct) {
-    int fd = openPath(path, direct);
-    if (fd < 0) {
-      if (errno == ENOENT) return {};
-      fail(path, "open", errno);
-    }
-    struct stat st;
-    if (fstat(fd, &st) < 0) {
-      int error = errno;
-      ::close(fd);
-      fail(path, "fstat", error);
-    }
-    try {
-      return std::make_shared<FSChecksumReader>(path, fd, (uint64_t)st.st_size, direct);
-    } catch (...) { ::close(fd); throw; }
-  }
-  FSChecksumReader(std::filesystem::path path, int fd, uint64_t size, bool direct)
-      : path(std::move(path)), fd(fd), size_(size), direct(direct) {}
-  ~FSChecksumReader() override { ::close(fd); }
-  FSChecksumReader(const FSChecksumReader&) = delete;
-  FSChecksumReader& operator=(const FSChecksumReader&) = delete;
-
-  uint64_t size() const override { return size_; }
-  std::shared_ptr<InputFile> map() override { return MMapInputFile::map(fd, path); }
-  bool isDirect() const { return direct; }
-
-  FileCheck checksum(const std::function<void(size_t)>& progress) override {
-    void* raw = nullptr;
-    if (posix_memalign(&raw, kAlignment, kChunk) != 0) throw std::bad_alloc();
-    std::unique_ptr<void, decltype(&std::free)> buffer(raw, &std::free);
-    auto* data = (char*)raw;
-    XXH3_state_t state;
-    XXH3_64bits_reset(&state);
-    uint64_t total = 0;
-    // Reads past the recorded size too: a file that grew hashes to a mismatch
-    // instead of silently verifying its first bytes.
-    for (;;) {
-      auto n = ::pread(fd, data, kChunk, (off_t)total);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        if (direct && errno == EINVAL) { useBuffered(); continue; }
-        fail(path, "read", errno);
-      }
-      if (n == 0) break;
-      XXH3_64bits_update(&state, data, (size_t)n);
-      total += (uint64_t)n;
-      if (progress) progress((size_t)n);
-    }
-    return {total, XXH3_64bits_digest(&state)};
-  }
+  static std::shared_ptr<FSChecksumReader> open(const std::filesystem::path& path, bool direct,
+      ReadIdentity identity, std::shared_ptr<FSReadContext> reads);
+  FSChecksumReader(std::filesystem::path path, std::shared_ptr<FSReadHandle> file,
+      std::shared_ptr<FSReadContext> reads);
+  uint64_t size() const override;
+  std::shared_ptr<InputFile> map() override;
+  std::shared_ptr<ReadSource> source() override;
+  bool isDirect() const;
+  FileCheck checksum(const std::function<void(size_t)>& progress) override;
 };
 
 
@@ -221,11 +146,11 @@ public:
 class FSFile : public File {
   friend class OutputStream;
   friend class FSDirectory;
-  friend class RAMDelegatingFile;
 
-  std::filesystem::path path_;
-  std::filesystem::path tmpPath_;  // write to temp, rename on finish
-  int fd_ = -1;
+  std::filesystem::path path;
+  std::filesystem::path tempDirectory;
+  std::filesystem::path tempPath;  // Owned until finishFile unlinks it.
+  int fd = -1;
   size_t fileSize_ = 0;
   XXH3_state_t hash;
 
@@ -234,32 +159,33 @@ class FSFile : public File {
   size_t bufCapacity_ = 0;
 
   static constexpr size_t START_BUFFER_SIZE = 1024;
-  static constexpr size_t MAX_BUFFER_SIZE = 0x20000; // 128 KiB
 
-  void openFd() {
-    if (fd_ >= 0) return;
-    fd_ = ::open(tmpPath_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd_ < 0) {
-      throw FileIOException("FSFile: failed to create file: " + tmpPath_.string() + ": " + strerror(errno));
+  void openFd();
+
+  void closeFd() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
     }
   }
 
   void writeToFd(const char* data, size_t len) {
     XXH3_64bits_update(&hash, data, len);
     while (len > 0) {
-      auto n = ::write(fd_, data, len);
+      auto n = ::write(fd, data, len);
       if (n < 0) {
-        throw FileIOException("FSFile: write failed for: " + path_.string() + ": " + strerror(errno));
+        int error = errno;
+        throw FileSystemIOError("FSFile: write failed for: " + path.string() + ": " + strerror(error), error);
       }
       if (n == 0) {
-        throw FileIOException("FSFile: write returned zero for: " + path_.string());
+        throw FileIOException("FSFile: write returned zero for: " + path.string());
       }
       data += n;
       len -= (size_t)n;
     }
   }
 
-  void flush(OutputStream& os, bool deferNewBuff) override {
+  void flush(OutputStream& os, bool deferNewBuff, size_t minCapacity) override {
     auto written = os.start == nullptr ? 0 : (size_t)(os.pos - os.start);
 
     if (written > 0) {
@@ -268,46 +194,41 @@ class FSFile : public File {
       fileSize_ += written;
     }
     os.flushedSize = fileSize_;
+    os.start = os.pos = os.end = nullptr;
 
     if (!deferNewBuff) {
-      size_t needed = std::max(START_BUFFER_SIZE, std::min(bufCapacity_ > 0 ? bufCapacity_ << 1 : START_BUFFER_SIZE, MAX_BUFFER_SIZE));
-      if (bufCapacity_ < needed) {
+      if (minCapacity > writeBufferLimit)
+        throw ResourceExhaustedError("contiguous file buffer exceeds the merge allowance", "merge_posting_workspace_limit");
+      size_t preferred = std::min(NORMAL_WRITE_BUFFER, writeBufferLimit);
+      size_t needed = std::max(START_BUFFER_SIZE, std::min(bufCapacity_ * 2, preferred));
+      needed = std::max(needed, minCapacity);
+      if (bufCapacity_ != needed) {
+        // The previous buffer was written above. Only the new capacity is live.
+        buf_.reset();
+        bufCapacity_ = 0;
         buf_ = std::make_unique_for_overwrite<char[]>(needed);
         bufCapacity_ = needed;
       }
       os.start = buf_.get();
       os.pos = os.start;
       os.end = os.start + bufCapacity_;
-    } else {
-      os.start = os.pos = os.end = nullptr;
     }
   }
 
   void close(OutputStream& os) override {
-    flush(os, true);
+    flush(os, true, 0);
   }
 
 public:
-  FSFile(std::string_view name, const std::filesystem::path& path)
-      : File(name), path_(path), tmpPath_(path.string() + ".tmp") {
+  FSFile(std::string_view name, std::filesystem::path path, std::filesystem::path tempDirectory)
+      : File(name), path(std::move(path)), tempDirectory(std::move(tempDirectory)) {
     XXH3_64bits_reset(&hash);
   }
 
-  ~FSFile() override {
-    if (fd_ >= 0) {
-      ::close(fd_);
-    }
-  }
+  ~FSFile() override;
 
   size_t size() override { return fileSize_; }
   uint64_t digest() const override { return XXH3_64bits_digest(&hash); }
-
-  void closeFd() {
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
-  }
 
   void destructiveAppend(RAMFile& in) override {
     auto otherSize = in.size();
@@ -325,195 +246,68 @@ public:
 };
 
 
-/// FS output that retains its complete byte image in RAM until it either
-/// exceeds a safety threshold or segment finalize decides it must survive.
-/// The final FSFile always uses the original name, so spilling never changes
-/// the physical filenum or future object-store key.
-class RAMDelegatingFile : public File {
-  friend class FSDirectory;
-
-  std::filesystem::path path_;
-  RAMFile ramFile;
-  std::unique_ptr<FSFile> delegate;
-  std::function<void(int64_t)> ramBytesChanged;
-  size_t spillBytes;
-  bool bufferingEnabled = true;
-
-  void accountChange(int64_t delta) noexcept {
-    if (delta == 0 || !ramBytesChanged) return;
-    try {
-      ramBytesChanged(delta);
-    } catch (...) {
-      // File cleanup must not throw. The PostingsWriter accounting callback is
-      // noexcept; this also contains any future callback implementation.
-    }
-  }
-
-  void accountRamOperation(size_t before) noexcept {
-    size_t after = ramFile.allocatedBytes();
-    if (after >= before) {
-      accountChange((int64_t) (after - before));
-    } else {
-      accountChange(-(int64_t) (before - after));
-    }
-  }
-
-  void flushActiveToRam(OutputStream& os) {
-    size_t before = ramFile.allocatedBytes();
-    ramFile.flush(os, true);
-    accountRamOperation(before);
-  }
-
-  void allocateRamBuffer(OutputStream& os) {
-    size_t before = ramFile.allocatedBytes();
-    // Make the threshold a write-time boundary, not a finalize-time check.
-    // OutputStream flushes when this bounded active region fills and more data
-    // remains, so a write that crosses the threshold spills before continuing.
-    size_t remaining = spillBytes - ramFile.size();
-    size_t previous = ramFile.buffers.empty()
-        ? RAMFile::START_BUFFER_SIZE / 2 : ramFile.buffers.back().used;
-    size_t capacity = std::max((size_t) RAMFile::START_BUFFER_SIZE,
-        std::min(previous << 1, (size_t) 0x100000));
-    capacity = std::min(capacity, remaining);
-    ramFile.newBuffer(capacity);
-    auto& buffer = ramFile.buffers.back();
-    os.start = buffer.data.get();
-    os.pos = os.start;
-    os.end = os.start + buffer.capacity;
-    accountRamOperation(before);
-  }
-
-  void materializeRam() {
-    if (delegate != nullptr) return;
-    delegate = std::make_unique<FSFile>(name_, path_);
-    size_t before = ramFile.allocatedBytes();
-    delegate->destructiveAppend(ramFile);
-    accountRamOperation(before);
-  }
-
-  void spill(OutputStream& os, bool deferNewBuff, bool activeAlreadyFlushed) {
-    if (!activeAlreadyFlushed) flushActiveToRam(os);
-    materializeRam();
-    os.flushedSize = delegate->size();
-    os.start = os.pos = os.end = nullptr;
-    bufferingEnabled = false;
-    if (!deferNewBuff) delegate->flush(os, false);
-  }
-
-  void flush(OutputStream& os, bool deferNewBuff) override {
-    if (delegate != nullptr) {
-      delegate->flush(os, deferNewBuff);
-      return;
-    }
-
-    flushActiveToRam(os);
-    if (!bufferingEnabled || ramFile.size() >= spillBytes) {
-      spill(os, deferNewBuff, true);
-    } else if (!deferNewBuff) {
-      allocateRamBuffer(os);
-    }
-  }
-
-  void close(OutputStream& os) override {
-    if (delegate != nullptr) {
-      delegate->close(os);
-    } else {
-      flush(os, true);
-    }
-  }
-
-  bool isRelocatable(const OutputStream& os) const override {
-    return delegate == nullptr && bufferingEnabled
-        && os.size() < spillBytes;
-  }
-
-  void appendRelocatableTo(OutputStream& source,
-                           OutputStream& target) override {
-    assert(isRelocatable(source));
-    flushActiveToRam(source);
-    ramFile.appendTo(target);
-    size_t before = ramFile.allocatedBytes();
-    ramFile.clear();
-    accountRamOperation(before);
-    source.flushedSize = 0;
-    source.start = source.pos = source.end = nullptr;
-  }
-
-  void disableRamBuffering(OutputStream& os) override {
-    if (delegate != nullptr) return;
-    bufferingEnabled = false;
-    spill(os, false, false);
-  }
-
-public:
-  RAMDelegatingFile(std::string_view name, const std::filesystem::path& path,
-                    size_t spillBytes,
-                    std::function<void(int64_t)>&& ramBytesChanged)
-      : File(name), path_(path), ramFile(name),
-        ramBytesChanged(std::move(ramBytesChanged)), spillBytes(spillBytes) {
-    assert(spillBytes > 0);
-  }
-
-  ~RAMDelegatingFile() override {
-    accountChange(-(int64_t) ramFile.allocatedBytes());
-  }
-
-  uint64_t digest() const override {
-    return delegate ? delegate->digest() : ramFile.digest();
-  }
-
-  size_t size() override {
-    return delegate != nullptr ? delegate->size() : ramFile.size();
-  }
-
-  void destructiveAppend(RAMFile& in) override {
-    if (delegate != nullptr) {
-      delegate->destructiveAppend(in);
-      return;
-    }
-
-    uint64_t combined = (uint64_t) ramFile.size() + (uint64_t) in.size();
-    if (!bufferingEnabled || combined > spillBytes) {
-      materializeRam();
-      bufferingEnabled = false;
-      delegate->destructiveAppend(in);
-      return;
-    }
-
-    size_t before = ramFile.allocatedBytes();
-    ramFile.destructiveAppend(in);
-    accountRamOperation(before);
-  }
-};
-
-
-/// Filesystem-backed Directory using mmap for reads and buffered writes.
 class FSDirectory : public Directory {
+public:
+  static constexpr std::string_view kPublicationLock = ".luxir-publish.lock";
+  // Per-path state shared by a factory's views of one directory.
+  struct ParentSync {
+    std::mutex mutex;
+    bool durable = false;
+    // Serializes this process's publications and deletions here: on NFS,
+    // flock is emulated by process-scoped POSIX locks, which do not exclude threads.
+    std::mutex publication;
+  };
+private:
   std::filesystem::path basePath_;
+  std::filesystem::path durabilityRoot;
+  std::shared_ptr<ParentSync> parents;
+  std::shared_ptr<FSReadContext> reads;  // One lazy I/O pool shared by the backend's directory views.
+  ReadIdentity identity;
+  bool checkWriteback; // Private staging verifies the temp fd before installing its name.
+
+  static PublicationVersion versionOf(int fd, std::span<const std::byte> bytes);
+
+  // Callers hold parents->publication: NFS-emulated flock is process-scoped.
+  // Deletion shares the lock with publication; fsyncs run outside it.
+  // A stall past the NFSv4 lease between Match and rename can lose the lock
+  // and overwrite a newer STATE. Files stay intact; acknowledged commits can
+  // drop out of STATE. Retention does not close this revocation window.
+  int lockDirectory() const;
 
   std::filesystem::path filePath(std::string_view name) const {
+    if (name.empty() || name == "." || name == ".." || name == kPublicationLock || name.find_first_of("/\\\0", 0, 3) != std::string_view::npos) {
+      throw std::invalid_argument("invalid directory file name");
+    }
     return basePath_ / name;
   }
 
 public:
+  std::optional<uint64_t> availableBytes() const override {
+    std::error_code error;
+    auto space = std::filesystem::space(basePath_, error);
+    if (error || space.available == (uintmax_t)-1) return {};
+    return space.available;
+  }
+  Capabilities capabilities() const override {
+    return HARD_LINK | ATOMIC_RENAME | DURABLE_SYNC | MEMORY_MAPPED | (identity.backend == "shared_fs" ? REMOTE : 0);
+  }
+
   void linkFile(Directory& source, std::string_view name) override {
+    std::filesystem::create_directories(basePath_);
     auto& fs = dynamic_cast<FSDirectory&>(source.underlying());
     std::filesystem::create_hard_link(fs.filePath(name), filePath(name));
   }
 
-  // Without `create`, the directory must already exist: opening never
-  // re-creates a directory removed concurrently.
-  explicit FSDirectory(const std::filesystem::path& path, bool create = true) : basePath_(path) {
-    if (create) std::filesystem::create_directories(basePath_);
-    else if (!std::filesystem::is_directory(basePath_)) {
-      throw std::filesystem::filesystem_error("directory does not exist", basePath_,
-          std::make_error_code(std::errc::no_such_file_or_directory));
-    }
-  }
+  explicit FSDirectory(const std::filesystem::path& path, std::filesystem::path root = {},
+                       std::shared_ptr<ParentSync> parents = std::make_shared<ParentSync>(),
+                       std::filesystem::path publishTemps = {}, std::shared_ptr<FSReadContext> reads = {},
+                       ReadIdentity identity = {}, bool checkWriteback = false);
 
   void listFiles(std::vector<FileInfo>& target) override {
+    if (!std::filesystem::exists(basePath_)) return;
     auto startIdx = target.size();
     for (const auto& entry : std::filesystem::directory_iterator(basePath_)) {
+      if (entry.path().filename() == kPublicationLock) continue;
       // A file may be deleted between readdir and stat; skip on any error.
       std::error_code ec;
       if (!entry.is_regular_file(ec) || ec) {
@@ -529,50 +323,38 @@ public:
               [](const FileInfo& a, const FileInfo& b) { return a.name < b.name; });
   }
 
-  std::shared_ptr<InputFile> openFile(std::string_view name, bool expectSynced = false) override {
-    unused(expectSynced);
-    auto path = filePath(name);
-    // Only absence is a null result; an unreadable file is an error, never
-    // evidence that the file does not exist.
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-      if (errno == ENOENT) return {};
-      throw FileIOException("FSDirectory::openFile: open failed for " + path.string() + ": " + strerror(errno));
-    }
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override;
 
-    auto close = scope_guard([&] { ::close(fd); });
-    return MMapInputFile::map(fd, path);
-  }
+  std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override;
 
-  std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
-    return FSChecksumReader::open(filePath(name), direct);
-  }
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override;
+
+  using Directory::createFile;
 
   std::unique_ptr<File> createFile(std::string_view name) override {
-    return std::make_unique<FSFile>(name, filePath(name));
-  }
-
-  std::unique_ptr<File> createFile(
-      std::string_view name, FileCreateOptions options) override {
-    if (!options.ramDelegating) return createFile(name);
-    if (options.ramSpillBytes == 0) {
-      throw std::invalid_argument("RAM-delegating file requires a spill threshold");
-    }
-    return std::make_unique<RAMDelegatingFile>(
-        name, filePath(name), options.ramSpillBytes,
-        std::move(options.ramBytesChanged));
+    std::filesystem::create_directories(basePath_);
+    return std::make_unique<FSFile>(name, filePath(name), privateTemps);
   }
 
   bool deleteFile(std::string_view name) override {
     auto path = filePath(name);
+    std::lock_guard local(parents->publication);
+    int fd = lockDirectory();
+    if (fd < 0) return false;
+    auto unlock = scope_guard([&] { ::close(fd); });
     return std::filesystem::remove(path);
   }
 
   void deletePrefix(std::string_view prefix) override {
+    std::lock_guard local(parents->publication);
+    int fd = lockDirectory();
+    if (fd < 0) return;
+    auto unlock = scope_guard([&] { ::close(fd); });
     std::vector<std::string> toDelete;
     for (const auto& entry : std::filesystem::directory_iterator(basePath_)) {
       if (entry.is_regular_file()) {
         std::string name = entry.path().filename().string();
+        if (name == kPublicationLock) continue;
         if (name.starts_with(prefix)) {
           toDelete.push_back(std::move(name));
         }
@@ -583,38 +365,38 @@ public:
     }
   }
 
-  void finishFile(File& file) override {
-    FSFile* fsFilePtr = dynamic_cast<FSFile*>(&file);
-    if (fsFilePtr == nullptr) {
-      auto& ramFile = dynamic_cast<RAMDelegatingFile&>(file);
-      ramFile.materializeRam();
-      fsFilePtr = ramFile.delegate.get();
+  void finishFile(File& file) override;
+
+  std::optional<Publication> readPublished(std::string_view name) override;
+
+  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override;
+
+  // The factory shares parent durability across views of each path. A new
+  // owner re-syncs the chain: an earlier mkdir may have lacked its parent sync.
+  void syncDirectory() {
+    std::filesystem::create_directories(basePath_);
+    auto sync = [](const std::filesystem::path& path) {
+      int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (fd < 0) throw FileIOException("Cannot open directory for fsync: " + path.string() + ": " + strerror(errno));
+      auto close = scope_guard([&] { ::close(fd); });
+      Signal::emit("fsDirectorySyncOpened", (void*)&path, &fd);
+      if (::fsync(fd) < 0) throw FileIOException("Directory fsync failed: " + path.string() + ": " + strerror(errno));
+      Signal::emit("fsSynced", (void*)&path);
+    };
+    sync(basePath_);
+    std::lock_guard lock(parents->mutex);
+    if (!parents->durable) {
+      for (auto path = basePath_; path != durabilityRoot && path != path.root_path();) {
+        path = path.parent_path();
+        sync(path);
+      }
+      parents->durable = true;
     }
-    FSFile& fsFile = *fsFilePtr;
-    // If nothing was ever flushed (empty file), still create it on disk
-    if (fsFile.fd_ < 0) {
-      fsFile.openFd();
-    }
-    fsFile.closeFd();
-    // Atomic rename from temp to final path. Existing mmap readers of the old
-    // inode are unaffected because the mapping keeps the old inode alive.
-    std::filesystem::rename(fsFile.tmpPath_, fsFile.path_);
   }
 
-  void renameFile(std::string_view from, std::string_view to) override {
-    std::filesystem::rename(filePath(from), filePath(to));
-  }
-
-  // Fsync the given files.  Use "." to fsync the directory itself
-  // (to ensure renames/creates are durable).
   void sync(std::span<const std::string> filenames) override {
     for (auto& name : filenames) {
-      int fd;
-      if (name == ".") {
-        fd = ::open(basePath_.c_str(), O_RDONLY);
-      } else {
-        fd = ::open(filePath(name).c_str(), O_RDONLY);
-      }
+      int fd = ::open(filePath(name).c_str(), O_RDONLY | O_CLOEXEC);
       if (fd < 0) {
         throw std::runtime_error("FSDirectory::sync: failed to open " + name + ": " + strerror(errno));
       }
@@ -625,10 +407,31 @@ public:
       ::close(fd);
       Signal::emit("fsSynced", &basePath_, (void*)&name);
     }
+    syncDirectory();
+  }
+
+  void deleteDurably(std::span<const std::string> names) override {
+    {
+      std::lock_guard local(parents->publication);
+      int fd = lockDirectory();
+      if (fd < 0) return;
+      auto unlock = scope_guard([&] { ::close(fd); });
+      for (const auto& name : names) {
+        if (::unlink(filePath(name).c_str()) < 0 && errno != ENOENT) {
+          throw FileIOException("Cannot delete file: " + std::string(name) + ": " + strerror(errno));
+        }
+      }
+    }
+    syncDirectory();
   }
 
   void clear() override {
+    std::lock_guard local(parents->publication);
+    int fd = lockDirectory();
+    if (fd < 0) return;
+    auto unlock = scope_guard([&] { ::close(fd); });
     for (const auto& entry : std::filesystem::directory_iterator(basePath_)) {
+      if (entry.path().filename() == kPublicationLock) continue;
       if (entry.is_regular_file()) {
         std::filesystem::remove(entry.path());
       }

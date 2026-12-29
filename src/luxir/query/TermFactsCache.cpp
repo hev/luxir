@@ -1,0 +1,286 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+#include "TermFactsCache.h"
+#include "SegmentMask.h"
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+#include "TermQuery.h"
+#include "luxir/search/DocSet.h"
+#include "luxir/search/RequestMemTracker.h"
+#include "luxir/store/ReadAdvice.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/ApiError.h"
+
+namespace luxir {
+bool TermFactsCache::hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                                   TermsEnum& terms, int32_t deletes) {
+  int32_t count = terms.docFreq();
+  if (count > deletes) return true;
+  if (deletes == segment.maxDoc()) return false;
+  auto key = std::pair(&field, terms.ord());
+  auto known = livePostingWitnesses.find(key);
+  if (known != livePostingWitnesses.end()) return known->second;
+  const auto& live = *segment.liveDocSet();
+  DocsOnlyEnum docs(terms.docsState());
+  int32_t examined = 0;
+  for (int32_t doc; (doc = docs.nextDoc()) != PostingsReader::END;) {
+    if (live.get(doc)) {
+      livePostingWitnesses.emplace(key, true);
+      return true;
+    }
+    if ((++examined & 4095) == 0) pollReadRequest();
+  }
+  livePostingWitnesses.emplace(key, false);
+  return false;
+}
+
+namespace {
+
+bool cachedParts(PostingsReader& reader, const DecodedFieldRecord& field) {
+  auto* terms = field.terms();
+  auto cached = [&](field_parts::Slice part) {
+    return part.bytes && !ReadAdvice::isDirect(*reader.core().getFile(part.location.filenum()));
+  };
+  if (terms) {
+    if (cached(terms->dictionaryBlocks())) return true;
+    for (const auto& run : terms->runs) if (cached(run.docs) || cached(run.positions)) return true;
+  }
+  if (auto* norms = field.norms(); norms && (cached(field_parts::normsValues(*norms, reader.maxDoc(), field.docsWithField))
+      || (field.docsWithField != reader.maxDoc() && cached(field.docsBitmap())))) return true;
+  if (auto* column = field.numberColumn(); column && cached(column->blocks())) return true;
+  // An exists query reads a sparse field's docs bitmap, whatever else it holds.
+  if (field.docsWithField != reader.maxDoc() && cached(field.docsBitmap())) return true;
+  return false;
+}
+
+} // namespace
+
+void CachedTermInfo::checkAbsent(size_t segment, DocsEnumTier tier) const {
+  if (cold && !cold->segments.empty() && cold->segments[segment].status != SegmentStatus::Status::ABSENT) {
+    throw ApiError(ErrorKind::INTERNAL, "unbound_term_stream", tier == DocsEnumTier::POSITIONS
+        ? "term positions consumed before binding" : "term docs consumed before binding");
+  }
+}
+
+bool TermFactsCache::hasCachedParts(const CachedFieldInfo& field) {
+  for (size_t i = 0; i < numSegments(); ++i) {
+    if (auto* info = field.segInfos.at(i); info && cachedParts(reader.segments()[i].postingsReader(), *info)) return true;
+  }
+  return false;
+}
+
+TermFactsCache::~TermFactsCache() {
+  if (retainedBytes) memoryTracker->release(retainedBytes);
+}
+
+char* TermFactsCache::allocRetained(size_t bytes, size_t alignment, std::string_view detail) {
+  if (!memoryTracker) return pool.alloc(bytes, alignment);
+  memoryTracker->charge(bytes, "term reads", detail);
+  try {
+    auto* result = pool.alloc(bytes, alignment);
+    retainedBytes += bytes;
+    return result;
+  } catch (...) {
+    memoryTracker->release(bytes);
+    throw;
+  }
+}
+
+void TermFactsCache::publishWindow(const Query& owner, size_t segment, std::vector<int32_t> docs) {
+  auto entry = std::ranges::find(windowed, &owner, &Windowed::owner);
+  if (entry == windowed.end()) {
+    auto slots = std::span((DocSet**)allocRetained(numSegments() * sizeof(DocSet*), alignof(DocSet*), "windowed docs"),
+                           numSegments());
+    std::ranges::fill(slots, nullptr);
+    entry = windowed.insert(windowed.end(), {&owner, slots});
+  }
+  if (entry->docs[segment]) throw std::logic_error("segment windowed twice");
+  size_t bytes = ArrDocSet::ramBytesForCapacity(docs.capacity());
+  if (memoryTracker) memoryTracker->charge(bytes, "term reads", "windowed docs");
+  try {
+    windowSets.push_back(std::make_unique<ArrDocSet>(std::move(docs)));
+  } catch (...) {
+    if (memoryTracker) memoryTracker->release(bytes);
+    throw;
+  }
+  if (memoryTracker) retainedBytes += bytes;
+  entry->docs[segment] = windowSets.back().get();
+}
+
+const CachedTermInfo::SegmentStatus* TermFactsCache::exactFacts(
+    size_t segment, std::string_view field, std::string_view term) const {
+  auto f = fieldInfoMap.find(field);
+  if (f == fieldInfoMap.end()) return nullptr;
+  auto t = f->second.termInfos.find(term);
+  if (t == f->second.termInfos.end() || !t->second.cold || t->second.cold->segments.empty()) return nullptr;
+  return &t->second.cold->segments[segment];
+}
+
+[[gnu::always_inline]] inline void TermFactsCache::bindKnown(
+    CachedFieldInfo& field, std::string_view key, CachedTermInfo& term, uint8_t products, SegmentSet segments) {
+  for (;;) {
+    if (!term.unresolved && (!term.termStats.docFreq || !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))
+        || segments.none() || (term.cold->requestedReady && term.cold->requested->covers(products, segments)))) return;
+    auto* scope = currentReadScope();
+    if (!scope) throw std::logic_error("cached exact lookup requires a bound ReadScope");
+    if (TermReadResolver::bindTerm(*scope, *this, field, key, term, products, segments)
+        == TermReadResolver::BindResult::Done) return;
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    extendDemand(term.coldState(pool), products, segments);
+    onMiss(batch->owner, {*this, field, &term, segments});
+  }
+}
+
+CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products,
+                                         SegmentSet segments, TermReadUse* root, bool canWait
+#ifndef NDEBUG
+                                         , const VerifiedRead* declaration
+#endif
+                                         ) {
+  assert(!batch || !batch->projecting);
+  checkpoint();
+  auto iter = field.termInfos.find(term);
+  if (iter == field.termInfos.end()) {
+    iter = field.termInfos.try_emplace(ownKey(term)).first;
+    iter->second.unresolved = true;
+  }
+  // Projection can rehash termInfos. The node and its owned key stay valid.
+  auto& info = iter->second;
+  auto key = iter->first;
+  const SegmentUse* use = canWait && root && root->defer && !root->independent ? &root->use : nullptr;
+  // A conjunction that may be windowed binds its streams together in bindProducts.
+  bool collect = use && root->windowOwner;
+  bool defer = use && (!use->settled() || collect);
+  // Eager binds keep their entry view across a handoff. A deferred bind takes the final view.
+  auto entry = use && !defer ? use->consumers(pool) : segments;
+#ifndef NDEBUG
+  if (declaration && canWait && !defer && (!root || !root->independent)) declaration->checkProducts(products, entry);
+#endif
+  bindKnown(field, key, info, defer ? (uint8_t)TERM_STATS : products, entry);
+  if (root && info.cold->hasAbsence) root->noteAbsence(*this, info);
+  if (use && use->awaitingFacts) {
+    if (root->collectRequiredTerms) {
+      if (!info.cold->segments.empty() && info.cold->remaining == 0) ++root->completedTermFacts;
+    } else {
+      root->needsCatalog |= info.cold->hasNoPositions;
+      root->phraseTermMissing |= info.termStats.docFreq == 0;
+    }
+  }
+  if (defer) {
+    if (use->settled() && !collect) {
+      auto effective = use->consumers(pool);
+#ifndef NDEBUG
+      if (declaration) declaration->checkProducts(products, effective);
+#endif
+      bindKnown(field, key, info, products, effective);
+      return info.termStats.docFreq ? &info : nullptr;
+    }
+    bool supplied = info.cold->requestedReady && info.cold->requested->covers(products, segments);
+#ifndef NDEBUG
+    // The final use still has to be checked against its declaration.
+    if (declaration) supplied = false;
+#endif
+    if (info.termStats.docFreq && !supplied) {
+      root->add(pool, field, &info, key, products
+#ifndef NDEBUG
+                , declaration
+#endif
+                );
+    }
+  }
+  return info.termStats.docFreq ? &info : nullptr;
+}
+
+void TermReadUse::noteAbsence(TermFactsCache& cache, CachedTermInfo& term) {
+  for (auto* frame = this; frame; frame = frame->proofParent) {
+    if (frame->use.ownProofFinal()) continue;
+    // Repeated witnesses are harmless. Bound the linear term search to the inline case.
+    auto& absences = frame->absences;
+    if (absences.size() <= 4 && std::ranges::find(absences, &term) != absences.end()) continue;
+    // One cache per planning space with private facts, so this list stays tiny.
+    auto& caches = frame->witnessCaches;
+    if (std::ranges::find(caches, &cache) == caches.end()) caches.push_back(&cache);
+    absences.push_back(&term);
+  }
+}
+
+void TermReadUse::noteChildProof(const SegmentMask& child) {
+  if (!child.hasExactExclusions()) return;
+  for (auto* frame = this; frame && !frame->independent; frame = frame->proofParent) {
+    if (!frame->use.ownProofFinal()) frame->childProofs.push_back(&child);
+  }
+}
+
+void TermFactsCache::bindFieldNorms(CachedFieldInfo& field, SegmentSet segments) {
+  if (field.staged()) bindNorms(field, segments);
+}
+
+void TermFactsCache::bindProducts(TermReadUse& root) {
+  if (root.products.empty() || (root.use.intrinsic && root.use.intrinsic->none())) return;
+  assert(root.use.settled());
+  auto* scope = currentReadScope();
+  if (!scope) throw std::logic_error("cached products require a bound ReadScope");
+  auto products = std::span(root.products.data(), root.products.size());
+#ifndef NDEBUG
+  for (const auto& product : products) {
+    if (product.declaration) product.declaration->checkProducts(product.wanted, product.membership->consumers(pool));
+  }
+#endif
+  std::span<DocSet*> windows;
+  const CachedTermInfo* lead = nullptr;
+  if (auto* owner = root.windowOwner) {
+    if (root.windowLead) lead = findTerm(root.windowLead->getField(), root.windowLead->getTerm());
+    // Distinct terms only: a repeated term shares one product. Besides them, a scored lead's field norms.
+    size_t terms = std::ranges::count_if(products, [](const StreamUse& product) { return product.term != nullptr; });
+    bool normsOnly = std::ranges::all_of(products, [](const StreamUse& product) {
+      return product.term || (product.wanted & ~TERM_STATS) == FIELD_NORMS;
+    });
+    if (terms == root.windowTerms && normsOnly && (lead || !root.windowLead)) {
+      TermReadResolver::bindWindows(*scope, *this, products, *owner, lead);
+      for (const auto& entry : windowed) {
+        if (entry.owner == owner) windows = entry.docs;
+      }
+    }
+  }
+  size_t resident = windows.empty() ? TermReadResolver::tryProducts(*scope, *this, root) : 0;
+  for (auto& product : products.subspan(resident)) {
+    auto segments = product.membership->consumers(pool);
+    if (product.term && product.term != lead && !windows.empty()) {
+      segments = SegmentSet::select(pool, numSegments(), [&](size_t i) { return segments.test(i) && !windows[i]; });
+    }
+    if (product.term) bindKnown(*product.field, product.key, *product.term, product.wanted, segments);
+    else bindNorms(*product.field, segments);
+  }
+}
+
+void TermFactsCache::bindNorms(CachedFieldInfo& field, SegmentSet segments) {
+  assert(!batch || !batch->projecting);
+  checkpoint();
+  if (segments.none() || (field.cold->requestedReady && field.cold->requested->covers(FIELD_NORMS, segments))) return;
+  auto* scope = currentReadScope();
+  if (!scope) throw std::logic_error("cached field norms require a bound ReadScope");
+  if (TermReadResolver::bindNorms(*scope, *this, field, segments) == TermReadResolver::BindResult::NeedsBatch) {
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    extendDemand(*field.cold, FIELD_NORMS, segments);
+    onMiss(batch->owner, {*this, field, nullptr, segments, FIELD_NORMS});
+    bindNorms(field, segments);
+  }
+}
+
+void TermFactsCache::bindDictionaries(CachedFieldInfo& field, SegmentSet segments) {
+  assert(!batch || !batch->projecting);
+  // An unbound scope reads on demand: holding the dictionary first only saves rounds.
+  auto* scope = currentReadScope();
+  if (!field.staged() || segments.none() || !scope || TermReadResolver::disableDictionariesForTests) return;
+  checkpoint();
+  if (field.cold->requestedReady && field.cold->requested->covers(TERM_DICTIONARY, segments)) return;
+  if (TermReadResolver::bindDictionaries(*scope, *this, field, segments) == TermReadResolver::BindResult::NeedsBatch) {
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    extendDemand(*field.cold, TERM_DICTIONARY, segments);
+    onMiss(batch->owner, {*this, field, nullptr, segments, TERM_DICTIONARY});
+    bindDictionaries(field, segments);
+  }
+}
+
+} // namespace luxir

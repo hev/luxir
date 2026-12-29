@@ -2,84 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include "ColumnRange.h"
 
+#include "luxir/reader/SegmentCore.h"
 #include <algorithm>
 #include <cstddef>
+#include <limits>
+#include <span>
 
 #include "DocsReader.h"
+#include "ReaderErrors.h"
+#include "MonoReader.h"
 #include "PostingsReader.h"
 #include "luxir/codec/NumColumn.h"
 #include "luxir/codec/LinearPack.h"
 #include "luxir/store/InputStream.h"
 
 namespace luxir {
-
-// Monotonic semantic facade over the shared numeric-column physical layer.
-class MonoReader {
-public:
-  static constexpr uint32_t BLOCK_SIZE = MonoColumn::BLOCK_SIZE;
-  static constexpr int64_t ENDINDEX = MonoColumn::ENDINDEX;
-  using BlockInfo = NumBlockInfo;
-
-private:
-  MonoColumn values;
-
-public:
-  MonoReader(PostingsReader& postingsReader, seg_location loc, int64_t metaOff,
-             int64_t nValues) {
-    InputStream columnIS = postingsReader.getInputStreamSeek(loc);
-    const char* blocks = columnIS.ptr();
-    values = MonoColumn(blocks, blocks + metaOff, nValues);
-  }
-
-  MonoReader(InputStream& columnIS, int64_t loc, int64_t metaOff,
-             int64_t nValues) {
-    const char* blocks = columnIS.ptr(loc);
-    values = MonoColumn(blocks, blocks + metaOff, nValues);
-  }
-
-  [[nodiscard]] int64_t numValues() const {
-    return values.numValues();
-  }
-
-  [[nodiscard]] int64_t valueAt(int64_t index) const {
-    return values.valueAt(index);
-  }
-
-  // Retrieve values[index-1], values[index]. If index is 0, the first value is
-  // defined as zero.
-  [[nodiscard]] std::pair<int64_t, int64_t> valuesAt(int64_t index) const {
-    return values.valuesAt(index);
-  }
-
-  class BulkValues {
-    MonoColumn::Bulk values;
-
-  public:
-    explicit BulkValues(const MonoReader& column) : values(column.values) {}
-
-    int64_t index() const {
-      return values.index();
-    }
-
-    int64_t value() const {
-      return values.value();
-    }
-
-    int64_t next() {
-      return values.next();
-    }
-
-    int64_t advance(int64_t target) {
-      return values.advance(target);
-    }
-
-    int64_t valueAt(int64_t index) {
-      return values.valueAt(index);
-    }
-  };
-};
-
 
 // Some logical columns have multiple underlying columns implementing them:
 // A sparse multi-valued integer column:
@@ -98,130 +37,189 @@ public:
 
   using NumericBlockInfo = NumBlockInfo;
 
-  // Segment-wide extrema trailer contract. Values are in the column's stored
-  // int64 representation: raw for INT/DATE, sortable-encoded for FLOAT/DOUBLE.
-  // Consumers doing interval math must decode floating endpoints first.
-  struct EncodedBounds {
-    int64_t min = 0;
-    int64_t max = 0;
-    bool hasValues = false;
-  };
-
-
 private:
   DocsReader docs;
-  InputStream columnIS;
   NumColumn values;
-  const char* zoneMeta = nullptr;
+  std::span<const char> payload;
+  uint64_t payloadSize = 0;
+  ColumnRange* window = nullptr;
   NumColumnFormat::LeafMeta leaves;
-  std::optional<MonoReader> endValueRankReader;  // exists if multi-valued.
-  int64_t nvals;
+  MonoReader endValueRanks;  // exists if multi-valued.
   bool arrayMode = false;
-  int32_t docsWithField = 0;
-  int64_t columnMin = 0;
-  int64_t columnMax = 0;
 
-  // Zone metadata follows the block descriptors: block zones, then the leaf
-  // metadata (NumColumnFormat::LeafMeta). Returns where the bounds trailer
-  // starts.
-  const char* locateZoneMeta(const char* blockMeta) {
-    zoneMeta = blockMeta + numBlocks() * sizeof(NumBlockInfo);
-    const char* trailer = nullptr;
-    leaves = NumColumnFormat::LeafMeta(
-        zoneMeta + numBlocks() * sizeof(NumBlockZone), nvals, trailer);
-    return trailer;
+
+public:
+  // Operation-scoped view of a stored numeric column's index. Open the
+  // value blocks on first decode; metadata-only consumers need no payload.
+  class Index {
+    SegmentCore& core;
+    const field_parts::NumberColumn& column;
+    const char* directory;
+    NumColumnFormat::LeafMeta leaves;
+    std::optional<NumColumn> values;
+
+  public:
+    Index(PostingsReader& reader, const DecodedFieldRecord& info)
+        : Index(reader, info, *info.numberColumn()) {}
+
+    Index(PostingsReader& reader, const DecodedFieldRecord& info, const field_parts::NumberColumn& number)
+        : core(reader.core()), column(number) {
+      auto part = column.index();
+      auto bytes = core.slice(part, PartKind::COLUMN_INDEX);
+      directory = bytes.data();
+      leaves = readNumericLeafMeta(bytes, info.numValues, segmentReadContext(core, info, part.location.filenum()));
+    }
+
+    const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
+
+    NumColumn bindValues(const char* blocks) const { return {blocks, directory, leaves.numValues()}; }
+
+    const NumColumn& openValues() {
+      if (!values) {
+        auto blocks = core.slice(column.blocks(), PartKind::COLUMN);
+        values = bindValues(blocks.data());
+      }
+      return *values;
+    }
+  };
+
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr)
+      : IntColReader(reader, fieldInfo, fieldInfo.numberColumn(), input) {}
+
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+               const field_parts::ValueEnds& ends, ColumnRange* input = nullptr)
+      : IntColReader(reader, fieldInfo, &ends.number, input) {}
+
+private:
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+               const field_parts::NumberColumn* number, ColumnRange* input)
+      : docs(reader, fieldInfo), window(input),
+        arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
+    if (!number) missingColumn(fieldInfo, "number");
+    if (window) {
+      // The block directory follows these bytes in the same file. Packed
+      // decoders may read into it at the last block, including on a managed pin.
+      auto padded = number->blocks();
+      padded.bytes += LinearPack::TAIL_PAD;
+      window->bind(reader.core().part(padded, PartKind::COLUMN));
+    }
+    else payload = reader.core().slice(number->blocks(), PartKind::COLUMN);
+    payloadSize = number->blocks().bytes;
+    Index index(reader, fieldInfo, *number);
+    leaves = index.leafMeta();
+    values = index.bindValues(payload.data());
+    endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
 public:
-  /// The fieldInfo is only used in the constructor and can be discarded after.
-  IntColReader(PostingsReader &postingsReader, const SegFieldInfo &fieldInfo) :
-  docs(postingsReader, fieldInfo)
-  {
-    nvals = fieldInfo.numValues;
-    arrayMode = (fieldInfo.flags & FieldType::MULTI_ARRAY) != 0;
-    docsWithField = fieldInfo.docsWithField;
-    columnIS = postingsReader.getInputStreamSeek(fieldInfo.columnLoc);
-    const char* blocks = columnIS.ptr();
-    const char* blockMeta = blocks + fieldInfo.columnMetaOff;
-    values = NumColumn(blocks, blockMeta, nvals);
-    const char* minMaxPtr = locateZoneMeta(blockMeta);
+  IntColReader(std::span<const char> blocks, std::span<const char> index, int64_t numValues)
+      : docs((int32_t)numValues), payload(blocks), payloadSize(blocks.size()) {
+    leaves = readNumericLeafMeta(index, numValues);
+    values = NumColumn(blocks.data(), index.data(), numValues);
+  }
 
-    // Read min/max values that come after the zone arrays
-    if (nvals > 0) {
-      const char* endPtr = columnIS.ptr(0) + columnIS.size();
-      columnMin = InputStream::readVlong(minMaxPtr, endPtr);
-      columnMax = InputStream::readVlong(minMaxPtr, endPtr);
-    }
-
-    if (fieldInfo.monoLoc.offset() > 0) {
-      endValueRankReader.emplace(postingsReader, fieldInfo.monoLoc, fieldInfo.monoMetaOff, fieldInfo.docsWithField);
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& field, ReadView bitmap,
+               ReadView ends, ReadView directory, ReadView blocks)
+      : docs(bitmap, field.docsWithField, reader.maxDoc(),
+             segmentReadContext(reader.core(), field, field.docsBitmap().location.filenum())),
+        values(blocks.data(), directory.data(), field.numValues), payload(blocks), payloadSize(blocks.size()),
+        leaves(readNumericLeafMeta(directory, field.numValues,
+            segmentReadContext(reader.core(), field, field.numberColumn()->location.filenum()))),
+        arrayMode((field.flags & FieldType::MULTI_ARRAY) != 0) {
+    if (field.endValueRanks()) {
+      auto context = segmentReadContext(reader.core(), field, field.endValueRanks().location.filenum());
+      endValueRanks = MonoReader(ends, field.docsWithField, context);
+      endValueRanks.requireLast(field.numValues, context, "last end-value rank differs from the number of values");
     }
   }
 
-  IntColReader(InputStream &is, int64_t columnOff, int64_t columnMetaOff) : docs(0), columnIS(is) {
-    columnIS.seek(columnOff);
-    nvals = 0;  // Initialize to 0 - caller should set this if needed
-    docsWithField = 0;
-    const char* blocks = columnIS.ptr();
-    const char* blockMeta = blocks + columnMetaOff;
-    values = NumColumn(blocks, blockMeta, nvals);
-    zoneMeta = blockMeta;
-  }
-
-  IntColReader(InputStream &is, int64_t columnOff, int64_t columnMetaOff, int64_t numValues) : docs(0), columnIS(is) {
-    columnIS.seek(columnOff);
-    nvals = numValues;
-    docsWithField = static_cast<int32_t>(numValues);
-    const char* blocks = columnIS.ptr();
-    const char* blockMeta = blocks + columnMetaOff;
-    values = NumColumn(blocks, blockMeta, nvals);
-    const char* minMaxPtr = locateZoneMeta(blockMeta);
-
-    // Read min/max values that come after the zone arrays
-    if (nvals > 0) {
-      const char* endPtr = columnIS.ptr(0) + columnIS.size();
-      columnMin = InputStream::readVlong(minMaxPtr, endPtr);
-      columnMax = InputStream::readVlong(minMaxPtr, endPtr);
-    }
-  }
-
-  DocsReader& docsReader() {
+  const DocsReader& docsReader() const noexcept {
     return docs;
   }
 
-  //get underlying endValueRankReader, null if not multi-valued. Valid as long as IntColReader is valid.
-   MonoReader* getEndValueRankReader() {
-    return endValueRankReader ? &(*endValueRankReader) : nullptr;
+  // Returns the end value ranks for a multi-valued column.
+  MonoReader* getEndValueRankReader() {
+    return endValueRanks ? &endValueRanks : nullptr;
   }
 
-  // Number of values in field.  For a multi-valued field, this will be greater than docsWithValue
+  // Number of values in the field, including repeats in arrays.
   int64_t numValues() const {
-    return nvals;
+    return values.numValues();
   }
 
-  int32_t docsWithValue() const {
-    return docsWithField;
+  int32_t docsWithField() const {
+    return docs.docsWithField();
   }
 
   bool multiValued() const {
-    return endValueRankReader.has_value();
+    return endValueRanks.has_value();
   }
   
-  int64_t getMin() const {
-    return columnMin;
-  }
-  
-  int64_t getMax() const {
-    return columnMax;
-  }
-
-  EncodedBounds encodedBounds() const {
-    return {columnMin, columnMax, nvals > 0};
-  }
-
   int64_t numBlocks() const {
     return values.numBlocks();
   }
+
+  std::span<const char> encodedBlock(int64_t block) const {
+    auto info = blockInfo(block);
+    auto count = (size_t)valuesInBlock(block);
+    size_t bytes = encodedNumericBlockBytes(info, count);
+    auto start = info.payloadOffset();
+    if (start > payloadSize || bytes > payloadSize - start)
+      throw SegmentCorruptError("numeric block exceeds its encoded column");
+    // Packed point selection may read the codec tail past the last low bits.
+    auto encoded = window ? window->read(start, bytes + LinearPack::TAIL_PAD).first(bytes) : payload.subspan(start, bytes);
+    // A block of another kind decodes through what its payload says: its run
+    // layout, its exception ranks.
+    if (!info.forPacked() && !info.raw() && !NumBlockCodecs::validStructure(info, encoded.data(), count)) {
+      throw SegmentCorruptError("invalid numeric block structure");
+    }
+    return encoded;
+  }
+
+  NumColumn readBlock(int64_t index, NumericBlockInfo& info) const {
+    info = blockInfo(index);
+    auto bytes = encodedBlock(index);
+    info.setPayload(0, info.bits(), info.kind());
+    static constexpr std::array<char, LinearPack::TAIL_PAD> empty{};
+    return NumColumn(bytes.empty() ? empty.data() : bytes.data(), (const char*)&info, valuesInBlock(index));
+  }
+
+  class BlockValues {
+    IntColReader& source;
+    const bool arbitrary;
+    int64_t current = -1;
+    NumericBlockInfo info{};
+    NumColumn block;
+    std::optional<NumColumn::Bulk> bulk;
+    LUXIR_NOINLINE void loadBlock(int64_t next) {
+      block = source.readBlock(next, info);
+      if (!arbitrary) bulk.emplace(block);
+      current = next;
+    }
+
+    LUXIR_INLINE void seekBlock(int64_t next) {
+      if (current != next) loadBlock(next);
+    }
+  public:
+    BlockValues(IntColReader& source, bool arbitrary) : source(source), arbitrary(arbitrary) {}
+    LUXIR_INLINE int64_t valueAt(int64_t rank) {
+      seekBlock(rank / BLOCK_SIZE);
+      auto within = rank % BLOCK_SIZE;
+      return arbitrary ? block.valueAt(within) : bulk->valueAt(within);
+    }
+    void read(int64_t first, std::span<int64_t> out) {
+      assert(!arbitrary && first >= 0 && first <= source.numValues()
+          && out.size() <= (size_t)(source.numValues() - first));
+      while (!out.empty()) {
+        seekBlock(first / BLOCK_SIZE);
+        int64_t within = first % BLOCK_SIZE;
+        size_t count = std::min(out.size(), (size_t)(block.numValues() - within));
+        bulk->read(within, out.first(count));
+        first += (int64_t)count;
+        out = out.subspan(count);
+      }
+    }
+  };
 
   NumericBlockInfo blockInfo(int64_t blockNum) const {
     return values.blockInfo(blockNum);
@@ -233,10 +231,7 @@ public:
   }
 
   NumBlockZone blockZone(int64_t blockNum) const {
-    assert(blockNum >= 0 && blockNum < numBlocks());
-    NumBlockZone zone;
-    memcpy(&zone, zoneMeta + blockNum * sizeof(zone), sizeof(zone));
-    return zone;
+    return leaves.blockZone(blockNum);
   }
 
   // Exact per-LEAF_ZONE_SIZE-value bounds, one level under blockZone().
@@ -246,59 +241,147 @@ public:
     return leaves.numLeafZones();
   }
 
-  // The leaf zones, the persisted leaf visit orders and the value sketch
-  // as one copyable view (NumColumnFormat::LeafMeta).
+  const NumColumn& valueColumn() const { return values; }
+
+  // The leaf zones, orders, sketch and optional sums as one copyable view.
   const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
 
   // Whether the leaf zones bound docs' keys: a dense single-valued column,
   // where doc == value rank.
-  bool leafBounded() const { return !multiValued() && denseDocsWithValue(); }
+  bool leafBounded() const { return !multiValued() && docsReader().allRows(); }
 
   int32_t valuesInBlock(int64_t blockNum) const {
     return values.valuesInBlock(blockNum);
   }
 
-  bool denseDocsWithValue() const {
-    return !docs.hasBitset();
+  // How well the block zones partition the column's value range, read from
+  // the column index alone (block descriptors and zones; no value is read or
+  // decoded). Spans are relative to the column span S = max - min, in the
+  // stored int64 representation:
+  // - meanBlockSpan: mean of span(block) / S. About 1 / blocks when values
+  //   arrive sorted, close to 1 when they arrive in random order.
+  // - tightBlocks: fraction of blocks with span(block) <= S / 100, the blocks
+  //   a short range can skip or take whole.
+  // - zoneOverlap: sum of span(block) / S, the expected number of block zones
+  //   holding a point of [min, max], so the blocks a point probe cannot skip.
+  //   About 1 when sorted whatever the block count, about `blocks` when
+  //   random, and under 1 when the values cluster with gaps between them.
+  // A column holding one distinct value reports 0, 1 and 0.
+  // The block counts are by kind (NumBlockKind): FOR splits into constant
+  // (frame of reference, no slope), linear (a fitted slope) and raw (plain
+  // int64s); patchedBlocks counts FOR_PATCHED and the ALP kinds, which
+  // store a few values apart. bitsPerValue is the encoded payload of every
+  // block (dictionaries, run layouts and exceptions included) in bits per
+  // value.
+  struct ZoneStats {
+    int64_t min = 0;
+    int64_t max = 0;
+    double meanBlockSpan = 0;
+    double tightBlocks = 0;
+    double zoneOverlap = 0;
+    double bitsPerValue = 0;
+    int64_t offsetBlocks = 0;
+    int64_t linearBlocks = 0;
+    int64_t rawBlocks = 0;
+    int64_t dictBlocks = 0;
+    int64_t runsBlocks = 0;
+    int64_t patchedBlocks = 0;
+  };
+
+  static ZoneStats zoneStats(const NumColumnFormat::LeafMeta& leaves) {
+    ZoneStats stats;
+    int64_t count = leaves.numValues();
+    int64_t blocks = NumColumnFormat::blockCount(count);
+    if (blocks == 0) return stats;
+    stats.min = std::numeric_limits<int64_t>::max();
+    stats.max = std::numeric_limits<int64_t>::min();
+    for (int64_t b = 0; b < blocks; b++) {
+      NumBlockZone zone = leaves.blockZone(b);
+      stats.min = std::min(stats.min, zone.min);
+      stats.max = std::max(stats.max, zone.max);
+    }
+    double columnSpan = (double)((uint64_t)stats.max - (uint64_t)stats.min);
+    double spanSum = 0;
+    double bytes = 0;
+    int64_t tight = 0;
+    for (int64_t b = 0; b < blocks; b++) {
+      NumBlockZone zone = leaves.blockZone(b);
+      double span = (double)((uint64_t)zone.max - (uint64_t)zone.min);
+      double ratio = columnSpan > 0 ? span / columnSpan : 0;
+      spanSum += ratio;
+      if (ratio <= 0.01) tight++;
+      const NumBlockInfo& info = leaves.blockInfo(b);
+      size_t inBlock = (size_t)std::min<int64_t>(BLOCK_SIZE, count - b * BLOCK_SIZE);
+      size_t encoded = encodedNumericBlockBytes(info, inBlock);
+      if (encoded == SIZE_MAX) throw SegmentCorruptError("invalid numeric block descriptor");
+      bytes += (double)encoded;
+      if (info.raw()) stats.rawBlocks++;
+      else if (info.linearFit()) stats.linearBlocks++;
+      else if (info.forPacked()) stats.offsetBlocks++;
+      else if (info.kind() == NumBlockKind::DICT) stats.dictBlocks++;
+      else if (info.kind() == NumBlockKind::RUNS) stats.runsBlocks++;
+      else stats.patchedBlocks++;
+    }
+    stats.meanBlockSpan = spanSum / (double)blocks;
+    stats.tightBlocks = (double)tight / (double)blocks;
+    stats.zoneOverlap = spanSum;
+    stats.bitsPerValue = 8 * bytes / (double)count;
+    return stats;
   }
 
-  const screaming::BitSet& docsWithValueBitSet() const {
-    assert(docs.hasBitset());
-    return docs.bitset();
-  }
+  ZoneStats zoneStats() const { return zoneStats(leaves); }
 
   // Decode the 128-value codec sub-block containing valueRank without restoring
-  // block min/gcd. The returned residuals are directly comparable with query
-  // bounds transformed into the block's residual domain. Returns the global
-  // value rank of decoded[0] and writes the number of valid values to count.
+  // values. The returned slots are directly comparable with query bounds
+  // mapped into the block's slot domain (slotBounds), exceptions aside.
+  // Returns the global value rank of decoded[0] and writes the number of
+  // valid values to count.
   int64_t decodeResidualSubBlock(int64_t valueRank, uint32_t* decoded,
                                  uint32_t& count) const {
     return values.decodeResidualFrame(valueRank, decoded, count);
   }
 
+  // The slot interval of [lo, hi] in a slotComparable block (NumColumn::
+  // slotBounds); nullopt when the block's slots are not comparable.
+  std::optional<NumColumnFormat::ResidualBounds> slotBounds(
+      int64_t blockNum, int64_t lo, int64_t hi) const {
+    return values.slotBounds(blockNum, lo, hi);
+  }
+
+  // Calls f(valueRank, value) for each exception at value ranks [rank,
+  // rank + n), which lie in one block.
+  template <class F>
+  void forEachException(int64_t rank, uint32_t n, F&& f) const {
+    values.forEachException(rank, n, f);
+  }
+
   // Decode reconstructed values for packed predicted/wide or raw blocks.
   int64_t decodeValueSubBlock(int64_t valueRank, int64_t* decoded,
                             uint32_t& count) const {
-    return values.decodeFrame(valueRank, decoded, count);
+    if (!window) return values.decodeFrame(valueRank, decoded, count);
+    auto index = valueRank / BLOCK_SIZE;
+    NumericBlockInfo info;
+    auto block = readBlock(index, info);
+    return index * BLOCK_SIZE + block.decodeFrame(valueRank % BLOCK_SIZE, decoded, count);
   }
 
   /// Retrieves the [startValueRank, endValueRank) range for the given doc rank.
   /// only valid if multiValued() is true
   std::pair<int64_t, int64_t> getStartEndValueRank(int32_t docRank) {
-    return endValueRankReader->valuesAt(docRank);
+    return endValueRanks.valuesAt(docRank);
   }
 
   /// Retrieves the start value rank for the given doc rank.
   /// only valid if multiValued() is true
-  int64_t getStartValueRank(int32_t docRank) {
-    return docRank == 0 ? 0 : endValueRankReader->valueAt(docRank - 1);
+  int64_t getStartValueRank(int32_t docRank) const {
+    return docRank == 0 ? 0 : endValueRanks.valueAt(docRank - 1);
   }
 
   bool multiSet() const { return multiValued() && !arrayMode; }
 
   /// First or last stored value rank. Only valid for multi-valued columns.
   int64_t getEdgeValueRank(int32_t docRank, bool last) {
-    return last ? endValueRankReader->valueAt(docRank) - 1 : getStartValueRank(docRank);
+    return last ? endValueRanks.valueAt(docRank) - 1 : getStartValueRank(docRank);
   }
 
   // Numeric sort selection in encoded order. Set columns read an edge;
@@ -313,6 +396,13 @@ public:
   // per-document reads.
   LUXIR_NOINLINE int64_t scanSelectedValue(int32_t docRank, bool maximum, auto& values) {
     auto [start, end] = getStartEndValueRank(docRank);
+    return selectedRangeValue(start, end, maximum, values);
+  }
+
+  // Select over a contiguous range of value ranks, independent of which
+  // documents contributed them. Values remain in their encoded order.
+  LUXIR_INLINE int64_t selectedRangeValue(int64_t start, int64_t end, bool maximum, auto& values) {
+    assert(start < end);
     int64_t selected = values.valueAt(start);
     for (int64_t rank = start + 1; rank < end; rank++) {
       int64_t next = values.valueAt(rank);
@@ -356,7 +446,7 @@ public:
     }
 
     // NOTE: rank must be in bounds!
-    int64_t valueAt(int64_t index) {
+    LUXIR_INLINE int64_t valueAt(int64_t index) {
       return values.valueAt(index);
     }
 
@@ -393,6 +483,10 @@ public:
     LUXIR_INLINE int64_t valueAt(int64_t index) {
       return values.valueAt(index);
     }
+
+    LUXIR_INLINE std::span<const int64_t> valuesFrom(int64_t index) {
+      return values.valuesFrom(index);
+    }
   };
 
 
@@ -409,9 +503,9 @@ public:
     bool dense;
   public:
 
-    DocIterator(const IntColReader& col) : col(col), docsIter(col.docs.bitset()), valueIter(col) {
-      maxRank = col.docsWithValue();
-      dense = !col.docs.hasBitset();
+    DocIterator(const IntColReader& col) : col(col), docsIter(col.docs.bitmapIterator()), valueIter(col) {
+      maxRank = col.docsWithField();
+      dense = col.docs.allRows();
     }
 
     [[gnu::cold]] void reset() {
@@ -432,10 +526,27 @@ public:
       return docRank;
     }
 
-    /// for single-valued fields only!  For multi-valued
-    /// use values() to get the start and end ranks.
+    // Every document has a value, so a document's rank is its docid and the
+    // documents end at rankEnd().
+    bool allRows() const {
+      return dense;
+    }
+
+    int32_t rankEnd() const {
+      return maxRank;
+    }
+
+    // Scalar access takes the first value at the row's rank. A scalar
+    // schema can still read segments written with an array rank map.
+    template <bool Ranked>
     LUXIR_INLINE int64_t value() {
-      return valueIter.valueAt(docRank);
+      assert(col.multiValued() == Ranked);
+      if constexpr (Ranked) return valueIter.valueAt(col.getStartValueRank(docRank));
+      else return valueIter.valueAt(docRank);
+    }
+
+    LUXIR_INLINE int64_t value() {
+      return col.multiValued() ? value<true>() : value<false>();
     }
 
     // TODO: directly expose docsIter (or the screaming set) here to enable bulk / direct operations on them?
@@ -515,9 +626,14 @@ public:
   /// for each docid that has any values.
   /// For example, if docids[4]==1000, and docid 1000 has values {10, 11, 12}, then the callbacks would be:
   /// callback(4, 1000, 10, 0, 3), callback(4, 1000, 11, 1, 3), callback(4, 1000, 12, 2, 3).
-  static void getValues(MemPool& pool, PostingsReader& postingsReader, const SegFieldInfo& segFieldInfo, std::ranges::input_range auto&& sortedIds, auto&& callback) {
-    IntColReader intColReader(postingsReader, segFieldInfo);
-    IntColReader::Iterator iter(intColReader);
+  static void getValues(MemPool& pool, PostingsReader& postingsReader,
+                        const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedIds, auto&& callback) {
+    IntColReader intColReader(postingsReader, fieldInfo);
+    intColReader.projectValues(sortedIds, callback);
+  }
+
+  void projectValues(std::ranges::input_range auto&& sortedIds, auto&& callback) {
+    IntColReader::Iterator iter(*this);
 
     int32_t foundid = -1;
     size_t idx = 0;
@@ -526,11 +642,11 @@ public:
         foundid = iter.advance(docid);
       }
       if (foundid == docid) {
-        if (!intColReader.multiValued()) {
-          auto val = iter.value();
+        if (!multiValued()) {
+          auto val = iter.value<false>();
           callback(idx, docid, val, 0, 1);
         } else {
-          auto [start, end] = intColReader.getStartEndValueRank(iter.rank());
+          auto [start, end] = getStartEndValueRank(iter.rank());
           auto n = end - start;
           for (int64_t vrank = 0; vrank < n; vrank++) {
             auto val = iter.values().valueAt(start + vrank);
@@ -544,26 +660,33 @@ public:
     }
   }
 
+  // Project sorted doc IDs from dense views whose selected blocks were validated.
+  static void projectDense(ReadView payload, ReadView descriptors, int32_t count,
+                           std::ranges::input_range auto&& docs, auto&& write) {
+    NumColumn column(payload.data(), descriptors.data(), count);
+    NumColumn::Bulk values(column);
+    size_t row = 0;
+    for (int32_t doc : docs) write(row++, doc, values.valueAt(doc));
+  }
+
   /// docids is a sorted range of docids to load values for in a multi-valued field.
   /// calls callback(size_t input_index, int32_t docid, int64_t value) for each docid that has any values.
-  static void getSingleValues(MemPool& pool, PostingsReader& postingsReader, const SegFieldInfo& segFieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    IntColReader intColReader(postingsReader, segFieldInfo);
-    IntColReader::Iterator iter(intColReader);
-    assert(!intColReader.multiValued());
-    int32_t foundid = -1;
-    size_t idx = 0;
-    for (int32_t docid : sortedDocIds) {
-      if (foundid < docid) {
-        foundid = iter.advance(docid);
+  static void getSingleValues(MemPool& pool, PostingsReader& postingsReader,
+                        const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
+    IntColReader intColReader(postingsReader, fieldInfo);
+    auto project = [&]<bool Ranked>() {
+      IntColReader::Iterator iter(intColReader);
+      int32_t foundid = -1;
+      size_t idx = 0;
+      for (int32_t docid : sortedDocIds) {
+        if (foundid < docid) foundid = iter.advance(docid);
+        if (foundid == docid) callback(idx, docid, iter.value<Ranked>());
+        else if (foundid == IntColReader::ENDDOC) break;
+        idx++;
       }
-      if (foundid == docid) {
-        auto v = iter.value();
-        callback(idx, docid, v);
-      } else if (foundid == IntColReader::ENDDOC) {
-        break;
-      }
-      idx++;
-    }
+    };
+    if (intColReader.multiValued()) project.template operator()<true>();
+    else project.template operator()<false>();
   }
 
 

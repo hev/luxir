@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "JsonResponse.h"
+#include "NdjsonControl.h"
+#include "luxir/reader/Postings.h"
+#include "luxir/util/ApiError.h"
 
 #include <algorithm>
 #include <charconv>
@@ -141,6 +144,8 @@ void appendFloating(std::string& out, F v) {
   char buf[40];
   auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
   out.append(buf, p);
+  // Keep floating tokens floating when parsed back, including signed zero.
+  if (std::find(buf, p, '.') == p && std::find(buf, p, 'e') == p) out += ".0";
 }
 
 template <typename Repeated, typename Emit>
@@ -235,6 +240,12 @@ void val(std::string& out, const luxir::api::Column& col, size_t i) {
   else out += "null";
 }
 void nul(std::string& out, const luxir::api::Column&, size_t) { out += "null"; }
+// The source column holds each document's JSON text, which is spliced in as is.
+void rawStr(std::string& out, const luxir::api::Column& col, size_t i) {
+  auto& c = std::get<luxir::api::ColStr>(col.kind);
+  if (i < c.v.size() && c.v[i] != c.missing_val) out.append(c.v[i]);
+  else out += "null";
+}
 } // namespace cell
 
 template <bool Int64Str>
@@ -263,16 +274,14 @@ void appendBucketId(std::string& out, const luxir::api::Column& col, size_t i) {
   } else if (auto* c = std::get_if<luxir::api::ColStr>(&col.kind)) {
     if (i < c->v.size()) appendJsonString(out, c->v[i]);
     else out += "null";
-  } else if (std::holds_alternative<luxir::api::ArrArrStr>(col.kind)) {
-    cell::arrStr(out, col, i);
-  } else if (std::holds_alternative<luxir::api::ArrArrInt>(col.kind)) {
-    cell::arrInt<Int64Str>(out, col, i);
-  } else if (std::holds_alternative<luxir::api::ArrArrFloat>(col.kind)) {
-    cell::arrFlt(out, col, i);
-  } else if (std::holds_alternative<luxir::api::ArrArrDouble>(col.kind)) {
-    cell::arrDbl(out, col, i);
+  } else if (auto* c = std::get_if<luxir::api::ColFloat>(&col.kind)) {
+    if (i < c->v.size()) appendFloating(out, c->v[i]);
+    else out += "null";
+  } else if (auto* c = std::get_if<luxir::api::ColDouble>(&col.kind)) {
+    if (i < c->v.size()) appendFloating(out, c->v[i]);
+    else out += "null";
   } else {
-    out += "null";
+    resolveCellFn<Int64Str>(col)(out, col, i);
   }
 }
 
@@ -304,7 +313,8 @@ std::vector<ColPlan> buildColPlan(const luxir::api::DocList& docs) {
     if (plan.size() > 1) p.key += ',';
     appendJsonString(p.key, name);
     p.key += ':';
-    p.fn = resolveCellFn<Int64Str>(col);
+    p.fn = Postings::isSourceField(name) && std::holds_alternative<luxir::api::ColStr>(col.kind) ? cell::rawStr
+                                                                                     : resolveCellFn<Int64Str>(col);
     p.col = &col;
   }
   return plan;
@@ -327,7 +337,11 @@ void appendDocObject(std::string& out, const std::vector<ColPlan>& plan,
       first = false;
       appendJsonString(out, name);
       out += ':';
-      appendOpVal<Int64Str>(out, *val);
+      if (Postings::isSourceField(name) && std::holds_alternative<std::string_view>(val->kind)) {
+        out.append(std::get<std::string_view>(val->kind));
+      } else {
+        appendOpVal<Int64Str>(out, *val);
+      }
     }
   }
   if constexpr (Collapsed) {
@@ -345,6 +359,8 @@ void appendDocObject(std::string& out, const std::vector<ColPlan>& plan,
         const auto& value = group.component[c].value;
         if (const auto* str = std::get_if<std::string_view>(&value)) appendJsonString(out, *str);
         else if (const auto* number = std::get_if<int64_t>(&value)) appendInt<Int64Str>(out, *number);
+        else if (const auto* boolean = std::get_if<bool>(&value)) out += *boolean ? "true" : "false";
+        else if (const auto* number = std::get_if<double>(&value)) appendFloating(out, *number);
         else out += "null";
       }
       if (tuple) out += ']';
@@ -403,19 +419,34 @@ void appendWarnings(std::string& out, std::span<const luxir::api::Warning> warni
   out += ']';
 }
 
+// The error object; `fields` (pairs of name and value) render as its
+// "fields" object when there are any.
+template <class Fields>
 void appendError(std::string& out, std::string_view kind, std::string_view code,
-                 std::string_view message) {
+                        std::string_view message, const Fields& fields) {
   out += R"({"kind":)";
   appendJsonString(out, kind);
   out += R"(,"code":)";
   appendJsonString(out, code);
   out += R"(,"message":)";
   appendJsonString(out, message);
+  if (!fields.empty()) {
+    out += R"(,"fields":{)";
+    bool first = true;
+    for (const auto& [name, value] : fields) {
+      if (!first) out += ',';
+      first = false;
+      appendJsonString(out, name);
+      out += ':';
+      appendJsonString(out, value);
+    }
+    out += '}';
+  }
   out += '}';
 }
 
 void appendError(std::string& out, const luxir::api::Error& error) {
-  appendError(out, luxir::errorKindName((luxir::ErrorKind)error.kind), error.code, error.message);
+  appendError(out, luxir::errorKindName((luxir::ErrorKind)error.kind), error.code, error.message, error.fields);
 }
 
 template <bool Int64Str>
@@ -464,7 +495,25 @@ void appendExecutionProfile(std::string& out, const luxir::api::ExecutionProfile
     }
     out += "]}";
   }
-  out += "]}";
+  out += R"(],"heap_bytes":)";
+  appendInt<Int64Str>(out, profile.heap_bytes);
+  out += R"(,"heap_peak_bytes":)";
+  appendInt<Int64Str>(out, profile.heap_peak_bytes);
+  out += R"(,"pinned_bytes":)";
+  appendInt<Int64Str>(out, profile.pinned_bytes);
+  out += R"(,"pinned_peak_bytes":)";
+  appendInt<Int64Str>(out, profile.pinned_peak_bytes);
+  out += R"(,"read_rounds":)";
+  appendInt<Int64Str>(out, profile.read_rounds);
+  out += R"(,"read_ranges":)";
+  appendInt<Int64Str>(out, profile.read_ranges);
+  out += R"(,"read_bytes":)";
+  appendInt<Int64Str>(out, profile.read_bytes);
+  if (!profile.pin_protection.empty()) {
+    out += R"(,"pin_protection":)";
+    appendJsonString(out, profile.pin_protection);
+  }
+  out += '}';
 }
 
 template <bool Int64Str>
@@ -492,6 +541,12 @@ void appendDocListMembers(std::string& out, const luxir::api::DocList& docs) {
     appendInt<Int64Str>(out, *docs.found);
     out += ',';
     if (docs.found_gte) out += R"("found_gte":true,)";
+    if (docs.found_estimated) out += R"("found_estimated":true,)";
+  }
+  if (docs.found_complete.has_value()) {
+    out += R"("found_complete":)";
+    appendInt<Int64Str>(out, *docs.found_complete);
+    out += ',';
   }
   if (docs.found_docs.has_value()) {
     out += R"("found_docs":)";
@@ -563,6 +618,14 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
     out += R"(,"missing":)";
     appendInt<Int64Str>(out, *facet.missing);
   }
+  if (facet.sum_other_counts.has_value()) {
+    out += R"(,"sum_other_counts":)";
+    appendInt<Int64Str>(out, *facet.sum_other_counts);
+  }
+  if (facet.next_after.has_value()) {
+    out += R"(,"next_after":)";
+    appendOpVal<Int64Str>(out, *facet.next_after);
+  }
   out += '}';
 }
 
@@ -627,6 +690,10 @@ std::string renderSearchResponseBody(const luxir::api::SearchResponse& resp, boo
     appendKey("commit");
     appendJsonString(out, resp.commit);
   }
+  if (resp.took_us != 0) {  // final response only
+    appendKey("took_us");
+    appendInt<Int64Str>(out, resp.took_us);
+  }
   if (resp.error.has_value()) {
     // A failed request carries no op results; warnings declared before the
     // failure still ride along.
@@ -671,13 +738,57 @@ std::string renderSearchResponseBody(const luxir::api::SearchResponse& resp, boo
   return out;
 }
 
+static bool readsAsControlRecord(std::string_view json) {
+  if (!mayBeStreamControl(json)) return false;
+  std::pmr::monotonic_buffer_resource scratch;
+  api::Map map;
+  if (!api::read_json(map, json, scratch)) throw std::logic_error("malformed stored source for export");
+  return classifyStreamControl(map) != NdjsonControl::DOCUMENT;
+}
+
+// Appends one exported source as a line NDJSON ingest reads back as that
+// document: as it is, or wrapped in an inline _update_ when it would otherwise
+// pass for a control record.
+static void appendSourceLine(std::string& out, std::string_view json) {
+  if (readsAsControlRecord(json)) {
+    out += R"({"_update_":{"docs":[)";
+    out.append(json);
+    out += "]}}\n";
+    return;
+  }
+  out.append(json);
+  out += '\n';
+}
+
 template <bool Int64Str>
-std::vector<DocRun> renderDocRuns(const luxir::api::SearchResponse& resp) {
+std::vector<DocRun> renderDocRuns(const luxir::api::SearchResponse& resp, bool sourceOnly) {
   std::vector<DocRun> runs;
   for (const auto& [name, val] : resp.ops) {
     if (const auto* dl = std::get_if<luxir::api::DocList>(&val->kind)) {
       auto& run = runs.emplace_back(DocRun{name, dl, {}});
-      if (dl->row_count > 0) {
+      if (dl->row_count > 0 && sourceOnly) {
+        // Placed in a dense column, or in the row maps (the docs format's default).
+        const luxir::api::ColStr* strings = nullptr;
+        for (const auto& [key, col] : dl->columns) {
+          if (Postings::isSourceField(key)) strings = std::get_if<luxir::api::ColStr>(&col.kind);
+        }
+        for (size_t i = 0; i < (size_t)dl->row_count; i++) {
+          // The engine fails a source=true request whose hit has no stored
+          // source (SearchRequest::requireSource), so every row has one here.
+          if (strings && i < strings->v.size() && strings->v[i] != strings->missing_val) {
+            appendSourceLine(run.body, strings->v[i]);
+            continue;
+          }
+          const std::string_view* text = nullptr;
+          if (i < dl->docs.size()) {
+            for (const auto& [key, val] : dl->docs[i].fields) {
+              if (Postings::isSourceField(key)) text = std::get_if<std::string_view>(&val->kind);
+            }
+          }
+          if (!text) throw std::logic_error("source export row missing stored source");
+          appendSourceLine(run.body, *text);
+        }
+      } else if (dl->row_count > 0) {
         auto plan = buildColPlan<Int64Str>(*dl);
         auto appendRows = [&]<bool Collapsed>() {
           for (size_t i = 0; i < (size_t)dl->row_count; i++) {
@@ -700,14 +811,14 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
   bool firstForOp =
       std::find(state.headeredOps.begin(), state.headeredOps.end(), run.op) ==
       state.headeredOps.end();
-  // Found goes out with the op's first run; request warnings and the request
-  // id with the stream's first header. Degraded execution must not be silent,
+  // Found and the op's warnings go out with its first run, the request id with
+  // the stream's first header. Degraded execution must not be silent,
   // and neither may correlation, so either forces a header even without
   // nonzero count_limit.
   bool haveFound = firstForOp && docs.found.has_value();
   bool haveFoundDocs = firstForOp && docs.found_docs.has_value();
   bool haveFoundGroups = firstForOp && docs.found_groups.has_value();
-  bool haveWarnings = !state.anyHeaderEmitted && !warnings.empty();
+  bool haveWarnings = firstForOp && !warnings.empty();
   bool haveRequestId = !state.anyHeaderEmitted && !state.requestId.empty();
   // Multi-op framing: any change of op needs a marker for attribution.
   bool needMarker = state.multiOp && (firstForOp || run.op != state.currentOp);
@@ -723,6 +834,7 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       first = false;
     }
     if (state.multiOp) {
+      if (!first) marker += ',';
       marker += R"("op":)";
       appendJsonString(marker, run.op);
       first = false;
@@ -732,6 +844,11 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       marker += R"("found":)";
       appendInt<Int64Str>(marker, *docs.found);
       if (docs.found_gte) marker += R"(,"found_gte":true)";
+      if (docs.found_estimated) marker += R"(,"found_estimated":true)";
+      if (docs.found_complete) {
+        marker += R"(,"found_complete":)";
+        appendInt<Int64Str>(marker, *docs.found_complete);
+      }
       first = false;
     }
     if (haveFoundDocs) {
@@ -767,8 +884,9 @@ std::string renderSearchResponseBody(const luxir::api::SearchResponse& resp, boo
                           : renderSearchResponseBody<false>(resp, shorthand);
 }
 
-std::vector<DocRun> renderDocRuns(const luxir::api::SearchResponse& resp, JsonResponseOptions options) {
-  return options.int64Str ? renderDocRuns<true>(resp) : renderDocRuns<false>(resp);
+std::vector<DocRun> renderDocRuns(const luxir::api::SearchResponse& resp, bool sourceOnly,
+                                  JsonResponseOptions options) {
+  return options.int64Str ? renderDocRuns<true>(resp, sourceOnly) : renderDocRuns<false>(resp, sourceOnly);
 }
 
 bool frameDocRun(const DocRun& run, DocLinesState& state,
@@ -786,7 +904,7 @@ std::string renderErrorBody(const ErrorInfo& info, std::string_view requestId) {
     out += ',';
   }
   out += R"("error":)";
-  appendError(out, errorKindName(info.kind), info.code, info.message);
+  appendError(out, errorKindName(info.kind), info.code, info.message, info.fields);
   out += '}';
   return out;
 }
