@@ -11,6 +11,10 @@ All methods share one IVF (nlist 1000, spherical k-means on rotated vectors),
 `VectorIndexBuilder` completes them. Latencies include the coarse probe and,
 for the compact lists, decoding the ids of the 10 results; they exclude the
 query rotation, which every method shares. QPS 8t runs one query per thread.
+Each method takes three passes over the queries in turn with the others, and
+reports each query's best time and the best QPS, so that other load on a shared
+host weighs less. The `-hot` rows run each query four times and time the last,
+with 16 probes, whose lists fit in cache.
 
 The `# bytes` lines are the sizes of the packed lists plus the FP32 centroids
 and a 16-byte list entry per list. The `luxir-*-today` lines are the arithmetic

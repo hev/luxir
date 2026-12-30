@@ -26,18 +26,6 @@ using Level = RaBitQ2Scorer::Level;
 // Rows scored between threshold updates.
 constexpr size_t BLOCK_ROWS = 32;
 
-// Rows scans ahead of the hardware prefetcher, which stops at page ends and
-// restarts at every list.
-constexpr size_t PREFETCH_BLOCKS = 4;
-
-// Hints the cache lines of rows [row, row + BLOCK_ROWS) of a section, where the
-// section has them.
-inline void prefetchRows(const uint8_t* section, size_t width, size_t row, size_t rows) {
-  if (row >= rows) return;
-  const uint8_t* end = section + std::min(rows, row + BLOCK_ROWS) * width;
-  for (const uint8_t* p = section + row * width; p < end; p += 64) __builtin_prefetch(p);
-}
-
 // Up to 8 plane bytes from byte `at`, little endian, zero past the plane.
 inline uint64_t planeWord(const uint8_t* plane, size_t planeBytes, size_t at) {
   uint64_t word = 0;
@@ -219,15 +207,14 @@ LUXIR_RABITQ2_CLONES int32_t quantize(const float* residual, size_t n, float inv
   return sum;
 }
 
-// Rounds (residual - low) * scale, in [0, 15], half up.
-LUXIR_RABITQ2_CLONES uint32_t quantize4(const float* residual, size_t n, float low, float scale, uint8_t* out) {
+// The 4-bit query from the int8 one: (q + 128) * 15 / 256, rounded. Integer
+// arithmetic, so it vectorizes and costs little per list.
+LUXIR_RABITQ2_CLONES uint32_t quantize4(const int8_t* query, size_t n, uint8_t* out) {
   uint32_t sum = 0;
   for (size_t i = 0; i < n; i++) {
-    float x = (residual[i] - low) * scale;
-    x = x > 0 ? x : 0;
-    x = x < 15 ? x : 15;
-    uint32_t q = (uint32_t)(x + 0.5f);
-    out[i] = (uint8_t)q;
+    uint16_t x = (uint16_t)(query[i] + 128);
+    uint8_t q = (uint8_t)((uint16_t)(x * 15 + 128) >> 8);
+    out[i] = q;
     sum += q;
   }
   return sum;
@@ -330,14 +317,13 @@ void RaBitQ2Scorer::setList(const float* centroid) {
   scale = largest / 127;
   quantizedSum = (float)quantize(residual.data(), dims, largest > 0 ? 127 / largest : 0, quantized.data());
 
-  largestResidual = largest;
   gateReady = false;
 }
 
-// The residual's range is taken as symmetric, so no second pass finds it.
+// The int8 query spans [-largest, largest], so the 4-bit one does too.
 void RaBitQ2Scorer::prepareGate() const {
-  float low = -largestResidual, delta = 2 * largestResidual / 15;
-  uint32_t sum = quantize4(residual.data(), dims, low, delta > 0 ? 1 / delta : 0, quantized4.data());
+  float low = -scale * 127, delta = scale * 254 / 15;
+  uint32_t sum = quantize4(quantized.data(), dims, quantized4.data());
   size_t stride = gateStride(RaBitQ2List::planeBytes(dims));
   // quantized4 is zero past dims, and every word of a plane up to there is written.
   for (size_t byte = 0; byte * 8 < dims; byte += 8) {
@@ -370,10 +356,6 @@ void RaBitQ2Scorer::score(const RaBitQ2List& list, float* out) const {
   int32_t sign[BLOCK_ROWS], mag[BLOCK_ROWS];
   for (size_t begin = 0; begin < list.rows; begin += BLOCK_ROWS) {
     size_t count = std::min(BLOCK_ROWS, list.rows - begin);
-    size_t ahead = begin + PREFETCH_BLOCKS * BLOCK_ROWS;
-    prefetchRows(list.sign, plane, ahead, list.rows);
-    prefetchRows(list.mag, plane, ahead, list.rows);
-    prefetchRows(list.factors, RaBitQ2List::FACTOR_BYTES, ahead, list.rows);
     dots(quantized.data(), list.sign + begin * plane, plane, count, sign);
     dots(quantized.data(), list.mag + begin * plane, plane, count, mag);
     for (size_t i = 0; i < count; i++) out[begin + i] = fullScore(list, begin + i, sign[i], mag[i]);
@@ -381,7 +363,8 @@ void RaBitQ2Scorer::score(const RaBitQ2List& list, float* out) const {
 }
 
 size_t RaBitQ2Scorer::search(const RaBitQ2List& list, uint32_t listNo, bool gated, RaBitQ2TopK& top) const {
-  if (!gated) {
+  if (gated && list.gate == nullptr) throw std::invalid_argument("RaBitQ2Scorer: list has no gate factors");
+  if (!gated || list.rows < GATE_MIN_ROWS) {
     float out[BLOCK_ROWS];
     size_t plane = RaBitQ2List::planeBytes(dims);
     RaBitQ2List block = list;
@@ -390,10 +373,6 @@ size_t RaBitQ2Scorer::search(const RaBitQ2List& list, uint32_t listNo, bool gate
       block.sign = list.sign + begin * plane;
       block.mag = list.mag + begin * plane;
       block.factors = list.factors + begin * RaBitQ2List::FACTOR_BYTES;
-      size_t ahead = begin + PREFETCH_BLOCKS * BLOCK_ROWS;
-      prefetchRows(list.sign, plane, ahead, list.rows);
-      prefetchRows(list.mag, plane, ahead, list.rows);
-      prefetchRows(list.factors, RaBitQ2List::FACTOR_BYTES, ahead, list.rows);
       score(block, out);
       float threshold = top.threshold();
       for (size_t i = 0; i < block.rows; i++) {
@@ -405,16 +384,12 @@ size_t RaBitQ2Scorer::search(const RaBitQ2List& list, uint32_t listNo, bool gate
     }
     return list.rows;
   }
-  if (list.gate == nullptr) throw std::invalid_argument("RaBitQ2Scorer: list has no gate factors");
   size_t plane = RaBitQ2List::planeBytes(dims), refined = 0;
   float invSqrtDims = 1 / std::sqrt((float)dims);
   uint32_t dot[BLOCK_ROWS], bits[BLOCK_ROWS];
   if (!gateReady) prepareGate();
   for (size_t begin = 0; begin < list.rows; begin += BLOCK_ROWS) {
     size_t count = std::min(BLOCK_ROWS, list.rows - begin);
-    size_t ahead = begin + PREFETCH_BLOCKS * BLOCK_ROWS;
-    prefetchRows(list.sign, plane, ahead, list.rows);
-    prefetchRows(list.gate, RaBitQ2List::GATE_BYTES, ahead, list.rows);
     gate(planes.data(), list.sign + begin * plane, plane, count, dot, bits);
     for (size_t i = 0; i < count; i++) {
       size_t row = begin + i;

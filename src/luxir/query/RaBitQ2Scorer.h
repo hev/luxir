@@ -78,6 +78,9 @@ private:
 class RaBitQ2Scorer {
 public:
   enum class Level { SCALAR, AVX2, AVX512, BEST };
+  // Shorter lists are scored whole even when gated: building the gate's query
+  // costs more than it saves there.
+  static constexpr size_t GATE_MIN_ROWS = 128;
   // Levels available on this CPU, widest last. AVX512 needs VNNI and VPOPCNTDQ.
   static std::span<const Level> supported();
 
@@ -110,7 +113,6 @@ private:
   // The 1-bit product from a row's gate integers.
   mutable float gateDot = 0, gateBits = 0, gateConstant = 0;
   mutable bool gateReady = false;
-  float largestResidual = 0;
   float scale = 0, quantizedSum = 0;
   float base = 0;             // <q, c>, or the squared distance to the centroid
   float queryToCentroid = 0;  // FAISS's g_error

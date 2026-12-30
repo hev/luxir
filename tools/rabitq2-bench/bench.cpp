@@ -43,6 +43,8 @@ static constexpr size_t D = 768, K = 10, GT_K = 100, NQ = 1000, NLIST = 1000;
 static constexpr uint64_t ROTATION_SEED = 0x5ab17;  // VectorIndexBuilder::RABITQ_ROTATION_SEED
 static constexpr int QUERY_BITS = 4;                // VectorAnnConfig::DEFAULT_RABITQ_QUERY_BITS
 static constexpr int THREADS = 8;
+// Each method's pass over the queries, taken in turn with the other methods'.
+static constexpr int PASSES = 3;
 
 static double now() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -125,7 +127,9 @@ struct Result {
 using Query = std::function<void(const float* q, uint32_t* out)>;
 
 // `make` builds one thread's searcher.
-static Result run(const float* queries, const std::function<Query()>& make) {
+// With `repeats` above 1, each query runs that many times before it is timed
+// again, so its lists are in cache (the "hot" rows: kernel cost, not memory).
+static Result run(const float* queries, const std::function<Query()>& make, int repeats = 1) {
   Result r;
   r.ids.assign(NQ * K, UINT32_MAX);
   r.micros.resize(NQ);
@@ -134,6 +138,7 @@ static Result run(const float* queries, const std::function<Query()>& make) {
   for (size_t i = 0; i < 100; i++) one(queries + i * D, &r.ids[i * K]);  // warm up
   double start = now();
   for (size_t i = 0; i < NQ; i++) {
+    for (int k = 1; k < repeats; k++) one(queries + i * D, &r.ids[i * K]);
     double t0 = now();
     one(queries + i * D, &r.ids[i * K]);
     r.micros[i] = (now() - t0) * 1e6;
@@ -145,7 +150,6 @@ static Result run(const float* queries, const std::function<Query()>& make) {
   start = now();
   parallel(NQ * 4, 1, [&](int t, size_t i) { each[t](queries + (i % NQ) * D, &sink[(i % NQ) * K]); });
   r.qps8 = 4 * NQ / (now() - start);
-  std::sort(r.micros.begin(), r.micros.end());
   return r;
 }
 
@@ -357,31 +361,59 @@ int main(int argc, char** argv) {
     });
   };
 
-  for (size_t nprobe : {32, 64, 128, 1000}) {
-    bool sweep = nprobe < NLIST;
-    double faissP50 = 0;
-    auto report = [&](const char* name, const Result& r) {
-      std::printf("%s,%zu,%.4f,%.0f,%.0f,%.0f,%.0f,%.2f,", name, nprobe, recall(r.ids, gt), r.micros[NQ / 2],
-                  r.micros[NQ * 99 / 100], r.qps1, r.qps8, faissP50 > 0 ? faissP50 / r.micros[NQ / 2] : 1.0);
-      if (scanned > 0) std::printf("%.4f", (double)refined / scanned);
-      std::printf("\n");
-      std::fflush(stdout);
-      scanned = 0;
-      refined = 0;
+  struct Method {
+    std::string name;
+    std::function<Query()> make;
+    Result result;
+    size_t scanned = 0, refined = 0;
+  };
+  for (size_t nprobe : {16, 32, 64, 128, 1000}) {
+    // 16 lists fit in cache once a query has read them.
+    bool hot = nprobe == 16, sweep = nprobe < NLIST;
+    std::vector<Method> methods;
+    auto add = [&](const std::string& name, std::function<Query()> make) {
+      methods.push_back({hot ? name + "-hot" : name, std::move(make), {}, 0, 0});
     };
-    Result faiss2 = run(q.data(), faissSearch(nprobe));
-    report("faiss-2bit", faiss2);
-    faissP50 = faiss2.micros[NQ / 2];
+    add("faiss-2bit", faissSearch(nprobe));
     if (sweep) {
-      report("faiss-2bit-all-rows", run(q.data(), faissAll(nprobe)));
-      report("luxir-1bit", run(q.data(), luxirOne(nprobe)));
+      add("faiss-2bit-all-rows", faissAll(nprobe));
+      add("luxir-1bit", luxirOne(nprobe));
     }
-    report("simd-2bit-full", run(q.data(), ours(nprobe, 0, RaBitQ2Scorer::Level::BEST)));
-    report("simd-2bit-gated", run(q.data(), ours(nprobe, 1, RaBitQ2Scorer::Level::BEST)));
+    add("simd-2bit-full", ours(nprobe, 0, RaBitQ2Scorer::Level::BEST));
+    add("simd-2bit-gated", ours(nprobe, 1, RaBitQ2Scorer::Level::BEST));
     if (nprobe == 128) {
-      report("avx2-2bit-full", run(q.data(), ours(nprobe, 0, RaBitQ2Scorer::Level::AVX2)));
-      report("avx2-2bit-gated", run(q.data(), ours(nprobe, 1, RaBitQ2Scorer::Level::AVX2)));
+      add("avx2-2bit-full", ours(nprobe, 0, RaBitQ2Scorer::Level::AVX2));
+      add("avx2-2bit-gated", ours(nprobe, 1, RaBitQ2Scorer::Level::AVX2));
     }
+    for (int pass = 0; pass < PASSES; pass++) {
+      for (auto& m : methods) {
+        scanned = 0;
+        refined = 0;
+        Result r = run(q.data(), m.make, hot ? 4 : 1);
+        m.scanned = scanned;
+        m.refined = refined;
+        if (pass == 0) {
+          m.result = std::move(r);
+          continue;
+        }
+        require(r.ids == m.result.ids, "results differ between passes");
+        // The best of the passes: what other load on the host took is left out.
+        for (size_t i = 0; i < NQ; i++) m.result.micros[i] = std::min(m.result.micros[i], r.micros[i]);
+        m.result.qps1 = std::max(m.result.qps1, r.qps1);
+        m.result.qps8 = std::max(m.result.qps8, r.qps8);
+      }
+    }
+    double faissP50 = 0;
+    for (auto& m : methods) {
+      Result& r = m.result;
+      std::sort(r.micros.begin(), r.micros.end());
+      if (faissP50 == 0) faissP50 = r.micros[NQ / 2];
+      std::printf("%s,%zu,%.4f,%.0f,%.0f,%.0f,%.0f,%.2f,", m.name.c_str(), nprobe, recall(r.ids, gt),
+                  r.micros[NQ / 2], r.micros[NQ * 99 / 100], r.qps1, r.qps8, faissP50 / r.micros[NQ / 2]);
+      if (m.scanned > 0) std::printf("%.4f", (double)m.refined / m.scanned);
+      std::printf("\n");
+    }
+    std::fflush(stdout);
   }
   rusage usage{};
   getrusage(RUSAGE_SELF, &usage);
