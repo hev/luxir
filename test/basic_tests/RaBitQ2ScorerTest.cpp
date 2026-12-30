@@ -136,6 +136,17 @@ TEST(RaBitQ2ScorerTest, levelsMatchScalar) {
   }
 }
 
+TEST(RaBitQ2ScorerTest, emptyListHasNoRows) {
+  List list(64, 1, true);
+  std::vector<uint8_t> bytes;
+  RaBitQ2List::pack(nullptr, list.index->code_size, nullptr, 0, 64, true, bytes);
+  RaBitQ2Scorer scorer(64, true, list.query.data());
+  scorer.setList(list.centroid.data());
+  RaBitQ2TopK top(10);
+  EXPECT_EQ(scorer.search(RaBitQ2List::view(bytes.data(), 0, 64, true), 0, true, top), 0u);
+  EXPECT_TRUE(top.sorted().empty());
+}
+
 // The int8 query is the only difference from FAISS's float multi-bit distance.
 TEST(RaBitQ2ScorerTest, matchesFaissDistanceAndRanking) {
   for (bool ip : {true, false}) {

@@ -363,6 +363,7 @@ void RaBitQ2Scorer::score(const RaBitQ2List& list, float* out) const {
 }
 
 size_t RaBitQ2Scorer::search(const RaBitQ2List& list, uint32_t listNo, bool gated, RaBitQ2TopK& top) const {
+  if (list.rows == 0) return 0;  // an empty list may have no storage
   if (gated && list.gate == nullptr) throw std::invalid_argument("RaBitQ2Scorer: list has no gate factors");
   if (!gated || list.rows < GATE_MIN_ROWS) {
     float out[BLOCK_ROWS];
