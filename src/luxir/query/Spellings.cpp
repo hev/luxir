@@ -269,7 +269,8 @@ class PairCount {
     }
   };
 
-  std::unique_ptr<DocSet> readRanges(const Half& half, const Spelling& split, std::span<const PrefixPair::Range> ranges) {
+  std::unique_ptr<DocSet> readRanges(const Half& half, const Spelling& split, std::span<const PrefixPair::Range> ranges,
+                                   RequestMemTracker& tracker) {
     if (phrase) {
       DocSetBuilder docs(half.segment->maxDoc());
       auto* scorer = phrase->createScorer(*pool, *half.segment);
@@ -281,14 +282,14 @@ class PairCount {
     auto size = half.size;
     size.leftDocs = (int32_t)std::min<int64_t>(size.leftDocs, (int64_t)ranges.size() * BLOCK);
     size.leftPositions = (int64_t)((double)size.leftPositions * size.leftDocs / half.size.leftDocs);
-    return PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size);
+    return PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size, tracker);
   }
 
-  void readCompletions(const Spelling& split) {
+  void readCompletions(const Spelling& split, RequestMemTracker& tracker) {
     found = 0;
     for (Half& half : halves) {
       const PrefixPair::Range whole{0, half.segment->maxDoc()};
-      half.having = PrefixPair::read(*half.segment, *half.field, split.term, split.second, {&whole, 1}, half.size);
+      half.having = PrefixPair::read(*half.segment, *half.field, split.term, split.second, {&whole, 1}, half.size, tracker);
       half.blocksRead = half.blocks();
       auto* live = half.segment->liveDocSet();
       found += live ? DocSet::intersectionCard(half.having.get(), live) : half.having->card();
@@ -297,7 +298,7 @@ class PairCount {
   }
 
   // Forward only.
-  void readBlocks(std::span<const int64_t> places, const Spelling& split) {
+  void readBlocks(std::span<const int64_t> places, const Spelling& split, RequestMemTracker& tracker) {
     size_t h = 0;
     const size_t before = known.size();
     BlockRanges boundaries;
@@ -305,7 +306,7 @@ class PairCount {
     auto readHalf = [&] {
       if (ranges.empty()) return;
       Half& half = halves[h];
-      auto docs = readRanges(half, split, ranges);
+      auto docs = readRanges(half, split, ranges, tracker);
       // The count chooses the spelling. The set supplies raw membership once all blocks were read.
       auto* live = half.segment->liveDocSet();
       auto range = ranges.begin();
@@ -495,16 +496,17 @@ public:
     if (blocks == 0 || readsAll()) return;
     const bool largest = parts == lastParts || fits(parts);
     const bool firstPair = found == 0;
+    auto& tracker = context.planningContext().memoryTracker;
     if (byCompletions) {
       if (!fits(parts)) return;
-      readCompletions(split);
+      readCompletions(split, tracker);
     } else {
       const std::vector<int64_t> larger = placesOf(parts);
       if (!std::ranges::includes(known, larger, {}, &Block::place)) {
         std::vector<int64_t> more;
         auto places = known | std::views::transform(&Block::place);
         std::ranges::set_difference(readsAhead() ? placesOf(lastParts) : larger, places, std::back_inserter(more));
-        readBlocks(more, split);
+        readBlocks(more, split, tracker);
       }
       read = found = 0;
       auto block = known.begin();
@@ -566,7 +568,7 @@ class ChosenWord final : public FilterCache::Fact {
     splits.clear();
     for (size_t i = 0; i < spellings.size(); i++) {
       Spelling& s = spellings[i];
-      assert(s.prefixes.empty() && !s.beside.any());
+      assert(s.prefixes.empty() && s.wholeDocFreq.empty() && !s.beside.any());
       s.term = text(s.term);
       s.second = text(s.second);
       s.middle = text(s.middle);
@@ -2078,6 +2080,21 @@ public:
     auto guard = scratch.rewindScopeGuard();
     const Word& first = *words.front();
     Edge edge{.first = first.first, .places = first.places};
+    if (first.strict) {
+      if (earlier) return *earlier;
+      std::vector<Spelling> exact;
+      exact.reserve(words.size());
+      for (size_t i = 0; i < words.size(); ++i) {
+        const auto& word = *words[i];
+        assert(word.strict);
+        bool completes = word.unfinished && !completionLimited;
+        auto spelling = completes ? beginnings.at({word.group, word.form}).spelling : literal[i];
+        spelling.atCaret = completes;
+        add(exact, spelling);
+      }
+      edge.spellings = pool.copy_span(std::span(exact));
+      return edge;
+    }
     const bool point = overPoint(first);
     auto counts = present.subspan((size_t)edge.first, (size_t)edge.places);
     auto fits = [&](int64_t threshold) {
@@ -2157,6 +2174,12 @@ public:
         Spelling written = completes ? beginnings.at({word.group, word.form}).spelling : literal[i];
         written.from = writtenReading;
         written.spacing = word.kind == Kind::JOIN;
+        if (completes && std::ranges::any_of(typed.fields, [&](const auto& field) {
+              return field.group == word.group && field.adaptivePrefixLength;
+            })) {
+          // The literal comes from indexed counts, like the estimate for the prefix.
+          written.wholeDocFreq = pool.copy_span(literal[i].docFreq);
+        }
         add(spellings, written);
       }
       bool begun = allowBegun && word.unfinished;
@@ -2285,7 +2308,7 @@ public:
     auto append = [&](const Word& word) {
       key.appendInt32(word.group);
       key.appendByte((uint8_t)word.kind);
-      key.appendBool(word.noEdit);
+      key.appendByte((word.noEdit ? 1 : 0) | (word.strict ? 2 : 0));
       key.appendString(word.form);
     };
     key.appendSize(words.size());
@@ -2411,7 +2434,7 @@ public:
           }
         }
         if (earlier) edges.back().initials = before->initials;
-        else if (allowed != Reading::TYPED) {
+        else if (allowed != Reading::TYPED && !one.strict) {
           edges.back().initials = initials(std::span(same), edges.back().spellings, [&](int64_t threshold) {
             return atMost(present[(size_t)one.first][overPoint(one)], threshold);
           });

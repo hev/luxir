@@ -3,20 +3,28 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <latch>
+#include <numeric>
 #include <thread>
 
+#include "luxir/query/ClosenessSource.h"
 #include "luxir/query/MatchNoDocsQuery.h"
 #include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/PrefixQuery.h"
+#include "luxir/query/QueryBuilder.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/search/SearchOverrides.h"
+#include "luxir/search/WordRows.h"
+#include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
+#include "test/TestReadScope.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -116,7 +124,8 @@ TEST_F(PrefixPairTest, ranges) {
             auto wanted = within;
             if (domain) std::erase_if(wanted, [&](int32_t doc) { return !domain->get(doc); });
             found.clear();
-            PrefixPair::read(segment, *field.segInfos.at(segment), "left", "ri", ranges, size, domain.get())
+            PrefixPair::read(segment, *field.segInfos.at(segment), "left", "ri", ranges, size,
+                             context.planningContext().memoryTracker, domain.get())
                 ->forEach([&](int32_t doc) { found.push_back(doc); });
             EXPECT_EQ(wanted, found) << "round " << round << ", ranges " << ranges.size() << ", positions " << positions
                                      << ", ends " << ends << ", domain " << &domain - domains.data();
@@ -178,6 +187,340 @@ TEST_F(PrefixPairTest, quotesReadAhead) {
   }
 }
 
+TEST_F(PrefixPairTest, checkGivenDocuments) {
+  CollectionHelper collection("quote_check");
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef schema;
+  std::string error;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{
+      "body":{"type":"text","multi":"array","stored":true,"endpos":true,
+              "analyzer":{"tokenizer":"whitespace","filters":[{"name":"stop","params":{"words":["of"]}}]}},
+      "bare":{"type":"text","multi":"array","stored":false,
+              "analyzer":{"tokenizer":"whitespace","filters":[{"name":"stop","params":{"words":["of"]}}]}}
+  }})", arena, &error)) << error;
+  collection.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  auto writer = collection.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  for (int seg = 0; seg < 3; ++seg) {
+    std::vector<Doc> docs;
+    auto add = [&](std::vector<std::string> values) {
+      auto doc = flatdoc("id", std::to_string(seg * 500 + docs.size()));
+      doc.push_back({"body", values});
+      doc.push_back({"bare", std::move(values)});
+      docs.push_back(std::move(doc));
+    };
+    add({"a a s", "a b a sea"});
+    add({"a of a sea", "b of a a sea"});
+    add({"a a", "sea"});
+    add({"a of sun", "a a b sea"});
+    add({"a", "sea"});
+    add({"a b a", "other"});
+    constexpr std::string_view words[] = {"a", "b", "a", "of", "s", "sea", "seed", "sun", "other"};
+    for (int i = 0; i < 280; ++i) {
+      std::vector<std::string> values;
+      for (size_t n = 1 + rng() % 3; n > 0; --n) {
+        std::string value;
+        for (size_t k = rng() % 11; k > 0; --k) {
+          value.append(words[rng() % std::size(words)]);
+          value += ' ';
+        }
+        values.push_back(std::move(value));
+      }
+      add(std::move(values));
+    }
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  auto& cache = luxirNode->getWordRows();
+  auto restore = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  cache.setMaxBytes(8 << 20);
+  auto* tables = reader->wordRows();
+  ASSERT_NE(nullptr, tables);
+  tables->prime(reader->path(), "body");
+  tables->opened(*reader);
+  cache.waitIdle();
+
+  using Route = ClosenessSource::Route;
+  SearchOverridesGuard guard(ClosenessSource::routeForTests, PrefixPair::mostPositions);
+  TestReadScope reads;
+  std::array<int64_t, 2> assisted{};
+  std::string acrossValues = "a ";
+  for (int i = 0; i < TextPosition::GAP; ++i) acrossValues += "of ";
+  acrossValues += "s";
+  constexpr std::string_view noChain = "a of of of of of of of of of of a s";
+  const std::string_view quotes[] = {"a s", "a se", "a sea", "a of s", "a a s", "a a se", "a of a sea",
+      "a b a s", "a a b se", "b of a a sea", "a z", "missing s", noChain, acrossValues};
+  for (auto field : {"body", "bare"}) {
+    const bool stored = field == std::string_view("body");
+    if (!stored) cache.setMaxBytes(0);
+    for (auto text : quotes) {
+      SCOPED_TRACE(std::format("{}: {}", field, text));
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      CoerceContext coerce;
+      QueryBuilder builder(pool, *reader->schema(), coerce);
+      auto* quote = dynamic_cast<PhrasePrefixQuery*>(builder.createOpenPhrasePrefix(field, text));
+      ASSERT_NE(nullptr, quote);
+      auto* weight = quote->createWeight(context, 0);
+      for (auto& segment : reader->segments()) {
+        PrefixPair::mostPositions = 1 << 18;
+        auto* record = segment.postingsReader().fieldInfo(field);
+        ASSERT_NE(nullptr, record);
+        std::vector<int32_t> matches;
+        if (auto* scorer = weight->createScorer(pool, segment)) {
+          for (int32_t doc = scorer->next(); doc != END; doc = scorer->next()) matches.push_back(doc);
+        }
+        if (text == "a s" || text == acrossValues) { ASSERT_FALSE(matches.empty()); }
+        std::vector<int32_t> dense, sparse;
+        for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
+          dense.push_back(doc);
+          if (doc < 6 || rng() % 12 == 0) sparse.push_back(doc);
+        }
+        for (const auto* candidates : {&dense, &sparse}) {
+          std::vector<int32_t> want;
+          std::ranges::set_intersection(matches, *candidates, std::back_inserter(want));
+          for (auto route : {Route::AUTO, Route::CURSORS, Route::WINDOWS, Route::ROWS, Route::TEXT, Route::MIXED}) {
+            if (!stored && route != Route::AUTO) continue;
+            SCOPED_TRACE(std::format("segment {}, candidates {}, route {}", segment.ord, candidates->size(), (int)route));
+            ClosenessSource::routeForTests = route;
+            PrefixPair::mostPositions = stored ? 1 << 18 : 7;
+            RequestMemTracker memory(0);
+            WordRowsSearch rows;
+            SkipStatsScope stats;
+            std::vector<int32_t> found;
+            PrefixPair::checkQuote(*reader, segment, *record, quote->getTerms(), quote->getPositions(),
+                                   quote->getPrefix(), *candidates, rows, memory,
+                                   [&](int32_t doc) { found.push_back(doc); });
+            EXPECT_EQ(want, found);
+            EXPECT_EQ(0u, memory.bytes());
+            if (route == Route::ROWS) assisted[0] += SkipStats::quoteCheckRowDocs;
+            if (route == Route::TEXT) assisted[1] += SkipStats::quoteCheckTextDocs;
+            if (text == noChain) {
+              EXPECT_EQ(0, SkipStats::quoteListsRead + SkipStats::proximityTextListsRead);
+              EXPECT_EQ(0, SkipStats::quoteCheckRowDocs + SkipStats::quoteCheckTextDocs + SkipStats::quoteCheckPostingDocs);
+            }
+            if (!stored && text == "a s") {
+              EXPECT_GT(SkipStats::quoteListsRead, 0);
+              EXPECT_GT(memory.peak(), 0u);
+            }
+          }
+        }
+        if (!stored && text == "a s") {
+          RequestMemTracker limited(1);
+          WordRowsSearch rows;
+          EXPECT_THROW(PrefixPair::checkQuote(*reader, segment, *record, quote->getTerms(), quote->getPositions(),
+                                             quote->getPrefix(), dense, rows, limited, [](int32_t) {}),
+                       ResourceExhaustedError);
+          EXPECT_EQ(0u, limited.bytes());
+        }
+      }
+    }
+  }
+  EXPECT_GT(assisted[0], 0);
+  if (!cachedStorage()) { EXPECT_GT(assisted[1], 0); }
+}
+
+TEST_F(PrefixPairTest, boundsPositionsAndReplays) {
+  constexpr size_t LARGE_DOC = 145;
+  std::string many;
+  for (size_t i = 0; i < LARGE_DOC; i++) many += "left ribig ";
+  std::vector<Doc> docs(64);
+  for (size_t i = 0; i < docs.size(); i++) {
+    docs[i] = flatdoc("id", std::to_string(i), "body_w", i == 17 ? many : i % 2 ? "left right left right" : "left other");
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  std::array terms{std::string_view("left")};
+  std::array<int32_t, 2> positions{0, 1};
+  MatchNoDocsQuery none;
+  PhrasePrefixQuery quote("body_w", terms, positions, "ri", 0, 0, {}, {}, &none);
+  auto* weight = quote.createWeight(context, Query::NEED_SCORES);
+  SearchOverridesGuard guard(PrefixPair::mostPositions);
+  auto read = [&](size_t most) {
+    PrefixPair::mostPositions = most;
+    MemPool scratch;
+    auto* scorer = weight->createScorer(scratch, segment);
+    std::vector<std::pair<int32_t, float>> found;
+    for (int32_t doc = scorer->next(); doc != END; doc = scorer->next()) found.emplace_back(doc, scorer->score());
+    return found;
+  };
+  SkipStatsScope stats;
+  const auto expected = read(1024);
+  EXPECT_EQ(32u, expected.size());
+  EXPECT_GT(SkipStats::pairPositionsHeld, LARGE_DOC);
+  SkipStats::pairPositionsHeld = 0;
+  // More than one full batch of ordinary candidates on each side of the large document.
+  EXPECT_EQ(expected, read(7));
+  EXPECT_EQ(LARGE_DOC, SkipStats::pairPositionsHeld);
+
+  std::array upper{segment.maxDoc()};
+  std::array<CountedSplit::Segment, 1> pairs;
+  PrefixPair::Split split(context, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, pairs});
+  auto* windows = split.open(pool, segment, {});
+  ASSERT_NE(nullptr, windows);
+  for (int i : {0, 1}) {
+    std::vector<int32_t> found;
+    windows->read(0, segment.maxDoc(), std::identity{}, [&](int32_t doc) { found.push_back(doc); });
+    EXPECT_TRUE(std::ranges::equal(expected, found, {}, [](const auto& hit) { return hit.first; })) << i;
+  }
+  EXPECT_EQ(LARGE_DOC, SkipStats::pairPositionsHeld);
+}
+
+TEST_F(PrefixPairTest, openQuoteMemoryBreaker) {
+  std::string text = "left ";
+  for (int i = 0; i < 256; i++) text += "right" + std::to_string(i) + " ";
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", text), UpdateMessage::COMMIT).success);
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes);
+  int rejected = 0;
+  bool found = false;
+  for (size_t limit = 1024; !found; limit += limit / 4) {
+    forcedRequestMemoryMaxBytes = limit;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":{"instant_query":{"q":"\"left ri","fields":["body_w"]}},"limit":0,"count_limit":-1})",
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    if (req->ok()) {
+      EXPECT_EQ(1, req->docList()->found);
+      found = true;
+    } else {
+      ASSERT_EQ("request_memory_exceeded", req->errorCode());
+      EXPECT_NE(std::string_view(req->errorMsg()).find("'open quote' rejected body_w"), std::string_view::npos);
+      rejected++;
+    }
+    EXPECT_EQ(0u, req->memoryTracker.bytes());
+  }
+  EXPECT_GT(rejected, 2);
+}
+
+// Who has no memory for the set of all documents goes on window by window.
+TEST_F(PrefixPairTest, splitsWithLittleMemory) {
+  constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS, DOCS = WINDOW * 16;
+  std::vector<Doc> docs(DOCS);
+  std::vector<int32_t> having;
+  for (int32_t i = 0; i < DOCS; i++) {
+    docs[(size_t)i] = flatdoc("id", std::to_string(i), "body_w", i % 3 ? "left right" + std::to_string(i % 8) : "left other");
+    if (i % 3) having.push_back(i);
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  SearchOverridesGuard guard(PrefixPair::docsForTests);
+  int refused = 0;
+  bool made = false;
+  for (size_t limit = 1024; !made; limit *= 2) {
+    RequestMemTracker memory(limit);
+    {
+      MemPool pool;
+      google::protobuf::Arena arena;
+      Query::PlanningContext planning(pool, *reader, {}, nullptr, {}, nullptr, &memory);
+      auto& context = *Query::Context::create(&arena, planning);
+      std::array upper{segment.maxDoc()};
+      std::array<CountedSplit::Segment, 1> pairs;
+      PrefixPair::Split split(context, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, pairs});
+      auto* pair = split.open(pool, segment, {});
+      std::vector<int32_t> found;
+      auto read = [&](int32_t from, int32_t to) {
+        pair->read(from, to, std::identity{}, [&](int32_t doc) { found.push_back(doc); });
+      };
+      try {
+        read(0, WINDOW);
+        PrefixPair::docsForTests = PrefixPair::Docs::WHOLE;
+        if (auto* set = pair->settle(0)) {
+          made = true;
+          EXPECT_EQ((int64_t)having.size(), set->card());
+        } else {
+          refused++;
+          // The last range can be asked for again.
+          found.clear();
+          for (int32_t from = 0; from < DOCS; from += WINDOW) read(from, from + WINDOW);
+          EXPECT_EQ(having, found);
+        }
+      } catch (const ResourceExhaustedError& e) {
+        EXPECT_EQ("request_memory_exceeded", e.code);
+        EXPECT_EQ(0, refused);
+      }
+    }
+    EXPECT_EQ(0u, memory.bytes());
+  }
+  EXPECT_GT(refused, 0);
+}
+
+// Counting beside ranking does not retain another quote's lists.
+TEST_F(PrefixPairTest, countAndRankingHoldOneQuote) {
+  constexpr int32_t DOCS = DocsEnumMeta::L1_DOCS * 2;
+  std::vector<Doc> docs(DOCS);
+  for (int32_t i = 0; i < DOCS; i++) {
+    docs[(size_t)i] = flatdoc("id", std::to_string(i), "body_w", "other left right" + std::to_string(i % 2048));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  TopDocsReq::disableOpenQuoteTryForTests = true;  // the words alone hold no quote
+  auto peak = [&](int countLimit) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"other \"left ri","fields":["body_w"]}}}},"count_limit":{}}})",
+                                  countLimit), req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (countLimit < 0) { EXPECT_EQ(DOCS, req->docList()->found); }
+    return req->memoryTracker.peak();
+  };
+  auto ranking = peak(0);
+  EXPECT_GT(ranking, 0u);
+  for (int countLimit : {-1, 100, 2 * DOCS}) EXPECT_LT(peak(countLimit), ranking * 3 / 2) << countLimit;
+}
+
+TEST_F(PrefixPairTest, confirmedPageCountsAndFacetsReadTheQuoteOnce) {
+  constexpr int32_t DOCS = DocsEnumMeta::L1_DOCS * 2;
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < DOCS; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+                           std::format("{} right{}", i % 2 ? "left" : "other", (i / 2) % 16),
+                           "kind_s", i % 4 < 2 ? "a" : "b"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  helper.getIndexWriter()->snapshots.readers.testSetFilterCache(
+      std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+  auto read = [&](int limit, bool count, bool filter) {
+    SkipStatsScope stats;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"\"left ri","fields":["body_w"],
+        "relax":false,"proximity":false}}}},"limit":{}{},{}}})", limit,
+        filter ? R"(,"filter":["kind_s:a"])" : "",
+        count ? R"("count_limit":-1,"ops":{"kinds":{"field_facet":{"field":"kind_s"}}})" : R"("count_limit":0)"),
+        req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    EXPECT_OK(req);
+    if (req->ok()) {
+      EXPECT_EQ(limit, req->docList()->row_count);
+      if (count) {
+        auto found = filter ? DOCS / 4 : DOCS / 2;
+        EXPECT_EQ(found, req->docList()->found);
+        const auto& counts = req->docList()->ops.at("kinds")->facetResult()->counts;
+        EXPECT_EQ(found, std::accumulate(counts.begin(), counts.end(), int64_t{0}));
+      }
+    }
+    return std::pair{SkipStats::quoteListsRead, SkipStats::quoteCheckLiteralLists};
+  };
+  SearchOverridesGuard restore(disableTopDocsFilterFold);
+  for (bool unfolded : {false, true}) {
+    disableTopDocsFilterFold = unfolded;
+    for (bool filter : {false, true}) {
+      if (unfolded && !filter) continue;
+      SCOPED_TRACE(std::format("filter {}, unfolded {}", filter, unfolded));
+      auto [count, noCheck] = read(0, true, filter);
+      auto [check, literals] = read(10, false, filter);
+      ASSERT_GT(count, 0);
+      EXPECT_EQ(0, noCheck);
+      ASSERT_GT(literals, 0);
+      EXPECT_EQ((std::pair{count + check, literals}), read(10, true, filter));
+    }
+  }
+}
+
 // Every window has all words that can end the open quote. The texts are equally long and have i % 4 pairs.
 TEST_F(PrefixPairTest, quotesOverManyWindows) {
   constexpr int32_t WINDOWS = 12, WORDS = 8;
@@ -214,23 +557,34 @@ TEST_F(PrefixPairTest, quotesOverManyWindows) {
     return SkipStats::quoteListsRead;
   };
   EXPECT_LT(listsRead(PrefixPair::mostPositions), WORDS * WINDOWS / 2);
-  EXPECT_EQ(WORDS * WINDOWS, listsRead(1));  // each span is one window
+  // The positions of one window, two and a half for each document: each span is one window.
+  EXPECT_EQ(WORDS * WINDOWS, listsRead((size_t)DocsEnumMeta::L1_DOCS * 5 / 2));
 
-  auto run = [&](std::string_view more) {
+  auto run = [&](std::string_view more, bool quoted = true) {
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"\"left r","fields":["body_w"]}}}},"fields":["id"],{}}})", more),
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}left r","fields":["body_w"],
+        "typos":false,"spacing":false,"relax":false}}}},"fields":["id"],{}}})", quoted ? R"(\")" : "", more),
                       req->rawRequest(), req->mr);
     req->collection("main").execute(false);
     return req;
   };
   auto ids = [](auto& req) {
     std::vector<int> result;
-    for (auto id : std::get<api::ColStr>(req->docList()->columns.at("id").kind).v) result.push_back(std::stoi(std::string(id)));
+    for (const auto* batch : req->responses) {
+      const auto* op = batch->proto.ops.find("q");
+      const auto* list = op ? (**op).docList() : nullptr;
+      if (!list || !list->columns.contains("id")) continue;
+      for (auto id : std::get<api::ColStr>(list->columns.at("id").kind).v) result.push_back(std::stoi(std::string(id)));
+    }
     return result;
   };
   auto page = [](const std::vector<int>& all, int from) { return std::vector<int>(all.begin() + from, all.begin() + from + 20); };
-  auto best = having, byNumber = having;
-  std::ranges::stable_sort(best, std::greater{}, [](int i) { return i % 4; });
+  auto strict = run(R"("limit":-1,"count_limit":0)", false);
+  ASSERT_OK(strict);
+  auto best = ids(strict);
+  std::erase_if(best, [](int i) { return i % 4 == 0; });
+  ASSERT_EQ(having.size(), best.size());
+  auto byNumber = having;
   std::ranges::sort(byNumber, {}, [](int i) { return (int64_t)i * 7919 % 100003; });
   for (int from : {0, 20, 9000}) {
     auto req = run(std::format(R"("offset":{},"limit":20,"count_limit":0)", from));
@@ -260,7 +614,7 @@ TEST_F(PrefixPairTest, windowsAndSets) {
   for (int round = 0; round < 6; round++) {
     index(1 + rng() % 2);
     if (HasFatalFailure()) return;
-    for (auto docs : {Docs::WINDOWS, Docs::WHOLE, Docs::DOMAIN}) {
+    for (auto docs : {Docs::WINDOWS, Docs::WHOLE, Docs::IN_DOMAIN}) {
       PrefixPair::docsForTests = docs;
       for (auto& segment : reader->segments()) {
         SCOPED_TRACE(std::format("round {}, documents {}, segment {}", round, (int)docs, segment.ord));

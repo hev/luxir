@@ -145,6 +145,27 @@ one. `reference` is a value that counts as popular. A document with that value g
 three times the score of one with none, and the effect grows slowly above it.
 `strength` changes how much it matters.
 
+A short title counts for more than a long one, also while its first word is still
+being typed: `har` finds *Harvey* before *Harry Potter and the Philosopher's Stone*.
+If you use `popularity` and would rather have well-known titles first there, write the
+title in `fields` as
+
+```json
+{"field": "title_name", "prefix": {"length_weight": "adaptive"}}
+```
+
+The more rarely the typed letters are a word on their own, the less the title's length
+then counts, and popularity decides more. Well-known titles come up after fewer letters,
+less known short ones after more. A number instead of `"adaptive"` says how much the
+length counts for a word that is still being typed in that field: `0` not at all, `1` as
+for a finished word. The default is `0.5`. This is the length normalization of BM25:
+the number is multiplied with its `b`.
+
+If you give other fields about the same weight as the title, set `length_weight` there
+too. Otherwise short values in those fields, such as names of authors, keep the
+advantage that the titles have given up: `pri` then finds books by *Primo Levi* before
+*Pride and Prejudice*.
+
 **Add recency** if newer documents should come a little higher and you have a date,
 such as a release date:
 
@@ -486,6 +507,7 @@ can contain names or other private things.
 | Matches in several fields count together | `"tie": 0.3` |
 | Give a whole word at the caret no extra credit | `"factors": {"whole_word": 1}` |
 | Where the words stand does not matter | `"proximity": false` |
+| Only hits that have every typed word earn proximity credit | `"proximity": {"missing": false}` |
 | Last names count as much as first names | `"proximity": {"start": 0}` |
 | Any one of the words is enough | `"operator": "or"` |
 

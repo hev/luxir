@@ -982,11 +982,11 @@ field, including fields that offer no corrections.
 Most analyzers make no word of a `&` that stands alone, so *Procter & Gamble* is indexed
 as two words side by side. `procter and gamble` finds it all the same: with
 `"optional_between": ["and"]`, the default of `instant_query`, a typed `and` is also met
-where the word before it stands directly in front of the word behind it, in one field that
-indexes positions. No word is missing, and the two count as standing together. If all words
-are asked for, the score is 4 percent lower for each word that is only met like this. So a
-title with the word normally comes before one without it if they are equal otherwise, and
-`popularity` can turn it round.
+where both neighbors match side by side in that order, in one field that indexes positions.
+No word is missing, and the two count as standing together. If all words are asked for, the
+score is 4 percent lower for each word that is only met like this. So a title with the word
+normally comes before one without it if they are equal otherwise, and `popularity` can turn
+it round.
 
 - The neighbors can have other letters and marks where the query allows it: `proctor and
   gamble`. Neighbors that would have to be split or joined do not count: `bladerunner and
@@ -1010,14 +1010,25 @@ has both words, but no closer than any other text with a word between them.
 
 ### Words close together
 
-`proximity` gives extra credit when a hit has all the words in a run and they
-occur close together in one field and one value. For example, `star wars` can
+`proximity` gives extra credit when the words a hit matches in a run occur
+close together in one field and one value. For example, `star wars` can
 rank a title with those words together ahead of one with the same words far
 apart. It never changes which documents are found. Quotes and alternatives
 separated by `|` are separate clauses. In a simple query without typos, the
 bonus uses words as typed after analysis.
 An exact join across a space or an exact split counts as one piece for proximity,
 including the start and whole-value bonuses.
+
+When a list allows [missing words](#few-results), proximity can also reward the
+words a hit has. For example, `blade runner movie` can reward *Blade Runner*
+as a whole title, and `toy r us` can reward *Toy Us* as a whole title. The
+remaining words close up across each missing word. At least two words must
+remain after analysis. A final beginning that is one letter after analysis can
+contribute to the bonus when two other words remain. And a field gives such a hit
+a bonus only if one of the words the hit has there is in no more than 10,000
+documents of the field, or one in 20 of a larger collection. So on a large
+collection, a hit for `the madwoman of` that lacks *madwoman* earns nothing for
+having *the* and *of* close together.
 
 It is on in `instant_query` and off in `simple_query`. Set `true` or `false`, or
 options in an object:
@@ -1028,6 +1039,8 @@ options in an object:
   the whole value. Each defaults to 0.25 where the field has value ends.
   Use `"start": 0` for person names if the start of the value should get no
   extra credit. The whole-value bonus can still apply.
+- `missing` defaults to `true`. With `"proximity": {"missing": false}`, only
+  hits that have every typed word earn proximity credit.
 - In a `fields` entry, use `"proximity": false` to give that field no bonus.
   A field object can override `start` and `whole`, set `factor` to change how
   much the field counts, or set `completions` to control credit for a begun word.
@@ -1080,6 +1093,7 @@ group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
 | `qualifiers`, `analyzer` | As in `simple_query`. The weights of a qualifier's `fields` follow the rule for `fields` here. |
 | `operator` | `and` (default) or `or`. |
 | `prefix` | `true` by default. With `false` every word is finished. A field entry such as `{"field":"sku_t","prefix":false}` makes the word at the caret finished in that field. If several entries name the same field, an explicit `false` wins. On the query, `{"typos": true}` allows both whole-word and beginning corrections at the caret, `{"typos": "whole"}` only allows whole-word corrections, and `{"typos": false}` keeps the letters as typed in every field. |
+| Field `prefix.length_weight` | TEXT fields only. A number from `0` to `1` scales BM25 `b` for every completion. `0` ignores length, `0.5` gives it half its usual weight, and `1` gives it the same weight as for a finished word. `"adaptive"` needs `popularity`. While the input is one unfinished word, such as `har`, it uses the number of documents that have the typed letters as a word, divided by the estimated number that have a word beginning with them, but at most `0.5`. For anything else it uses `0.5`: several words, `year:1999 har`, an open quote, and input that the field's analyzer splits, such as `spider-m`. Conflicting entries for the same field are an error. |
 | `caret` | An offset in Unicode code points from the start of `q`. Unset or past the end uses the end. Negative offsets are an error. With `prefix:false` the caret has no effect. |
 | `typos` | Letter corrections. `true` (default), `false`, or [length and protection settings](#typos). |
 | `spacing` | Splits, joins and changes to marks. `true` by default. Accepts a boolean on the query or in a field entry. |
@@ -1125,13 +1139,25 @@ Typing a space finishes the word, which can change what is found.
 At the caret, whatever stands for the whole word gets a tenth extra, or what
 [`factors.whole_word`](#score-factors) says: the word itself,
 a corrected word, `Don't` for `dont`, `wifi` for `wi fi`, or a finished split. For
-completions, the exact word among them included, the length of the field has half its
-usual effect on the score. Neither holds in an open quote of two or more words.
+completions, including the exact word, `prefix.length_weight` controls how much
+field length counts. The default is `0.5`, half its usual effect.
 
 If a quote is still open and the caret is at the end of its last word,
-the phrase completes that word. `"blade run` finds `blade runner` with the
-words in order and adjacent. `"blade ` is the phrase of the finished words
-typed so far. A closed quote always matches as a regular phrase.
+the phrase completes that word. `"blade run` requires the adjacent words
+in order in one field and ranks the matches as `blade run` with both words
+required exactly as typed, including exact completions of `run`. The other
+words in the search keep their usual correction and relaxation settings.
+Any searched field can contribute to the score, even when another field
+holds the phrase. If a field lacks positions, its analysis cannot provide
+the typed places, or the server limits multi-term expansions, the quote uses
+phrase scores.
+
+Facets beside the hits of an open quote can also count documents that have the
+quoted words but not the phrase. With `count_limit: -1` the list and its facets
+count the phrase alone.
+
+`"blade ` is the phrase of the finished words typed so far. A closed quote
+always matches as a regular phrase.
 `U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` can
 also open or close a phrase in any combination with each other or `"`.
 
@@ -1221,7 +1247,10 @@ a million documents were read for that. Those of the words behind keep their pri
 The thresholds count results before facet selections and any list filters a
 facet excludes from its counts. If those selections and filters leave the list
 empty, it goes on for each threshold that is not 0. Documents that lack a word
-rank by score behind the last of the first results. When returned,
+rank by score behind the last of the first results. Their score adds any
+[proximity bonus](#words-close-together) for the words left, discounted by
+the reading that matches them, then applies the missing-word factor to the
+sum. When returned,
 `found_complete` counts the results that have all the words.
 
 A list with a `sort` compares [missing words and changed letters](searching.md#match-keys)

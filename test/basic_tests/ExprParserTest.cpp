@@ -695,7 +695,7 @@ TEST_F(ExprParserTest, instantQuery) {
   bindVar("input", typed);
   const auto& query = std::get<api::InstantQuery>(parse(
       "instant_query($input, fields=[title^2, {field: body, spacing: true}], qualifiers=[title], "
-      "typos=[4,8], spacing=false, optional_between=[and], tie=0.1, "
+      "typos=[4,8], spacing=false, optional_between=[and], tie=0.1, proximity={missing: false}, "
       "popularity={field: count, reference: 100}, recency={field: released_dt, half_life: 365d})")->kind);
   EXPECT_EQ("dune (mess", query.q);
   EXPECT_EQ(2u, query.fields.size());
@@ -704,6 +704,8 @@ TEST_F(ExprParserTest, instantQuery) {
   EXPECT_EQ(2.0f, query.fields[0].weight);
   EXPECT_FALSE(query.fields[1].weight);
   EXPECT_EQ(false, query.spacing);
+  ASSERT_TRUE(query.proximity);
+  EXPECT_EQ(false, query.proximity->missing);
   EXPECT_EQ("and", query.optional_between->v.front());
   EXPECT_EQ(true, query.fields[1].spacing);
   EXPECT_TRUE(query.qualifiers.contains("title"));
@@ -724,6 +726,12 @@ TEST_F(ExprParserTest, instantQuery) {
       parse("instant_query(x, fields=[title], prefix={typos: whole})")->kind).prefix;
   ASSERT_TRUE(prefix);
   EXPECT_EQ(api::InstantPrefix::CaretTypos::WHOLE, prefix->typos);
+  auto lengthWeight = [&](std::string_view value) {
+    auto text = fmt::format("instant_query(x, fields=[{{field: title, prefix: {{length_weight: {}}}}}])", value);
+    return std::get<api::InstantQuery>(parse(text)->kind).fields.front().prefix->length_weight->kind;
+  };
+  EXPECT_EQ(true, std::get<bool>(lengthWeight("adaptive")));
+  EXPECT_EQ(0.3, std::get<double>(lengthWeight("0.3")));
   const auto& listed = std::get<api::InstantQuery>(parse("instant_query(x, fields=[title], "
       "recency=[{field: released_dt, half_life: 365d}, {field: released_dt, half_life: 7d, strength: 1}])")->kind);
   ASSERT_EQ(2u, listed.recency.size());

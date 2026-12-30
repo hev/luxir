@@ -11,6 +11,7 @@
 #include <random>
 #include <set>
 
+#include "luxir/codec/NumColumnFormat.h"
 #include "luxir/index/NormsWriter.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ClosenessSource.h"
@@ -21,6 +22,7 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/WordRows.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/JsonRequest.h"
@@ -29,10 +31,29 @@
 #include "test/LuxirTest.h"
 #include "test/SchemaBuilder.h"
 #include "test/TaskSpawnCounter.h"
+#include "test/TestReadScope.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
+
+namespace {
+
+void expectSameList(const api::DocList& want, const api::DocList& got, std::string_view facetName);
+
+std::string_view openQuoteDetail(const LocalReq& req) {
+  const auto& profile = req.responses.back()->proto.profile;
+  if (!profile) return {};
+  for (const auto& op : profile->ops) {
+    if (op.name != "q") continue;
+    for (const auto& piece : op.pieces) {
+      if (piece.kind == "open_quote" && !piece.details.empty()) return piece.details.front();
+    }
+  }
+  return {};
+}
+
+} // namespace
 
 class InstantQueryTest : public LuxirTest {
 protected:
@@ -86,6 +107,19 @@ protected:
       for (size_t i = 0; i < ids.size(); ++i) out.emplace(ids[i], values[i]);
     }
     return out;
+  }
+
+  static std::vector<std::pair<std::string, uint32_t>> ranked(const LocalReq& req) {
+    std::vector<std::pair<std::string, uint32_t>> hits;
+    for (const auto* response : req.responses) {
+      const auto* op = response->proto.ops.find("q");
+      const auto* list = op ? (**op).docList() : nullptr;
+      if (!list || list->row_count == 0) continue;
+      auto ids = std::get<api::ColStr>(list->columns.at("id").kind).v;
+      auto scores = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
+      for (size_t i = 0; i < ids.size(); ++i) hits.emplace_back(ids[i], std::bit_cast<uint32_t>(scores[i]));
+    }
+    return hits;
   }
 
   std::string ids(std::string_view q, std::string_view settings = "") {
@@ -717,6 +751,119 @@ TEST_F(InstantQueryTest, alwaysWaitsForNoCount) {
   EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
     return note.ends_with(": step 0 of the query; the next one runs for fewer than 5 documents (typos_below), always (missing_below)");
   }));
+}
+
+TEST_F(InstantQueryTest, proximityRanksHitsThatLackWords) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_name", "blade runner"),
+                             flatdoc("id", "2", "title_name", "blade quite far from runner"),
+                             flatdoc("id", "3", "title_name", "blade runner movie"),
+                             flatdoc("id", "4", "title_name", "toy us"),
+                             flatdoc("id", "5", "title_name", "toy quite far from us"),
+                             flatdoc("id", "6", "title_name", "evan"),
+                             flatdoc("id", "7", "title_name", "evan mcgregor"),
+                             flatdoc("id", "8", "title_name", "blade theatre")}, UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view q, std::string_view proximity, std::string_view drop = "any") {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_name"],"typos":false,
+        "spacing":false,"proximity":{},"relax":{{"missing_below":"always","drop":"{}"}}}}}})", proximity, drop), q, true));
+  };
+  constexpr auto enabled = "true";
+  constexpr auto disabled = R"({"missing":false})";
+  auto on = search("blade runner movie ", enabled);
+  auto off = search("blade runner movie ", disabled);
+  ASSERT_EQ(on.size(), off.size());
+  EXPECT_GT(on.at("1"), on.at("2"));
+  EXPECT_GT(on.at("1"), off.at("1"));
+  EXPECT_EQ(on.at("3"), off.at("3"));
+  EXPECT_EQ(off.at("1"), search("blade runner movie ", "false").at("1"));
+  EXPECT_EQ(on.at("1"), 0.1f * search("blade runner ", enabled).at("1"));
+  EXPECT_EQ(on.at("1"), search("blade runner movie ", enabled, "last").at("1"));
+  EXPECT_FALSE(search("blade runner movie ", enabled, "first").contains("1"));
+  EXPECT_EQ(on.at("1"), search("movie blade runner ", enabled, "first").at("1"));
+  auto toys = search("toy r us ", enabled);
+  EXPECT_GT(toys.at("4"), toys.at("5"));
+  EXPECT_EQ(toys.at("4"), 0.1f * search("toy us ", enabled).at("4"));
+  EXPECT_EQ(search("evan mcgregor ", enabled), search("evan mcgregor ", disabled));
+  EXPECT_EQ(search("blade movie t", enabled).at("8"), search("blade movie t", disabled).at("8"));
+  EXPECT_GT(search("blade runner t", enabled).at("1"), search("blade runner t", disabled).at("1"));
+}
+
+TEST_F(InstantQueryTest, shortenedProximityShares) {
+  helper.clear();
+  SchemaBuilder schema;
+  std::string error;
+  constexpr auto stopped = R"({"type":"text","endpos":true,"analyzer":{"tokenizer":"unicode_word",
+      "filters":[{"name":"stop","params":{"words":["the"]}}]}})";
+  ASSERT_TRUE(api::read_json(schema.field("title_stop"), stopped, schema.mr(), &error)) << error;
+  ASSERT_TRUE(api::read_json(schema.field("title_wide"), R"({"type":"text","endpos":true,
+      "analyzer":{"tokenizer":"whitespace"}})", schema.mr(), &error)) << error;
+  ASSERT_TRUE(api::read_json(schema.field("body_keep"), R"({"type":"text","analyzer":{"tokenizer":"unicode_word"}})",
+                             schema.mr(), &error)) << error;
+  ASSERT_TRUE(api::read_json(schema.field("title_unicode"), R"({"type":"text","endpos":true,
+      "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]}})", schema.mr(), &error)) << error;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "pair", "title_stop", "blade runner", "title_wide", "blade runner"),
+      flatdoc("id", "leading_stop", "title_stop", "the blade runner"),
+      flatdoc("id", "middle_stop", "title_stop", "blade the runner"),
+      flatdoc("id", "vocabulary", "body_keep", "the wi fi"),
+      flatdoc("id", "begun", "title_wide", "blade theatre"),
+      flatdoc("id", "no_beginning", "title_wide", "blade movie"),
+      flatdoc("id", "joined", "title_wide", "bladerunner"),
+      flatdoc("id", "wide", "title_wide", "blade wi-fi runner"),
+      flatdoc("id", "initials_start", "title_unicode", "NYSE Chicago"),
+      flatdoc("id", "initials_whole", "title_unicode", "NYSE"),
+      flatdoc("id", "dotted", "title_unicode", "Love.com")
+  }, UpdateMessage::COMMIT).success);
+
+  SearchOverridesGuard guard(TypoQuery::checkDropsForTests);
+  TypoQuery::checkDropsForTests = true;
+  auto check = [&](std::string_view q, std::string_view fields, std::string_view id, float multiplier,
+                   bool spacing = false) {
+    SCOPED_TRACE(q);
+    auto search = [&](bool proximity, int limit = -1) {
+      return run(std::format(R"({{"instant_query":{{"fields":[{}],"typos":false,"spacing":{},
+          "proximity":{},"relax":{{"missing_below":"always","max_missing":2}}}}}})", fields, spacing, proximity), q, true, limit);
+    };
+    auto text = scores(search(false));
+    auto all = search(true);
+    ASSERT_OK(all);
+    ASSERT_NE(all->docList(), nullptr);
+    ASSERT_GT(all->docList()->row_count, 0);
+    std::string first(std::get<api::ColStr>(all->docList()->columns.at("id").kind).v.front());
+    auto withBonus = scores(std::move(all));
+    std::string hit(id);
+    ASSERT_TRUE(text.contains(hit));
+    ASSERT_TRUE(withBonus.contains(hit));
+    ASSERT_GT(text.at(hit), 0.0f);
+    EXPECT_FLOAT_EQ(withBonus.at(hit), multiplier * text.at(hit));
+    auto limited = scores(search(true, 1));
+    ASSERT_EQ(limited.size(), 1u);
+    EXPECT_EQ(limited.begin()->first, first);
+    EXPECT_EQ(limited.begin()->second, withBonus.at(first));
+  };
+  // Whole runs add 1 + 0.25 + 0.25. A one-position discrepancy earns
+  // half the average of the two slot prices, or a quarter of their sum.
+  check("the blade runner ", R"("title_stop","body_keep")", "leading_stop", 2.5f);
+  check("the blade runner ", R"("title_stop","body_keep")", "pair", 2.0f);
+  check("blade the runner ", R"("title_stop","body_keep")", "middle_stop", 2.5f);
+  check("blade the runner ", R"("title_stop","body_keep")", "pair", 1.25f);
+  check("blade movie season t", R"("title_wide")", "begun", 1.0f);
+  check("blade movie season t", R"("title_wide")", "no_beginning", 2.5f);
+  // The joined word is a single literal slot, with only the start and whole shares.
+  check("blade runner movie ", R"("title_wide")", "joined", 1.5f, true);
+  check("blade movie wi-fi runner ", R"("title_wide","body_keep")", "wide", 2.5f);
+  check("blade off-site runner ", R"("title_wide","body_keep")", "pair", 2.5f);
+  // Joined initials earn only the 0.25 start share and, on their own, the 0.25 whole share.
+  check("n y s e wipro", R"("title_unicode")", "initials_start", 1.25f, true);
+  check("n y s e wipro", R"("title_unicode")", "initials_whole", 1.5f, true);
+  // The literal dot reading covers two places in one slot and earns both shares.
+  check("love.com for", R"("title_unicode")", "dotted", 1.5f, true);
 }
 
 TEST_F(InstantQueryTest, requestFactorsPriceTheSameHits) {
@@ -1378,6 +1525,24 @@ TEST_F(InstantQueryTest, initialsTypedTogether) {
   EXPECT_EQ(Ids{}, found("jrr tolkein ", R"(,"typos":false)"));
 }
 
+TEST_F(InstantQueryTest, joinedInitialsEarnWholeProximity) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_name", "NYSE Wipro")}, UpdateMessage::COMMIT).success);
+  auto search = [&](bool proximity) {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_name"],"typos":false,
+        "spacing":true,"proximity":{},"relax":false}}}})", proximity), "n y s e wipro ", true));
+  };
+  auto text = search(false), whole = search(true);
+  ASSERT_TRUE(text.contains("1"));
+  ASSERT_TRUE(whole.contains("1"));
+  EXPECT_FLOAT_EQ(whole.at("1"), 2.5f * text.at("1"));
+}
+
 // The documents of a row outlive the request, and no answer depends on whether they do. Nothing
 // is in the body of any document.
 TEST_F(InstantQueryTest, documentsOfInitialsAreKept) {
@@ -1785,7 +1950,7 @@ TEST_F(InstantQueryTest, theLastWordOfAnOpenQuoteCanComplete) {
   EXPECT_TRUE(found("\"blade run").contains("70"));
 }
 
-TEST_F(InstantQueryTest, openPhraseAcrossWindowsMatchesAPhrasePrefix) {
+TEST_F(InstantQueryTest, openPhraseAcrossWindowsRanksItsWords) {
   std::vector<Doc> docs;
   for (int i = 0; i < 10'000; i++) {
     auto text = i % 83 == 0 ? "red red fox red red fog" :
@@ -1793,21 +1958,177 @@ TEST_F(InstantQueryTest, openPhraseAcrossWindowsMatchesAPhrasePrefix) {
     docs.push_back(flatdoc("id", std::to_string(100 + i), "title_un", text));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
-  constexpr auto exact = R"({"match_phrase_prefix":{"field":"title_un","text":"red red fo"}})";
-  constexpr auto open = R"({"instant_query":{"fields":["title_un"]}})";
-  EXPECT_EQ(scores(run(exact)), scores(run(open, "\"red red fo", true)));
+  auto phrase = scores(run(R"({"match_phrase_prefix":{"field":"title_un","text":"red red fo"}})"));
+  constexpr auto open = R"({"instant_query":{"fields":["title_un"],"typos":false,"spacing":false,"relax":false}})";
+  auto strict = run(open, "red red fo", true);
+  ASSERT_OK(strict);
+  auto expected = ranked(*strict);
+  std::erase_if(expected, [&](const auto& hit) { return !phrase.contains(hit.first); });
+  ASSERT_GT(expected.size(), 10u);
   for (int64_t count : {0, -1}) {
-    auto top = [&](bool quoted) {
-      auto req = localReq(helper.getSearchEngine());
-      auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(10).countLimit(count);
-      std::string error;
-      EXPECT_TRUE(api::read_json(top.rawQuery(), quoted ? open : exact, top.mr(), &error)) << error;
-      if (quoted) std::get<api::InstantQuery>(top.rawQuery().kind).q = "\"red red fo";
-      req->execute();
-      return scores(std::move(req));
-    };
-    EXPECT_EQ(top(false), top(true));
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(10).countLimit(count);
+    std::string error;
+    ASSERT_TRUE(api::read_json(top.rawQuery(), open, top.mr(), &error)) << error;
+    std::get<api::InstantQuery>(top.rawQuery().kind).q = "\"red red fo";
+    req->execute();
+    ASSERT_OK(req);
+    EXPECT_TRUE(std::ranges::equal(std::span(expected).first(10), ranked(*req)));
+    if (count < 0) {
+      EXPECT_EQ((int64_t)expected.size(), req->docList()->found);
+    }
   }
+}
+
+TEST_F(InstantQueryTest, openQuoteRanksWithTheTitleEvenWhenTheBodyQualifies) {
+  helper.clear();
+  std::string body = "one two three four five six seven eight nine ten turn right eleven twelve thirteen";
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "body", "title_un", "one two three", "body_un", body),
+                               flatdoc("id", "title", "title_un", "turn then right", "body_un", body)},
+                              UpdateMessage::COMMIT).success);
+  auto req = run(R"({"instant_query":{"fields":["title_un^4","body_un"],"proximity":false,"relax":false}})", "\"turn ri", true);
+  ASSERT_OK(req);
+  auto hits = ranked(*req);
+  ASSERT_EQ(2u, hits.size());
+  EXPECT_EQ("title", hits[0].first);
+  EXPECT_EQ("body", hits[1].first);
+  // Both qualify in the body. Each term occurs once and each field is at
+  // its average length. The title wins both places at weight 4 and df 1.
+  EXPECT_NEAR(2 * 4 * std::log(2.0) / 2.2, std::bit_cast<float>(hits[0].second), 1e-6);
+  EXPECT_NEAR(2 * std::log1p(0.5 / 2.5) / 2.2, std::bit_cast<float>(hits[1].second), 1e-6);
+}
+
+TEST_F(InstantQueryTest, openQuoteMatchesFilteredStrictTypedScores) {
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  auto& cache = luxirNode->getWordRows();
+  auto restoreCache = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  cache.setMaxBytes(0);
+  SearchOverridesGuard restoreRoute(TopDocsReq::disableOpenQuoteTryForTests);
+  auto& rng = LuxirTest::rng;
+  constexpr std::array vocabulary{"the", "there", "to", "and", "three", "therefore", "other", "throw"};
+  auto words = [&](size_t n) {
+    std::string text;
+    while (n-- > 0) {
+      if (!text.empty()) text += ' ';
+      text += vocabulary[rng() % vocabulary.size()];
+    }
+    return text;
+  };
+  std::vector<std::string> deleted;
+  for (int segment = 0; segment < 4; ++segment) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 96; ++i) {
+      auto id = std::to_string(96 * segment + i);
+      docs.push_back(flatdoc("id", id, "title_un", words(4 + rng() % 7), "body_un", words(8 + rng() % 23),
+                             "views_i", (int64_t)(rng() % 90), "tag_s", i % 3 == 0 ? "keep" : "other"));
+      if (i % 13 == 0) deleted.push_back(std::move(id));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  constexpr auto typed = R"({"instant_query":{"fields":[{"field":"title_un","weight":2,"proximity":{"completions":true}},
+      "body_un^0.7"],"tie":0.3,"typos":false,"spacing":false,"relax":false,"optional_between":[],
+      "popularity":{"field":"views_i","reference":23},"factors":{"whole_word":1.4}}})";
+  auto page = [&](std::string_view text, int64_t offset, bool walk, bool filter, int limit = 10, int count = 0,
+                  bool facet = false) {
+    TopDocsReq::disableOpenQuoteTryForTests = walk;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").profile().topDocs("q").fields({"id"}).getScores().limit(limit).offset(offset);
+    if (count != 0) top.countLimit(count);
+    EXPECT_TRUE(api::read_json(top.rawQuery(), typed, top.mr()));
+    std::get<api::InstantQuery>(top.rawQuery().kind).q = text;
+    if (filter) top.matchFilter("tag_s", "keep");
+    if (facet) top.facet("tags", "tag_s");
+    req->execute();
+    return req;
+  };
+  size_t rejected = 0, accepted = 0, triedCold = 0, triedWarm = 0;
+  for (size_t finished = 0; finished <= 3; ++finished) {
+    if (finished == 2) {
+      cache.setMaxBytes(1 << 20);
+      auto& readers = writer->snapshots.readers;
+      constexpr std::array fields{"title_un", "body_un"};
+      for (auto field : fields) readers.wordRows->prime("", field);
+      auto reader = readers.getReader();
+      readers.wordRows->opened(*reader);
+      cache.waitIdle();
+      TestReadScope reads;
+      WordRowsSearch tables;
+      auto& segment = reader->segments().front();
+      for (auto field : fields) {
+        const auto* record = reader->field(field).at(segment);
+        ASSERT_NE(nullptr, record);
+        EXPECT_NE(nullptr, tables.find(*reader, segment, *record, 1));
+      }
+    }
+    for (size_t letters = 1; letters <= 3; ++letters) {
+      for (int trial = 0; trial < 4; ++trial) {
+        std::string quote = finished ? words(finished) + " " : "";
+        auto begun = std::string_view(vocabulary[rng() % vocabulary.size()]);
+        quote += begun.substr(0, letters);
+        std::string before = trial % 2 ? words(1 + rng() % 2) + " " : "";
+        SCOPED_TRACE(before + "\"" + quote);
+        auto membership = run(std::format(R"({{"boolean":{{"optional":[
+            {{"match_phrase_prefix":{{"field":"title_un","text":"{0}"}}}},
+            {{"match_phrase_prefix":{{"field":"body_un","text":"{0}"}}}}]}}}})", quote));
+        auto phrase = scores(std::move(membership));
+        auto strict = run(typed, before + quote, true);
+        TopDocsReq::disableOpenQuoteTryForTests = true;
+        auto quoted = run(typed, before + "\"" + quote, true);
+        ASSERT_OK(strict);
+        ASSERT_OK(quoted);
+        auto expected = ranked(*strict);
+        rejected += std::erase_if(expected, [&](const auto& hit) { return !phrase.contains(hit.first); });
+        accepted += expected.size();
+        EXPECT_EQ(expected, ranked(*quoted));
+
+        std::string text = before + '"' + quote;
+        if (trial == 3) text += "\" " + words(1);
+        auto fast = page(text, trial, false, trial % 2 != 0);
+        auto walk = page(text, trial, true, trial % 2 != 0);
+        ASSERT_OK(fast);
+        ASSERT_OK(walk);
+        EXPECT_EQ(ranked(*walk), ranked(*fast));
+        EXPECT_FALSE(fast->docList()->found.has_value());
+        EXPECT_FALSE(walk->docList()->found.has_value());
+        if (trial != 3) {
+          auto counted = page(text, trial + 1, false, trial % 2 != 0, 10, -1, true);
+          auto walked = page(text, trial + 1, true, trial % 2 != 0, 10, -1, true);
+          ASSERT_OK(counted);
+          ASSERT_OK(walked);
+          expectSameList(*walked->docList(), *counted->docList(), "tags");
+        }
+        if (trial == 1) {
+          auto exact = page(text, 0, true, true, 0, -1);
+          ASSERT_OK(exact);
+          ASSERT_TRUE(exact->docList()->found);
+          for (auto [limit, count] : {std::pair{0, -2}, {10, -1}, {10, -2}, {10, 5}}) {
+            auto counted = page(text, 0, false, true, limit, count);
+            auto walked = page(text, 0, true, true, limit, count);
+            ASSERT_OK(counted);
+            ASSERT_OK(walked);
+            EXPECT_EQ(ranked(*walked), ranked(*counted));
+            const auto& found = *counted->docList();
+            EXPECT_FALSE(found.found_estimated);
+            EXPECT_EQ(found.found_gte ? count : *exact->docList()->found, found.found);
+            if (limit == 0) { EXPECT_TRUE(openQuoteDetail(*counted).empty()); }
+          }
+        }
+        auto detail = openQuoteDetail(*fast);
+        if (trial == 3) {
+          EXPECT_TRUE(detail.empty());
+        } else {
+          (finished < 2 ? triedCold : triedWarm) += !detail.empty();
+        }
+      }
+    }
+  }
+  EXPECT_GT(rejected, 0u);
+  EXPECT_GT(accepted, 0u);
+  EXPECT_GT(triedCold, 0u);
+  EXPECT_GT(triedWarm, 0u);
 }
 
 TEST_F(InstantQueryTest, explicitPrefixOffWinsWhenAFieldIsNamedTwice) {
@@ -2064,6 +2385,14 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
       {R"("fields":["title_un"],"relax":{"off":true,"max_missing":1})", "Write 'relax': false by itself"},
       {R"("fields":["title_un"],"analyzer":"nosuch")", "nosuch"},
       {R"("fields":["title_un"],"caret":-1)", "instant_query 'caret' must not be negative"},
+      {R"("fields":["title_un"],"prefix":{"length_weight":"adaptive"})", "Set 'prefix.length_weight' on an instant_query field entry"},
+      {R"("fields":["title_un"],"prefix":{"length_weight":0.5})", "Set 'prefix.length_weight' on an instant_query field entry"},
+      {R"("fields":[{"field":"tag_s","prefix":{"length_weight":"adaptive"}}])", "field 'tag_s' prefix.length_weight requires TEXT"},
+      {R"("fields":[{"field":"tag_s","prefix":{"length_weight":0.5}}])", "field 'tag_s' prefix.length_weight requires TEXT"},
+      {R"("fields":[{"field":"title_un","prefix":{"length_weight":"adaptive"}},{"field":"title_un","prefix":{"length_weight":0.5}}])",
+       "conflicting 'prefix.length_weight' settings for field 'title_un'"},
+      {R"("fields":[{"field":"title_un","prefix":{"length_weight":0.3}},{"field":"title_un","prefix":{"length_weight":0.5}}])",
+       "conflicting 'prefix.length_weight' settings for field 'title_un'"},
       {R"("fields":["title_un"],"optional_between":["and so"])", "instant_query 'optional_between' got 'and so'"},
       {R"("fields":["title_un"],"qualifiers":{"a b":{"fields":["tag_s"],"filter":true}})", "instant_query qualifier 'a b'"},
       {R"("fields":["title_un"],"popularity":[{"field":"views_i","reference":5},{"field":"views_i","reference":5}])",
@@ -2083,6 +2412,27 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
     api::Query query;
     std::pmr::monotonic_buffer_resource arena;
     EXPECT_FALSE(api::read_json(query, std::format(R"({{"instant_query":{{{}}}}})", unknown), arena)) << unknown;
+  }
+}
+
+TEST_F(InstantQueryTest, prefixLengthWeightMustBeFiniteAndInRange) {
+  constexpr auto error = "field 'title_un' prefix.length_weight requires a finite number from 0 to 1";
+  for (auto weight : {"-0.01", "1.00000001"}) {
+    auto req = run(std::format(R"({{"instant_query":{{"fields":[{{"prefix":{{"length_weight":{}}},"field":"title_un"}}]}}}})",
+                               weight), "bla", true);
+    EXPECT_FALSE(req->ok()) << weight;
+    EXPECT_TRUE(req->errorMsg().contains(error)) << req->errorMsg();
+  }
+  for (double weight : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    api::InstantField field{.field = "title_un", .weight = {}};
+    field.prefix.emplace().length_weight.emplace().kind = weight;
+    auto req = localReq(helper.getSearchEngine());
+    auto& query = req->collection("main").topDocs("q").rawQuery().kind.emplace<api::InstantQuery>();
+    query.q = "bla";
+    query.fields = {&field, 1};
+    req->execute();
+    EXPECT_FALSE(req->ok());
+    EXPECT_TRUE(req->errorMsg().contains(error)) << req->errorMsg();
   }
 }
 
@@ -2237,6 +2587,674 @@ void expectSameRows(const api::DocList& want, const api::DocList& got, std::stri
 void expectSameList(const api::DocList& want, const api::DocList& got, std::string_view facetName) {
   expectSameCounts(want, got);
   expectSameRows(want, got, facetName);
+}
+
+} // namespace
+
+TEST_F(InstantQueryTest, openQuoteTryAtTheGateAndChildLists) {
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests, forcedDateMathNowEpochMillis);
+  forcedDateMathNowEpochMillis = *parseDateToEpochMillis("2026-01-01");
+  constexpr std::string_view query = R"({"profile":true,"query":{"instant_query":{
+      "q":"anchor \"red fo","fields":["title_un"],"proximity":false,
+      "popularity":{"field":"views_i","reference":10},
+      "recency":{"field":"released_dt","half_life":"1y"},
+      "relax":{"typos_below":20,"missing_below":0}}},"limit":10,"get_scores":true,"fields":["id"])";
+  constexpr std::string_view tags = R"(,"ops":{"tags":{"field_facet":{"field":"tag_s"}}})";
+  for (int confirmed : {19, 20, 21}) {
+    SCOPED_TRACE(confirmed);
+    helper.clear();
+    helper.collection().setSchema(Schema::createDefaultSchema(true));
+    helper.getIndexWriter()->setAutomaticMerges(false);
+    for (int first : {0, 40}) {
+      std::vector<Doc> docs;
+      for (int i = first; i < first + (first == 0 ? 40 : 41); ++i) {
+        bool promoted = i <= confirmed;
+        bool phrase = promoted || (confirmed == 21 && i == 80);
+        docs.push_back(flatdoc("id", std::to_string(i), "views_i", promoted ? 100 : 0, "tag_s", phrase ? "phrase" : "separate",
+            "released_dt", "2025-01-01", "title_un", phrase ? "anchor red fox spacer" : "anchor red spacer fox"));
+      }
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+    ASSERT_TRUE(helper.deleteById("0", UpdateMessage::COMMIT).success);
+    auto runRoute = [&](bool walk, std::string_view extra) {
+      TopDocsReq::disableOpenQuoteTryForTests = walk;
+      return runSelectionList(helper, std::format("{}{}}}", query, extra));
+    };
+    auto fast = runRoute(false, tags);
+    auto walk = runRoute(true, tags);
+    ASSERT_OK(fast);
+    ASSERT_OK(walk);
+    EXPECT_EQ(ranked(*walk), ranked(*fast));
+    EXPECT_FALSE(fast->docList()->found.has_value());
+    const bool retry = confirmed < 20;
+    auto detail = openQuoteDetail(*fast);
+    EXPECT_TRUE(detail.contains(std::format("64 candidates, confirmed {}", confirmed))) << detail;
+    EXPECT_TRUE(detail.contains(retry ? "retry with phrase" : "taken")) << detail;
+    EXPECT_EQ(retry ? 1 : 0, selectionStep(*fast));
+    EXPECT_TRUE(openQuoteDetail(*walk).empty());
+
+    const int phrases = confirmed + (confirmed == 21);
+    const auto* finalList = fast->responses.back()->proto.ops.at("q")->docList();
+    const auto& facet = *finalList->ops.at("tags")->facetResult();
+    ASSERT_EQ(retry ? 1u : 2u, facet.counts.size());
+    auto buckets = std::get<api::ColStr>(facet.bucket_ids->kind).v;
+    auto phrase = std::ranges::find(buckets, std::string_view("phrase"));
+    ASSERT_NE(buckets.end(), phrase);
+    EXPECT_EQ(phrases, facet.counts[(size_t)(phrase - buckets.begin())]);
+    if (!retry) {
+      auto separate = std::ranges::find(buckets, std::string_view("separate"));
+      ASSERT_NE(buckets.end(), separate);
+      EXPECT_EQ(80 - phrases, facet.counts[(size_t)(separate - buckets.begin())]);
+    }
+
+    auto exactOptions = std::format(R"(,"count_limit":-1,"offset":2{})", tags);
+    auto counted = runRoute(false, exactOptions);
+    auto countedSlowly = runRoute(true, exactOptions);
+    ASSERT_OK(counted);
+    ASSERT_OK(countedSlowly);
+    expectSameList(*countedSlowly->docList(), *counted->docList(), "tags");
+    EXPECT_EQ(phrases, counted->docList()->found);
+    EXPECT_TRUE(openQuoteDetail(*counted).contains(retry ? "retry with phrase" : "page taken, counting phrase"));
+    for (const auto* req : {&*fast, &*counted}) {
+      for (const auto& op : req->responses.back()->proto.profile->ops) {
+        if (op.name == "q") { EXPECT_FALSE(op.pieces.empty()); }
+      }
+    }
+
+    if (confirmed != 20) continue;
+    auto estimated = runRoute(false, R"(,"count_limit":-2)");
+    auto bounded = runRoute(false, R"(,"count_limit":20)");
+    auto flagged = runRoute(false, R"(,"flags":["estimate_count"])");
+    ASSERT_OK(estimated);
+    ASSERT_OK(bounded);
+    ASSERT_OK(flagged);
+    EXPECT_EQ(estimated->docList()->found, flagged->docList()->found);
+    EXPECT_TRUE(openQuoteDetail(*flagged).contains("taken"));
+    EXPECT_TRUE(openQuoteDetail(*estimated).contains("taken"));
+    EXPECT_TRUE(openQuoteDetail(*bounded).contains("taken"));
+    EXPECT_EQ(20, estimated->docList()->found);  // The sampler can count this segment cheaply.
+    EXPECT_FALSE(estimated->docList()->found_estimated);
+    EXPECT_EQ(20, bounded->docList()->found);
+    EXPECT_TRUE(bounded->docList()->found_gte);
+
+    for (auto count : {0, 20, 21, 100, -1, -2}) {
+      SCOPED_TRACE(count);
+      auto options = std::format(R"(,"flags":["estimate_count"],"count_limit":{})", count);
+      auto checked = runRoute(false, options);
+      auto exact = runRoute(true, options);
+      ASSERT_OK(checked);
+      ASSERT_OK(exact);
+      EXPECT_EQ(ranked(*exact), ranked(*checked));
+      EXPECT_EQ(exact->docList()->found, checked->docList()->found);
+      EXPECT_FALSE(checked->docList()->found_estimated);
+      if (count == 21) { EXPECT_TRUE(openQuoteDetail(*checked).contains("retry with phrase")); }
+      if (count == 100) { EXPECT_TRUE(openQuoteDetail(*checked).empty()); }
+    }
+
+    auto childLists = [&](bool walkQuote) {
+      return runRoute(walkQuote, R"(,"ops":{
+        "rows":{"top_docs":{"limit":-1,"batch_size":2,"sort":["id asc"],"fields":["id"]}},
+        "tags":{"field_facet":{"field":"tag_s","ops":{
+          "sample":{"top_docs":{"limit":40,"sort":["id asc"],"fields":["id"]}}}}}})");
+    };
+    auto withLists = childLists(false);
+    auto walked = childLists(true);
+    ASSERT_OK(withLists);
+    ASSERT_OK(walked);
+    EXPECT_TRUE(openQuoteDetail(*withLists).empty());
+    EXPECT_EQ(ranked(*walked), ranked(*withLists));
+    auto childIds = [](const LocalReq& request) {
+      std::vector<std::string_view> ids;
+      for (const auto* response : request.responses) {
+        const auto* result = response->proto.ops.find("q");
+        const auto* rows = result ? (**result).docList()->ops.find("rows") : nullptr;
+        if (!rows || (**rows).docList()->row_count == 0) continue;
+        auto batch = std::get<api::ColStr>((**rows).docList()->columns.at("id").kind).v;
+        ids.insert(ids.end(), batch.begin(), batch.end());
+      }
+      return ids;
+    };
+    auto ids = childIds(*withLists);
+    EXPECT_EQ(childIds(*walked), ids);
+    ASSERT_EQ((size_t)confirmed, ids.size());
+    EXPECT_TRUE(std::ranges::all_of(ids, [&](auto id) { return std::stoi(std::string(id)) <= confirmed; }));
+    auto* foundTags = withLists->responses.back()->proto.ops.at("q")->docList()->ops.at("tags")->facetResult();
+    ASSERT_EQ(1u, foundTags->counts.size());
+    auto samples = std::get<api::ArrVal>(foundTags->ops.at("sample")->kind).v;
+    ASSERT_EQ(1u, samples.size());
+    EXPECT_EQ(confirmed, samples[0].docList()->row_count);
+    EXPECT_TRUE(std::ranges::equal(ids, std::get<api::ColStr>(samples[0].docList()->columns.at("id").kind).v));
+
+    // A list below a facet needs the exact domain even without a direct child list.
+    auto nested = runRoute(false, R"(,"ops":{"tags":{"field_facet":{"field":"tag_s","ops":{
+        "sample":{"top_docs":{"limit":40}}}}}})");
+    ASSERT_OK(nested);
+    EXPECT_TRUE(openQuoteDetail(*nested).empty());
+    EXPECT_EQ(1u, nested->docList()->ops.at("tags")->facetResult()->counts.size());
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteExactCountUsesPhraseBoundsForRangeFacet) {
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  constexpr std::string_view query = R"({"profile":true,"query":{"instant_query":{
+      "q":"\"blade run","fields":["title_un"],"proximity":false,"relax":false}},
+      "limit":10,"count_limit":-1,"get_scores":true,"fields":["id"],
+      "ops":{"numbers":{"range_facet":{"field":"n_i","bounds":"data","gap":1}}}})";
+  for (int candidates : {3, (int)ListStep::OpenQuote::DEPTH}) {
+    SCOPED_TRACE(candidates);
+    helper.clear();
+    std::vector<Doc> docs;
+    for (int i = 0; i < candidates; ++i) {
+      bool phrase = i != candidates - 1;
+      docs.push_back(flatdoc("id", std::to_string(i),
+          "title_un", phrase ? "blade runner spare" : "blade spare runner",
+          "n_i", phrase ? 0 : 100000));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    TopDocsReq::disableOpenQuoteTryForTests = false;
+    auto fast = runSelectionList(helper, query);
+    ASSERT_OK(fast);
+    TopDocsReq::disableOpenQuoteTryForTests = true;
+    auto slow = runSelectionList(helper, query);
+    ASSERT_OK(slow);
+    expectSameList(*slow->docList(), *fast->docList(), "numbers");
+    EXPECT_EQ(candidates - 1, fast->docList()->found);
+    const auto& counts = fast->docList()->ops.at("numbers")->facetResult()->counts;
+    ASSERT_EQ(1u, counts.size());
+    EXPECT_EQ(candidates - 1, counts.front());
+    EXPECT_TRUE(openQuoteDetail(*fast).contains(std::format(
+        "{} candidates, confirmed {}, page taken, counting phrase", candidates, candidates - 1)));
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteTryUnderfilledHeapAndCountModes) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "phrase", "title_un", "blade runner", "tag_s", "phrase"),
+                               flatdoc("id", "separate", "title_un", "blade red runner", "tag_s", "separate")},
+                              UpdateMessage::COMMIT).success);
+  auto request = [&](std::string_view text, std::string_view options = "") {
+    return std::format(R"({{"profile":true,"query":{{"instant_query":{{"q":"\"{}","fields":["title_un"]}}}},
+      "get_scores":true,"fields":["id"]{}}})", text, options);
+  };
+  auto search = [&](std::string_view text, std::string_view options = "") {
+    return runSelectionList(helper, request(text, options), 1);
+  };
+  for (auto [text, asked, confirmed] : {std::tuple{"blade run", 2, 1}, std::tuple{"red run", 1, 1},
+                                       std::tuple{"runner bl", 2, 0}, std::tuple{"absent run", 0, 0}}) {
+    SCOPED_TRACE(text);
+    auto req = search(text);
+    ASSERT_OK(req);
+    EXPECT_EQ(confirmed, req->docList()->row_count);
+    EXPECT_TRUE(openQuoteDetail(*req).contains(std::format("{} candidates, confirmed {}, taken", asked, confirmed)));
+    EXPECT_FALSE(req->docList()->found.has_value());
+  }
+  auto bounded = search("blade run", R"(,"count_limit":1)");
+  auto underBound = search("blade run", R"(,"count_limit":2)");
+  auto estimate = search("blade run", R"(,"count_limit":-2)");
+  auto exact = search("blade run", R"(,"count_limit":-1,"ops":{"tags":{"field_facet":{"field":"tag_s"}}})");
+  for (const auto* req : {&*bounded, &*underBound, &*estimate, &*exact}) {
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(1, req->docList()->found);
+    EXPECT_EQ(ranked(*exact), ranked(*req));
+  }
+  EXPECT_TRUE(openQuoteDetail(*bounded).contains("taken"));
+  EXPECT_TRUE(openQuoteDetail(*underBound).contains("taken"));
+  EXPECT_TRUE(openQuoteDetail(*estimate).contains("taken"));
+  EXPECT_FALSE(estimate->docList()->found_estimated);
+  EXPECT_TRUE(openQuoteDetail(*exact).contains("page taken, counting phrase"));
+  EXPECT_EQ(1u, exact->docList()->ops.at("tags")->facetResult()->counts.size());
+  auto noFacet = search("blade run", R"(,"count_limit":-1)");
+  ASSERT_OK(noFacet);
+  EXPECT_EQ(1, noFacet->docList()->found);
+  EXPECT_TRUE(openQuoteDetail(*noFacet).contains("2 candidates, confirmed 1, taken"));
+
+  for (int limit : {0, 10}) {
+    for (int bound : {0, 1, 2, -1, -2}) {
+      SCOPED_TRACE(std::format("limit {}, count_limit {}", limit, bound));
+      auto facet = search("blade run", std::format(R"(,"limit":{},"count_limit":{},
+          "ops":{{"tags":{{"field_facet":{{"field":"tag_s"}}}}}})", limit, bound));
+      ASSERT_OK(facet);
+      EXPECT_EQ(limit > 0 ? 1 : 0, facet->docList()->row_count);
+      if (bound != 0) { EXPECT_EQ(1, facet->docList()->found); }
+      else { EXPECT_FALSE(facet->docList()->found.has_value()); }
+      EXPECT_FALSE(facet->docList()->found_gte);
+      EXPECT_FALSE(facet->docList()->found_estimated);
+      auto* tags = facet->docList()->ops.at("tags")->facetResult();
+      ASSERT_EQ(1u, tags->counts.size());
+      EXPECT_EQ(1, tags->counts[0]);
+      if (limit == 0) {
+        EXPECT_TRUE(openQuoteDetail(*facet).empty());
+      } else {
+        EXPECT_TRUE(openQuoteDetail(*facet).contains(bound == -1 ? "page taken, counting phrase" : "retry with phrase"));
+      }
+    }
+  }
+  auto none = search("runner bl", R"(,"ops":{"tags":{"field_facet":{"field":"tag_s"}}})");
+  ASSERT_OK(none);
+  EXPECT_TRUE(none->docList()->ops.at("tags")->facetResult()->counts.empty());
+
+  for (auto options : {R"(,"sort":["id asc"])", R"(,"offset":60,"limit":10)", R"(,"min_score":0,"count_limit":-1)"}) {
+    auto req = search("blade run", options);
+    ASSERT_OK(req);
+    EXPECT_TRUE(openQuoteDetail(*req).empty());
+  }
+  std::vector<std::string> notes;
+  auto explain = localReq(helper.getSearchEngine());
+  parseQueryRequest(request("blade run"), explain->rawRequest(), explain->mr);
+  // Execute with the same note sink so profiling can also prove no try ran.
+  explain->resolvedFields = &notes;
+  explain->collection("main").execute(1);
+  ASSERT_OK(explain);
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("requires the open phrase"); }));
+  EXPECT_TRUE(openQuoteDetail(*explain).empty());
+}
+
+TEST_F(InstantQueryTest, openQuoteEstimateIsNotLimitedToTheRankedHits) {
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  helper.clear();
+  std::vector<Doc> docs;
+  constexpr int64_t phrases = 20000;
+  for (int i = 0; i < 2 * phrases; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", i % 2 ? "blade red runner" : "blade runner"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (bool walk : {false, true}) {
+    SCOPED_TRACE(walk);
+    TopDocsReq::disableOpenQuoteTryForTests = walk;
+    auto req = runSelectionList(helper, R"({"profile":true,"count_limit":-2,"fields":["id"],
+        "query":{"instant_query":{"q":"\"blade run","fields":["title_un"]}}})", 1);
+    ASSERT_OK(req);
+    if (!walk) { EXPECT_TRUE(openQuoteDetail(*req).contains("taken")); }
+    EXPECT_TRUE(req->docList()->found_estimated);
+    EXPECT_NEAR((double)phrases, (double)req->docList()->found.value_or(0), 0.2 * (double)phrases);
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteEstimateKeepsToTheDomain) {
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 100; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", "red fox", "tag_s", i < 70 ? "keep" : "other"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(helper, R"({"ops":{"q":{"top_docs":{"limit":10,"count_limit":-2,"fields":["id"],
+      "query":{"instant_query":{"q":"\"red fo","fields":["title_un"]}}},"domain":{"filter":["tag_s:keep"]}}}})");
+  ASSERT_OK(req);
+  EXPECT_EQ(10, req->docList()->row_count);
+  EXPECT_EQ(70, req->docList()->found);
+  EXPECT_FALSE(req->docList()->found_estimated);
+}
+
+TEST_F(InstantQueryTest, openQuoteHighlightsItsPhrase) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "The Road to the Sea and the Sky")}, UpdateMessage::COMMIT).success);
+  auto rows = [&](std::string_view query) {
+    auto req = runSelectionList(helper, std::format(R"({{"query":{},"highlight":{{}},"fields":["title_un"],"document_format":"rows"}})", query));
+    std::string json;
+    EXPECT_TRUE(api::write_json(*req->docList(), json));
+    return json;
+  };
+  auto phrase = rows(R"({"match_phrase_prefix":{"field":"title_un","text":"to the s"}})");
+  EXPECT_TRUE(phrase.contains("The Road <em>")) << phrase;
+  EXPECT_EQ(phrase, rows(R"({"instant_query":{"q":"\"to the s","fields":["title_un"]}})"));
+  auto beside = rows(R"({"instant_query":{"q":"road \"to the s","fields":["title_un"]}})");
+  EXPECT_TRUE(beside.contains("The <em>Road</em> <em>")) << beside;
+  EXPECT_TRUE(rows(R"({"instant_query":{"q":"\"roa","fields":["title_un"]}})").contains("The <em>Road</em> to the Sea"));
+}
+
+TEST_F(InstantQueryTest, underfilledOpenQuoteHandsConfirmedRowsToRelaxation) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "first", "title_un", "anchor blade runner"),
+      flatdoc("id", "later", "title_un", "blade runner"),
+      flatdoc("id", "separate", "title_un", "anchor blade near runner")},
+      UpdateMessage::COMMIT).success);
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  auto search = [&](bool walk) {
+    TopDocsReq::disableOpenQuoteTryForTests = walk;
+    return runSelectionList(helper, R"({"profile":true,"query":{"instant_query":{
+      "q":"anchor \"blade ru","fields":["title_un"],"relax":{"typos_below":0,"missing_below":2,"max_missing":1}}},
+      "count_limit":3,"get_scores":true,"fields":["id"]})");
+  };
+  auto tried = search(false);
+  auto walked = search(true);
+  ASSERT_OK(tried);
+  ASSERT_OK(walked);
+  EXPECT_TRUE(openQuoteDetail(*tried).contains("2 candidates, confirmed 1, taken"));
+  EXPECT_EQ(1, selectionStep(*tried));
+  EXPECT_EQ(2, tried->docList()->found);
+  EXPECT_EQ(ranked(*walked), ranked(*tried));
+  ASSERT_EQ(2u, ranked(*tried).size());
+  EXPECT_EQ("first", ranked(*tried).front().first);
+}
+
+TEST_F(InstantQueryTest, openQuoteAcrossFieldsInASeparateSegment) {
+  helper.clear();
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "split", "title_un", "red", "body_un", "fox", "tag_s", "keep")},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "phrase", "title_un", "red fox", "tag_s", "keep"),
+                               flatdoc("id", "filtered", "body_un", "red fox", "tag_s", "drop")},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_EQ(2u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  for (bool walk : {false, true}) {
+    TopDocsReq::disableOpenQuoteTryForTests = walk;
+    for (int count : {-1, -2, 0, 1, 2}) {
+      auto req = runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{
+        "q":"\"red fo","fields":["title_un","body_un"],"relax":false}}}},
+        "filter":["tag_s:keep"],"limit":10,"count_limit":{},"get_scores":true,"fields":["id"]}})", count));
+      ASSERT_OK(req);
+      ASSERT_EQ(1u, ranked(*req).size());
+      EXPECT_EQ("phrase", ranked(*req).front().first);
+      if (count != 0) EXPECT_EQ(1, req->docList()->found);
+      else EXPECT_FALSE(req->docList()->found.has_value());
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteRelaxationCountsOnlyPhraseMatches) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "phrase", "title_un", "robert blade runner", "tag_s", "yes"),
+      flatdoc("id", "separate", "title_un", "robbert blade near runner", "tag_s", "no"),
+      flatdoc("id", "joined", "title_un", "robbert bladerunner", "tag_s", "no")},
+      UpdateMessage::COMMIT).success);
+  for (auto [relax, key, words] : {
+           std::tuple{R"("typos_below":1,"missing_below":0)", "_typos_", "<em>robert</em>"},
+           std::tuple{R"("typos_below":0,"missing_below":1,"max_missing":1)", "_missing_", "robert"}}) {
+    auto req = runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{
+        "q":"robbert \"blade ru","fields":["title_un"],"spacing":false,"relax":{{{}}}}}}},
+        "limit":10,"count_limit":-1,"sort":["{}","score desc"],"get_scores":true,
+        "highlight":{{}},"fields":["id","title_un","{}"],"document_format":"rows",
+        "ops":{{"tags":{{"field_facet":{{"field":"tag_s"}}}}}}}})", relax, key, key));
+    ASSERT_OK(req);
+    EXPECT_EQ(1, selectionStep(*req));
+    EXPECT_EQ(1, req->docList()->found);
+    auto docs = req->getDocs();
+    ASSERT_EQ(1u, docs.size());
+    ASSERT_NE(nullptr, find(docs[0], "id"));
+    ASSERT_NE(nullptr, find(docs[0], key));
+    EXPECT_EQ("phrase", std::get<std::string>(*find(docs[0], "id")));
+    EXPECT_EQ(1, std::get<int64_t>(*find(docs[0], key)));
+    std::string rows;
+    ASSERT_TRUE(api::write_json(*req->docList(), rows));
+    EXPECT_TRUE(rows.contains(std::format("{} <em>blade</em> <em>runner</em>", words))) << rows;
+    const auto* tags = req->docList()->ops.at("tags")->facetResult();
+    ASSERT_EQ(1u, tags->counts.size());
+    EXPECT_EQ(1, tags->counts[0]);
+    EXPECT_EQ("yes", std::get<api::ColStr>(tags->bucket_ids->kind).v[0]);
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteWithWordsAfterTheCaretStillReadsTheWholePhrase) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "exact", "title_un", "blade run story"),
+                               flatdoc("id", "completion", "title_un", "blade runner story")},
+                              UpdateMessage::COMMIT).success);
+  constexpr auto settings = R"({"instant_query":{"fields":["title_un"],"caret":10,"relax":false}})";
+  auto closed = scores(run(settings, "\"blade run story\"", true));
+  EXPECT_TRUE(closed.contains("exact"));
+  EXPECT_FALSE(closed.contains("completion"));
+  EXPECT_EQ(closed, scores(run(settings, "\"blade run story", true)));
+}
+
+TEST_F(InstantQueryTest, aFieldWithoutPositionsKeepsTheLegacyOpenQuote) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& plain = schema.field("plain");
+  plain.parent = "_un";
+  plain.index_options = api::FieldDef::IndexOptions::DOCS;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "body", "body_un", "blade runner"),
+                               flatdoc("id", "plain", "plain", "blade away run")},
+                              UpdateMessage::COMMIT).success);
+  constexpr auto quoted = R"({"instant_query":{"fields":["body_un","plain^0.5"],"relax":false}})";
+  const auto expected = scores(run(R"({"dis_max":{"tie":0,"queries":[
+      {"match_phrase_prefix":{"field":"body_un","text":"blade run"}},
+      {"boost":{"query":{"match":{"field":"plain","val":"blade run","operator":"and"}},"boost":0.5}}]}})"));
+  EXPECT_EQ(2u, expected.size());
+  EXPECT_EQ(expected, scores(run(quoted, "\"blade run", true)));
+}
+
+TEST_F(InstantQueryTest, fieldsWithDifferentPlacesKeepTheLegacyOpenQuote) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "split", "title_un", "new york runner"),
+                               flatdoc("id", "joined", "body_w", "new-york runner")},
+                              UpdateMessage::COMMIT).success);
+  constexpr auto quoted = R"({"instant_query":{"fields":["title_un^1","body_w^1"],"relax":false}})";
+  const auto expected = scores(run(R"({"dis_max":{"tie":0,"queries":[
+      {"match_phrase_prefix":{"field":"title_un","text":"new-york ru"}},
+      {"match_phrase_prefix":{"field":"body_w","text":"new-york ru"}}]}})"));
+  EXPECT_EQ(2u, expected.size());
+  EXPECT_EQ(expected, scores(run(quoted, "\"new-york ru", true)));
+}
+
+namespace {
+
+TEST_F(InstantQueryTest, adaptivePrefixLengthWithPopularity) {
+  helper.clear();
+  helper.collection().setSchema(Schema::createDefaultSchema(true));
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  constexpr auto potter = "Harry Potter and the Prisoner of Azkaban at Hogwarts School of Witchcraft and Wizardry";
+  std::vector<Doc> titles{flatdoc("id", "potter", "title_name", potter, "views_i", 100000, "year_i", 1999),
+                          flatdoc("id", "hardcore", "title_name", "Hardcore"),
+                          flatdoc("id", "hardball", "title_name", "Hardball"),
+                          flatdoc("id", "art1", "title_name", "Art"),
+                          flatdoc("id", "art2", "title_name", "Art history"),
+                          flatdoc("id", "artist", "title_name", "Artist")};
+  for (int32_t i = 0; i < 2 * DocsEnumMeta::L1_DOCS; ++i) {
+    titles.push_back(flatdoc("id", std::to_string(i), "title_name", "Harvey"));
+  }
+  ASSERT_TRUE(helper.indexAll(titles, UpdateMessage::COMMIT, 1).success);
+
+  SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests, TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  constexpr auto halfPrefix = R"({"length_weight":0.5})";
+  constexpr auto adaptivePrefix = R"({"length_weight":"adaptive"})";
+  auto search = [&](std::string_view q, std::string_view prefix, bool popular = true) {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"{}","relax":false,
+      "qualifiers":{{"year":{{"fields":["year_i"],"filter":true}}}},
+      "fields":[{{"field":"title_name","prefix":{},"proximity":{{"start":0.25,"whole":0.25}}}}]{}}}}},
+      "limit":10,"count_limit":0,"get_scores":true,"fields":["id"]}})", q, prefix,
+      popular ? R"(,"popularity":{"field":"views_i","reference":100000,"strength":0.5})" : ""), -2);
+  };
+  auto rankedIds = [](const LocalReq& req) {
+    return std::get<api::ColStr>(req.docList()->columns.at("id").kind).v;
+  };
+  auto half = search("har", halfPrefix);
+  auto adaptive = search("har", adaptivePrefix);
+  ASSERT_OK(half);
+  ASSERT_OK(adaptive);
+  ASSERT_GT(half->docList()->row_count, 0);
+  ASSERT_GT(adaptive->docList()->row_count, 0);
+  EXPECT_NE("potter", rankedIds(*half).front());
+  EXPECT_EQ("potter", rankedIds(*adaptive).front());
+  TypoQuery::exhaustiveProximityForTests = true;
+  auto exhaustive = search("har", adaptivePrefix);
+  ASSERT_OK(exhaustive);
+  expectSameRows(*exhaustive->docList(), *adaptive->docList(), "unused");
+  TypoQuery::exhaustiveProximityForTests = false;
+
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "potter2", "title_name", potter, "views_i", 100000),
+                              flatdoc("id", "har", "title_name", "Har")}, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(2u, writer->snapshots.readers.getReader()->segments().size());
+  auto both = search("har", adaptivePrefix);
+  ASSERT_OK(both);
+  ASSERT_GE(both->docList()->row_count, 2);
+  auto ids = rankedIds(*both).first(2);
+  EXPECT_NE(ids[0], ids[1]);
+  EXPECT_TRUE(ids[0].starts_with("potter") && ids[1].starts_with("potter"));
+  auto values = std::get<api::ColFloat>(both->docList()->columns.at("_score_").kind).v;
+  EXPECT_EQ(std::bit_cast<uint32_t>(values[0]), std::bit_cast<uint32_t>(values[1]));
+  auto notes = helper.getSearchEngine().explain(both->rawRequest(), {});
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
+    return note.starts_with("Completion 'har' in 'title_name': BM25 b ") && note.contains("(1 whole, ")
+        && !note.contains("BM25 b 0 (");
+  }));
+
+  auto same = [&](std::string_view q, bool popular = true) {
+    SCOPED_TRACE(q);
+    auto before = search(q, halfPrefix, popular);
+    auto after = search(q, adaptivePrefix, popular);
+    ASSERT_OK(before);
+    ASSERT_OK(after);
+    ASSERT_GT(before->docList()->row_count, 0);
+    expectSameRows(*before->docList(), *after->docList(), "unused");
+  };
+  ASSERT_NO_FATAL_FAILURE(same("art"));           // Two of the three titles have the whole word.
+  ASSERT_NO_FATAL_FAILURE(same("har", false));   // No popularity.
+  ASSERT_NO_FATAL_FAILURE(same("potter har"));
+  ASSERT_NO_FATAL_FAILURE(same("potter-har"));
+  ASSERT_NO_FATAL_FAILURE(same("potter | har"));
+  ASSERT_NO_FATAL_FAILURE(same("year:1999 har"));
+  ASSERT_NO_FATAL_FAILURE(same("harx"));          // Corrected beginning of Harry.
+  ASSERT_NO_FATAL_FAILURE(same("har "));
+  auto finished = search("har", "false");
+  auto finishedAdaptive = search("har", R"({"off":true,"length_weight":"adaptive"})");
+  ASSERT_OK(finished);
+  ASSERT_OK(finishedAdaptive);
+  ASSERT_EQ(1, finished->docList()->row_count);
+  expectSameRows(*finished->docList(), *finishedAdaptive->docList(), "unused");
+}
+
+TEST_F(InstantQueryTest, numericPrefixLengthWeight) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& titleType = schema.field("title_un");
+  titleType.parent = "_un";
+  titleType.b = 1.0f;
+  auto& noLength = schema.field("no_length_un");
+  noLength.parent = "_un";
+  noLength.b = 0.0f;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "short", "title_un", "Book Harry", "no_length_un", "Book Harry", "tag_s", "novel"),
+                              flatdoc("id", "long", "title_un", "Book about young Harry Potter",
+                                      "no_length_un", "Book about young Harry Potter")}, UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view q, std::string_view fields, bool atCaret = true) {
+    return run(std::format(R"({{"instant_query":{{"fields":[{}],"proximity":false,"relax":false,"typos":false,"spacing":false}}}})",
+                           fields), q, atCaret);
+  };
+  constexpr auto title = R"("title_un")";
+  constexpr auto half = R"({"field":"title_un","prefix":{"length_weight":0.5}})";
+  constexpr auto zero = R"({"field":"title_un","prefix":{"length_weight":0}})";
+  constexpr auto full = R"({"field":"title_un","prefix":{"length_weight":1}})";
+  auto check = [&](const LocalReqHandle& want, const LocalReqHandle& got) {
+    ASSERT_OK(want);
+    ASSERT_OK(got);
+    ASSERT_EQ(2, want->docList()->row_count);
+    EXPECT_EQ(ranked(*want), ranked(*got));
+  };
+  ASSERT_NO_FATAL_FAILURE(check(search("har", title), search("har", half)));
+  ASSERT_NO_FATAL_FAILURE(check(run(R"({"match":{"no_length_un":"harry"}})"), search("har", zero)));
+  ASSERT_NO_FATAL_FAILURE(check(run(R"({"match":{"title_un":"harry"}})"), search("har", full)));
+  auto mixed = std::format(R"({},"tag_s")", full);
+  ASSERT_NO_FATAL_FAILURE(check(search("har", mixed), search("\"har", mixed)));
+  auto finished = search("book harry", title, false);
+  ASSERT_OK(finished);
+  ASSERT_NO_FATAL_FAILURE(check(finished, search("book har", full)));
+  auto less = search("book har", half);
+  ASSERT_OK(less);
+  EXPECT_NE(ranked(*finished), ranked(*less));
+}
+
+TEST_F(InstantQueryTest, adaptivePrefixLengthAtOneQuarter) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  title.b = 1.0f;
+  auto& reference = schema.field("reference_name");
+  reference = title;
+  reference.b = 0.5f;
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  constexpr int32_t segmentSize = 4 * NumColumnFormat::LEAF_ZONE_SIZE;
+  for (int32_t segment = 0; segment < 2; ++segment) {
+    std::vector<Doc> docs;
+    for (int32_t i = 0; i < segmentSize; ++i) {
+      const char* text = "Other";
+      if (i < 4) text = i % 2 ? "Har" : "A long title about Har";
+      else if (i < 8) text = "Harvey";
+      else if (i >= segmentSize - 8) text = "Harry Potter and the Prisoner of Azkaban";
+      docs.push_back(flatdoc("id", std::to_string(segment * segmentSize + i), "title_name", text,
+                             "reference_name", text, "views_i", i < 8 ? 1000 : 0));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteById("0", UpdateMessage::COMMIT).success);
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  ASSERT_EQ(2 * segmentSize, reader->maxDoc());
+
+  auto search = [&](std::string_view fields, int32_t limit = -1, std::string_view settings = R"(,"relax":false)") {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"har","fields":[{}],
+      "popularity":{{"field":"views_i","reference":1000}}{}}}}},
+      "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", fields, settings, limit), -2);
+  };
+  constexpr auto adaptiveField = R"({"field":"title_name","prefix":{"length_weight":"adaptive"},"proximity":{"start":0.25,"whole":0.25}})";
+  constexpr auto halfField = R"({"field":"reference_name","prefix":{"length_weight":0.5},"proximity":{"start":0.25,"whole":0.25}})";
+  // The estimate uses the sum of 32 postings for this rare prefix. Eight have the whole word,
+  // including the deleted one. The two scorers both use b = 0.25.
+  auto adaptive = search(adaptiveField);
+  auto half = search(halfField);
+  ASSERT_OK(adaptive);
+  ASSERT_OK(half);
+  ASSERT_EQ(31, adaptive->docList()->row_count);
+  expectSameRows(*half->docList(), *adaptive->docList(), "unused");
+
+  SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests, TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  TypoQuery::exhaustiveProximityForTests = true;
+  auto exhaustive = search(adaptiveField, 5);
+  TypoQuery::exhaustiveProximityForTests = false;
+  auto pruned = search(adaptiveField, 5);
+  ASSERT_OK(exhaustive);
+  ASSERT_OK(pruned);
+  ASSERT_EQ(5, pruned->docList()->row_count);
+  expectSameRows(*exhaustive->docList(), *pruned->docList(), "unused");
+
+  auto relaxed = search(adaptiveField, -1, "");
+  ASSERT_OK(relaxed);
+  EXPECT_EQ(0, selectionStep(*relaxed));
+  expectSameRows(*adaptive->docList(), *relaxed->docList(), "unused");
+
+  // Both fields are in one analysis group. The unchanged field wins the tie=0 combination.
+  constexpr auto noProximity = R"(,"relax":false,"proximity":false)";
+  auto alone = search(R"({"field":"reference_name","prefix":{"length_weight":0.5}})", -1, noProximity);
+  auto mixed = search(R"({"field":"title_name","weight":0.01,"prefix":{"length_weight":"adaptive"}},"reference_name")", -1, noProximity);
+  ASSERT_OK(alone);
+  ASSERT_OK(mixed);
+  ASSERT_EQ(31, alone->docList()->row_count);
+  expectSameRows(*alone->docList(), *mixed->docList(), "unused");
+}
+
+TEST_F(InstantQueryTest, adaptivePrefixLengthWithoutNorms) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_un");
+  title.parent = "_un";
+  title.norms = false;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "short", "title_un", "Harvey", "tag_s", "movie", "views_i", 5),
+                              flatdoc("id", "long", "title_un", "Harry Potter", "views_i", 10)},
+                             UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view prefix, std::string_view q) {
+    return run(std::format(R"({{"instant_query":{{"fields":[{{"field":"title_un","prefix":{}}}],
+      "qualifiers":["tag_*"],"popularity":{{"field":"views_i","reference":10}},"relax":false}}}})", prefix), q, true);
+  };
+  auto half = search("true", "har");
+  auto adaptive = search(R"({"length_weight":"adaptive"})", "har");
+  ASSERT_OK(half);
+  ASSERT_OK(adaptive);
+  ASSERT_EQ(2, adaptive->docList()->row_count);
+  expectSameRows(*half->docList(), *adaptive->docList(), "unused");
+  auto notes = helper.getSearchEngine().explain(adaptive->rawRequest(), {});
+  EXPECT_TRUE(std::ranges::none_of(notes, [](const auto& note) { return note.contains("BM25 b "); }));
+  auto qualified = search(R"({"length_weight":"adaptive"})", "tag_s:movie ");
+  ASSERT_OK(qualified);
+  EXPECT_EQ(1, qualified->docList()->row_count);
 }
 
 // The letters are highlighted, and so is an unfinished name behind them.

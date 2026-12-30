@@ -344,6 +344,11 @@ protected:
                  .wholeWord = any({1.0f, 1.1f, 2.0f, 50.0f, 1e6f, 1e30f})};
   }
 
+  static void randomPrefixLengthWeights(Oracle::Query& q, std::mt19937& random) {
+    constexpr float weights[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+    for (auto& field : q.fields) field.prefixLengthWeight = weights[random() % std::size(weights)];
+  }
+
   using Kind = TypedWords::Word::Kind;
 
   // The words as the engine takes them. It borrows the query's strings.
@@ -359,7 +364,11 @@ protected:
       auto groups = Oracle::spellingGroups(q.fields);
       fields.resize(q.fields.size());
       for (size_t g = 0; g < groups.size(); ++g) {
-        for (size_t f : groups[g]) fields[f] = {q.fields[f].name, q.fields[f].weight, (int32_t)g};
+        for (size_t f : groups[g]) {
+          const auto& field = q.fields[f];
+          fields[f] = {.name = field.name, .weight = field.weight, .group = (int32_t)g,
+                       .prefixLengthWeight = field.prefixLengthWeight};
+        }
         corrections.push_back({.lengths = q.lengths, .off = !q.fields[groups[g].front()].typos});
       }
       if (std::ranges::none_of(corrections, &TypedWords::Corrections::off)) corrections.clear();
@@ -395,7 +404,8 @@ protected:
       words = {places, fields, written, {.corrections = {.lengths = q.lengths}, .common = rules.common, .splitCount = rules.splitCount,
                                          .splitShare = rules.splitShare, .commonSplitShare = rules.commonSplitShare,
                                          .commonSplitRatio = rules.commonSplitRatio, .begunSplitCount = rules.begunSplitCount,
-                                         .begunSplitShare = rules.begunSplitShare, .loosest = (Reading)q.loosest,
+                                         .begunSplitShare = rules.begunSplitShare, .everydayCount = rules.everydayCount,
+                                         .everydayShare = rules.everydayShare, .loosest = (Reading)q.loosest,
                                          .replaceMissing = q.replaceMissing, .likelyFree = q.foundNone,
                                          .factors = {q.factors.readings, q.factors.lacking, q.factors.wholeWord}}, corrections};
     }
@@ -1232,7 +1242,7 @@ struct SplitReference {
       base += (size_t)segment.maxDoc();
       const Block& rarer = hasFirst.size() <= hasSecond.size() ? hasFirst : hasSecond;
       for (size_t at = 0; at < rarer.size(); at += BLOCK) {
-        halves.blocks.emplace_back(rarer.begin() + (int64_t)at, rarer.begin() + (int64_t)std::min(at + BLOCK, rarer.size()));
+        halves.blocks.emplace_back(rarer.begin() + (int64_t)at, rarer.begin() + (int64_t)std::min<size_t>(at + BLOCK, rarer.size()));
       }
       firstDocs += (double)hasFirst.size();
       secondDocs += (double)hasSecond.size();
@@ -1917,6 +1927,7 @@ std::string describe(const Oracle::Query& q) {
   for (const auto& p : q.places) out += std::format(" {}{}{}", p.needed ? "+" : "", p.word, p.unfinished ? "*" : "");
   for (const auto& field : q.fields) {
     if (!field.complete || !field.typos) out += std::format(" [{} prefix={} typos={}]", field.name, field.complete, field.typos);
+    if (field.prefixLengthWeight != 0.5f) out += std::format(" [{} length_weight={}]", field.name, field.prefixLengthWeight);
   }
   return out + std::format(" with factors {} {} {} {}", q.factors.readings[1], q.factors.readings[2], q.factors.lacking[1], q.factors.wholeWord);
 }
@@ -2299,7 +2310,7 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q, const Oracle::Rules
     }
     settings.push_back(p);
   }
-  TypedProximity proximity{.weight = q.closeness, .fields = settings};
+  TypedProximity proximity{.weight = q.closeness, .fields = settings, .missing = q.missingCloseness};
   TypoQuery query(typed.words, q.tie, q.minMatch, q.omissions, nullptr, geometry ? &geometry->layout : nullptr,
                   geometry ? &proximity : nullptr);
   MemPool pool;
@@ -2718,6 +2729,7 @@ TEST_F(TypoToleranceTest, splitsInPartsOfAWindow) {
 }
 
 TEST_F(TypoToleranceTest, proximityWithAnyFactors) {
+  auto weights = rng;
   for (int round = 0; round < 8; round++) {
     words.emplace(rng);
     for (auto& word : words->all) {  // without marks, at which the schema breaks words
@@ -2739,7 +2751,7 @@ TEST_F(TypoToleranceTest, proximityWithAnyFactors) {
       if (rng() % 2) {
         auto& last = q.places.back();
         auto text = una::utf8to32u(last.word);
-        last.word = una::utf32to8(text.substr(0, std::min(text.size(), 1 + rng() % 3)));
+        last.word = una::utf32to8(text.substr(0, std::min<size_t>(text.size(), 1 + rng() % 3)));
         last.unfinished = true;
       }
       // Closeness is tested with fields of one group.
@@ -2750,9 +2762,150 @@ TEST_F(TypoToleranceTest, proximityWithAnyFactors) {
       }
       proximityFields(q);
       randomFactors(q);
+      randomPrefixLengthWeights(q, weights);
       SCOPED_TRACE(std::format("round {}: {}", round, describe(q)));
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
       if (HasFailure()) return;
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, proximityWithOmissions) {
+  const std::vector<Oracle::Value> values{
+      {{"blade", 0}, {"runner", 1}}, {{"bladerunner", 0}}, {{"blade", 0}, {"runner", 3}},
+      {{"blade", 0}, {"theatre", 1}}, {{"runner", 0}, {"violet", 1}},
+      {{"movie", 0}, {"violet", 1}}, {{"blaze", 0}}, {{"movie", 0}, {"runner", 1}},
+      {{"black", 0}, {"bird", 1}}, {{"blade", 0}, {"blackbird", 1}}};
+  docs.resize(96);
+  auto draw = [&]() { return values[rng() % values.size()]; };
+  for (auto& doc : docs) {
+    doc.fields["title_w"] = {draw(), draw()};
+    if (rng() % 3) doc.fields["body_w"] = {draw()};
+  }
+  indexProximityScorers(32);
+  SearchOverridesGuard guard(TypoQuery::checkDropsForTests, TypoQuery::exhaustiveProximityForTests);
+  TypoQuery::checkDropsForTests = true;
+  for (int trial = 0; trial < 12; ++trial) {
+    SCOPED_TRACE(trial);
+    Oracle::Query q{.places = {{"blade", 0}, {"runner", 1}, {"movie", 2}, {"violet", 3}, {"theatre", 4}},
+                    .fields = {{"title_w"}}, .omissions = 1 + trial % 2, .lengths = {{4, 9}}};
+    q.places.resize(3 + (size_t)trial % 3);
+    if (trial % 4 == 1) q.places[2].word = "blade";
+    if (trial % 4 >= 2) {
+      q.places[0].word = "blaxe";
+      q.replaceMissing = trial % 4 == 3;
+    }
+    if (trial % 3 == 0) {
+      q.places.back().word = "t";
+      q.places.back().unfinished = true;
+    }
+    if (trial % 3 == 1) {
+      q.places[1].word = "ru";
+      q.places[1].unfinished = true;
+    }
+    if (trial % 4 == 2) {
+      q.places[1].runBreak = true;
+      q.places[1].next = Oracle::Link::BARRIER;
+    }
+    if (trial % 2) {
+      q.fields.push_back({.name = "body_w", .weight = 0.7f});
+      q.tie = 0.2f;
+    }
+    proximityFields(q);
+    q.fields[0].start = 0.15f;
+    q.fields[0].whole = 0.4f;
+    if (q.fields.size() > 1) q.fields[1].closeness = 0.35f;
+    q.factors = {.readings = {1.0f, 0.7f, 0.4f}, .lacking = {1.0f, 0.2f, 0.04f}, .wholeWord = 1.3f};
+    auto bounds = rules();
+    bounds.everydayCount = std::array{10, 35, 60, 96}[rng() % 4];
+    for (bool exhaustive : {false, true}) {
+      TypoQuery::exhaustiveProximityForTests = exhaustive;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q, bounds));
+      if (HasFailure()) return;
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, everydayWordsWithOmissions) {
+  docs.resize(8);
+  for (size_t i = 0; i < docs.size(); ++i) {
+    for (auto field : {"title_w", "body_w"}) {
+      auto& value = docs[i].fields[field].emplace_back(Oracle::Value{{"very", 0}, {"common", i % 2 ? 1 : 4}});
+      if (i < 2) value.insert(value.end(), {{"blade", 6}, {"runner", 7}});
+    }
+    docs[i].deleted = i == 5;
+  }
+  indexProximityScorers(docs.size());
+  for (std::string_view field : {"title_w", "body_w"}) {  // the body has no closeness for begun words
+    for (bool begun : {false, true}) {
+      Oracle::Query q{.places = {{"very", 0}, {"xyzzy", 1}, {"common", 2}}, .fields = {{std::string(field)}},
+                      .omissions = 1, .replaceMissing = false};
+      if (begun) q.places.push_back({.word = "bladerun", .position = 3, .needed = true, .unfinished = true});
+      proximityFields(q);
+      auto plain = q;
+      plain.missingCloseness = false;
+      // How many documents a telling word may have. A deleted one counts in both numbers.
+      for (auto [count, share] : {std::pair(7, 2), {8, 2}, {0, 2}, {0, 1}}) {
+        SCOPED_TRACE(std::format("{} {} {} {}", field, begun, count, share));
+        auto bounds = rules();
+        bounds.everydayCount = count;
+        bounds.everydayShare = share;
+        ASSERT_NO_FATAL_FAILURE(checkScorers(q, bounds));
+        auto score = [&](const auto& query) { return Oracle(docs, query, bounds).ranked().front().score; };
+        if (begun || count == 8 || share == 1) EXPECT_GT(score(q), score(plain));
+        else EXPECT_EQ(score(q), score(plain));
+      }
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, positionReadsForOmissions) {
+  docs.resize(2);
+  docs[0].fields["title_w"] = {{{"blade", 0}, {"theatre", 1}}};
+  docs[1].fields["title_w"] = {{{"blade", 0}, {"runner", 1}}};
+  indexProximityScorers(docs.size());
+  for (bool shortLast : {false, true}) {
+    SCOPED_TRACE(shortLast);
+    Oracle::Query q{.places = {{"blade", 0}, {"movie", 1},
+                               {.word = shortLast ? "t" : "runner", .position = 2,
+                                .needed = true, .unfinished = shortLast}},
+                    .fields = {{"title_w"}, {"body_w"}}, .omissions = 1,
+                    .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+    Typed typed(q, rules());
+    Geometry geometry(q, typed.written);
+    TypedProximity proximity;
+    TypoQuery query(typed.words, q.tie, q.minMatch, q.omissions, nullptr, &geometry.layout, &proximity);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    query.validateLogical(context.planningContext());
+    auto* weight = query.createWeight(context, Query::NEED_SCORES);
+    auto scorer = [&] { return weight->createScorer(pool, reader->segments().front()); };
+    int32_t hit = shortLast ? 0 : 1;
+    for (bool known : {false, true}) {
+      SkipStatsScope stats;
+      auto* s = scorer();
+      ASSERT_NE(s, nullptr);
+      if (known) {
+        ASSERT_EQ(s->next(), hit);
+        EXPECT_GT(s->score(), 0.0f);
+      } else {
+        int32_t doc = hit;
+        float score = 0.0f;
+        ASSERT_EQ(s->applyToCandidates(&doc, &score, 1, true), 1);
+        EXPECT_GT(score, 0.0f);
+      }
+      EXPECT_EQ(SkipStats::proximityPositionDocs, shortLast ? 0 : 1);
+      if (shortLast) { EXPECT_EQ(SkipStats::proximityTextCuts, 1); }
+    }
+    if (!shortLast) {
+      SkipStatsScope stats;
+      auto* s = scorer();
+      ASSERT_NE(s, nullptr);
+      float score = 0.0f;
+      const float floor = 10.0f;
+      EXPECT_EQ(s->applyToCandidatesWithFloors(&hit, &score, std::span(&floor, 1)), 0);
+      EXPECT_EQ(SkipStats::proximityPositionDocs, 0);
+      EXPECT_EQ(SkipStats::proximityTextCuts, 1);
     }
   }
 }
@@ -3034,7 +3187,7 @@ TEST_F(TypoToleranceTest, begunSplitsHoweverTheyAreRead) {
       }
     }
     indexProximityScorers(docs.size() / (1 + rng() % 2) + 1);
-    for (auto from : {Docs::AUTO, Docs::WINDOWS, Docs::WHOLE, Docs::DOMAIN}) {
+    for (auto from : {Docs::AUTO, Docs::WINDOWS, Docs::WHOLE, Docs::IN_DOMAIN}) {
       PrefixPair::docsForTests = from;
       for (int32_t before : {0, 1, 2}) {
         Oracle::Query q{.places = {{"bladeru", before, Oracle::Link::SPACE, false, true}},
@@ -3859,20 +4012,24 @@ TEST_F(TypoToleranceTest, completionJointLengths) {
   TypoQuery::lookAheadForTests = true;
   for (size_t size : {docs.size(), size_t{61}}) {
     indexDocs(size, true);
-    Oracle::Query q{.places = {{.word = "reef"}, {.word = "he", .position = 1, .unfinished = true}},
-                    .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1].word = "r";
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1].word = "he";
-    q.minMatch = 1;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.minMatch = 0;
-    q.omissions = 1;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.omissions = 0;
-    q.fields.push_back({.name = "body_w", .weight = 1.25f});
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    for (float weight : {0.5f, 1.0f}) {
+      SCOPED_TRACE(weight);
+      Oracle::Query q{.places = {{.word = "reef"}, {.word = "he", .position = 1, .unfinished = true}},
+                      .fields = {{.name = "title_w", .prefixLengthWeight = weight}},
+                      .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1].word = "r";
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1].word = "he";
+      q.minMatch = 1;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.minMatch = 0;
+      q.omissions = 1;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.omissions = 0;
+      q.fields.push_back({.name = "body_w", .weight = 1.25f, .prefixLengthWeight = weight});
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    }
   }
 }
 
@@ -3895,25 +4052,29 @@ TEST_F(TypoToleranceTest, completionMatchLengths) {
   TypoQuery::lookAheadForTests = true;
   for (size_t perSegment : {docs.size(), size_t{45}}) {
     ASSERT_NO_FATAL_FAILURE(indexProximityScorers(perSegment));
-    Oracle::Query q{.places = {{.word = "red"}, {.word = "he", .unfinished = true}},
-                    .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1].word = "r";  // The same "red" token can cover both places.
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1] = {.word = "red"};
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1] = {.word = "heat"};
-    q.loosest = Oracle::Reading::SPACING;  // A join needs no second token.
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places.emplace_back(Oracle::Place{.word = "other"});
-    q.omissions = 1;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.omissions = 0;
-    q.minMatch = 2;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places.pop_back();
-    q.fields.push_back({.name = "body_w"});
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    for (float weight : {0.5f, 1.0f}) {
+      SCOPED_TRACE(weight);
+      Oracle::Query q{.places = {{.word = "red"}, {.word = "he", .unfinished = true}},
+                      .fields = {{.name = "title_w", .prefixLengthWeight = weight}},
+                      .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1].word = "r";  // The same "red" token can cover both places.
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1] = {.word = "red"};
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1] = {.word = "heat"};
+      q.loosest = Oracle::Reading::SPACING;  // A join needs no second token.
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places.emplace_back(Oracle::Place{.word = "other"});
+      q.omissions = 1;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.omissions = 0;
+      q.minMatch = 2;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places.pop_back();
+      q.fields.push_back({.name = "body_w", .prefixLengthWeight = weight});
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    }
   }
 }
 
@@ -3921,6 +4082,7 @@ TEST_F(TypoToleranceTest, completionScorers) {
   using Mode = MultiTermQuery::Weight::ScorerMode;
   auto& mode = MultiTermQuery::Weight::scorerModeForTests;
   SearchOverridesGuard guard(mode);
+  auto weights = rng;
   for (auto selected : {Mode::FORCE_EAGER, Mode::FORCE_WINDOWED, Mode::FORCE_HEAP}) {
     mode = selected;
     SCOPED_TRACE((int)mode);
@@ -3943,9 +4105,10 @@ TEST_F(TypoToleranceTest, completionScorers) {
       size_t caret = i % 2 ? q.places.size() - 1 : q.places.size() - 2;
       auto& place = q.places[caret];
       auto text = una::utf8to32u(place.word);
-      place.word = una::utf32to8(text.substr(0, std::min(text.size(), 1 + rng() % 3)));
+      place.word = una::utf32to8(text.substr(0, std::min<size_t>(text.size(), 1 + rng() % 3)));
       place.unfinished = true;
       place.needed = q.omissions != 0;
+      randomPrefixLengthWeights(q, weights);
       SCOPED_TRACE(describe(q));
       checkScorers(q);
       ASSERT_FALSE(HasFailure());
@@ -4161,6 +4324,7 @@ TEST_F(TypoToleranceTest, marksOfALoneBeginning) {
 TEST_F(TypoToleranceTest, rowsOfLetters) {
   using Docs = PrefixPair::Docs;
   SearchOverridesGuard overrides(ClosenessSource::routeForTests, PrefixPair::docsForTests);
+  auto weights = rng;
   constexpr ClosenessSource::Route ROUTES[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS, ClosenessSource::Route::WINDOWS,
                                                ClosenessSource::Route::ROWS, ClosenessSource::Route::TEXT, ClosenessSource::Route::MIXED};
   // The words are in more documents than the letters, or a split would find those anywhere.
@@ -4247,6 +4411,7 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
       livingOnly = cached && q.places.back().unfinished;
       if (rng() % 3 == 0) q.minMatch = 1;
       else q.omissions = (int32_t)(rng() % 2);
+      randomPrefixLengthWeights(q, weights);
       SCOPED_TRACE(std::format("round {}: {}", round, describe(q)));
       {
         Typed typed(q, rules());

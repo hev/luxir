@@ -93,6 +93,7 @@ public:
     // in its place is worth as much or more, so this is asked for last, and only where nothing is.
     // Its weight is 0, and it has no halves.
     bool free = false;
+    bool everyday = false;  // in so many documents that it says little about any of them
 
     // The documents of a split if they are known.
     DocSet* docs(int32_t segmentOrd) const { return counted ? counted->docs(segmentOrd) : nullptr; }
@@ -210,6 +211,8 @@ public:
       const auto* type = context.topReader.schema()->getFieldTypePtr(typedFields.front().name);
       if (type && type->type() == FieldType::TEXT) lengths.enable(Paths(query));
     }
+    const auto& rules = query.getTyped().rules;
+    const int64_t everyday = std::max<int64_t>(rules.everydayCount, context.topReader.maxDoc() / rules.everydayShare);
     for (const Spellings::Edge& edge : query.spellings(context).edges) {
       Beside* beside = nullptr;
       alternatives.clear();
@@ -300,14 +303,30 @@ public:
                 exact != ProximityPlan::Exact::NONE, correctedBeginning, s.middle},
                 changes, exact == ProximityPlan::Exact::ORIGINAL});
           }
+          int64_t docFreq = edge.scoredDocFreq(s, f);
+          a.everyday = docFreq > everyday;
           bool shared = !a.completion && Spellings::Edge::sharesCorrectionPrice(s);
           if (shared && corrections) {
             a.bm25 = corrections;
             continue;
           }
           auto bm25 = fields[f]->bm25;
-          if (a.completion) bm25.b *= 0.5f;
-          a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = edge.scoredDocFreq(s, f)}, Similarity(bm25));
+          if (a.completion) {
+            const auto& field = typedFields[f];
+            if (field.adaptivePrefixLength && !s.wholeDocFreq.empty()) {
+              int64_t whole = s.wholeDocFreq[f];
+              bm25.b *= (float)std::min((double)TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT,
+                                        (double)whole / (double)docFreq);
+              if (auto* notes = context.planningContext().proofNotes) {
+                auto line = std::format("Completion '{}' in '{}': BM25 b {} ({} whole, {} prefix documents)",
+                                        s.term, field.name, bm25.b, whole, docFreq);
+                if (!std::ranges::contains(*notes, line)) notes->push_back(std::move(line));
+              }
+            } else {
+              bm25.b *= field.prefixLengthWeight;
+            }
+          }
+          a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = docFreq}, Similarity(bm25));
           if (shared) corrections = a.bm25;
         }
       }
@@ -1436,7 +1455,7 @@ TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32
       choice(choice), layout(layout), proximity(proximity) {
   assert(!typed.places.empty());
   assert(typed.rules.splitShare > 0 && typed.rules.begunSplitShare > 0 && typed.rules.splitSample > 0);
-  assert(typed.rules.commonSplitShare > 0 && typed.rules.commonSplitRatio > 0);
+  assert(typed.rules.commonSplitShare > 0 && typed.rules.commonSplitRatio > 0 && typed.rules.everydayShare > 0);
   assert(std::ranges::all_of(typed.words, [&](const TypedWords::Word& word) {
     return 0 <= word.first && 1 <= word.places && (size_t)word.end() <= typed.places.size()
         && std::ranges::contains(typed.fields, word.group, &TypedWords::Field::group);
@@ -1479,7 +1498,13 @@ uint64_t TypoQuery::hashImpl() const {
     for (float factor : factors.omissions) value = mixHash(value, std::bit_cast<uint32_t>(factor));
     value = mixHash(value, std::bit_cast<uint32_t>(factors.wholeWord));
   }
-  for (const auto& field : typed.fields) value = mixHash(value, field.name);
+  for (const auto& field : typed.fields) {
+    value = mixHash(value, field.name);
+    if (field.adaptivePrefixLength) value = mixHash(value, UINT32_MAX);
+    else if (field.prefixLengthWeight != TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT) {
+      value = mixHash(value, std::bit_cast<uint32_t>(field.prefixLengthWeight == 0.0f ? 0.0f : field.prefixLengthWeight));
+    }
+  }
   for (const auto& word : typed.words) value = mixHash(value, word.form);
   if (proximity) {
     auto hashFloat = [&](std::optional<float> f) {
@@ -1488,6 +1513,7 @@ uint64_t TypoQuery::hashImpl() const {
     hashFloat(proximity->weight);
     hashFloat(proximity->start);
     hashFloat(proximity->whole);
+    value = mixHash(value, proximity->missing);
     for (const auto& field : proximity->fields) {
       value = mixHash(value, field.off);
       hashFloat(field.factor);
@@ -1527,10 +1553,11 @@ void TypoQuery::noteProximity(FieldResolver& resolver, IndexReader& reader, cons
     std::shared_ptr<const IndexReader::FrequentWords> frequent;
     auto field = ProximityPlan::field(reader, name, reader.field(name), options, f, frequent);
     resolver.note(std::format("Words close together in '{}': weight {}, field factor {}, start share {}, "
-                              "whole share {}, completions {}",
+                              "whole share {}, completions {}, missing {}",
                               name, options.weight, field.factor, field.shares.single.start,
                               field.wholeShare,
-                              field.factor > 0.0f && field.begun ? "on" : "off"));
+                              field.factor > 0.0f && field.begun ? "on" : "off",
+                              options.missing ? "on" : "off"));
   }
 }
 
@@ -1550,7 +1577,7 @@ void TypoQuery::validateLogicalImpl(PlanningContext&, float multiplier) const {
   }
 }
 
-// Weights, factors, the tie, and whether likely corrections are free only shape scores.
+// Weights, factors, prefix length weight, the tie, and free corrections only shape scores.
 // The frequencies of the reader's terms decide which spellings there are.
 FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKeyContext& ctx) const {
   out.appendKind(kind);
@@ -1573,7 +1600,7 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
     out.appendInt32(word.group);
     out.appendInt32(word.first);
     out.appendInt32(word.places);
-    out.appendByte((uint8_t)word.kind | (word.unfinished ? 0x80 : 0) | (word.noEdit ? 0x40 : 0));
+    out.appendByte((uint8_t)word.kind | (word.unfinished ? 0x80 : 0) | (word.noEdit ? 0x40 : 0) | (word.strict ? 0x20 : 0));
     out.appendInt32(word.mark);
   }
   auto append = [&](const TypedWords::Corrections& policy) {
@@ -1625,7 +1652,16 @@ Query::Weight* TypoQuery::createWeight(Context& context, int32_t flags, float mu
 }
 
 void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
+  // The query of the phrase, a filter beside this one, shows the words of an open quote.
+  int32_t quoteFirst = INT32_MAX, quoteEnd = 0;
+  for (const auto& word : typed.words) {
+    if (!word.strict) continue;
+    quoteFirst = std::min(quoteFirst, word.first);
+    quoteEnd = std::max(quoteEnd, word.end());
+  }
+  bool hasPhrase = quoteEnd - quoteFirst > 1;
   for (const auto& edge : spellings(context).edges) {
+    if (hasPhrase && edge.first >= quoteFirst && edge.first < quoteEnd) continue;
     for (const Spelling& s : edge.spellings) {
       for (size_t f = 0; f < typed.fields.size(); f++) {
         if (s.kind == Spelling::Kind::NEIGHBORS || s.in(f) == Spelling::Presence::ABSENT) continue;

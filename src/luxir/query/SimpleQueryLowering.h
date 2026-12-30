@@ -18,6 +18,7 @@
 
 namespace luxir {
 
+struct MultiTermLimits;
 struct TypedLayout;
 
 struct SimpleQueryOptions {
@@ -69,10 +70,12 @@ struct SimpleQueryOptions {
   float tie = 1.0f;
   // See SimpleQuerySyntax.
   bool searchBox = false;
+  bool hasPopularity = false;
   std::optional<TypedProximity> proximity;
   IndexReader* reader = nullptr;
   bool literalOnly = false;    // the words have to be as they are typed, or missing between their neighbors
   bool captureLayout = false;  // internal scoring geometry, also available in resolved explain
+  const MultiTermLimits* multiTermLimits = nullptr;
 
   explicit SimpleQueryOptions(const CoerceContext& coerceContext)
     : coerceContext(coerceContext) {}
@@ -106,6 +109,7 @@ struct SimpleQueryQuote {
     const api::Query* exact;
     std::string_view name;  // relative to the node's nested path
     float weight;
+    std::optional<float> prefixLengthWeight;
   };
   std::span<const Field> fields;
   float tie;
@@ -128,6 +132,7 @@ struct SimpleQueryWords {
   const TypedLayout* layout = nullptr;
   const TypedProximity* proximity = nullptr;
   int32_t min_remaining = -1;  // -1 if this clause cannot relax
+  std::span<const TypedText::Phrase> phrase = {};
 };
 
 // How deep the query of a unit can nest: the fields, a weight, and the leaf.  The
