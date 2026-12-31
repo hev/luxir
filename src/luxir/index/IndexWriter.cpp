@@ -1054,6 +1054,8 @@ struct IndexWriter::MergeCandidate {
   std::vector<Contribution> contributions;
   boost::unordered_flat_set<std::string_view> deadFields;
 
+  bool hasTieredImage = false;
+
   bool compatibleWith(std::span<const MergeFieldSignature> signatures) const {
     return std::ranges::all_of(contributions, [&](const auto& entry) {
       return signatures[entry.field].compatibleWith(entry.signature);
@@ -1164,13 +1166,20 @@ IndexWriter::MergeCandidates IndexWriter::_collectMergeCandidatesLocked(std::spa
   result.candidates.reserve(segs.size());
   for (auto* seg : segs) {
     auto& candidate = result.candidates.emplace_back(MergeCandidate{{seg, getSegmentCore(*seg), seg->liveRecord()}, {}, {}});
-    if (segs.size() == 1) break;
     auto& core = *candidate.source.core;
     for (const auto& space : core.spaces()) {
       auto& reader = *core.spaceReader(space.path);
       for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
         auto header = reader.fieldHeader(ordinal);
         if (!header.docsWithField || header.type == FieldType::BIN) continue;
+        // Each compressed-only column has its own PCA frame. Never pass
+        // those list bytes through the ordinary row transcoder.
+        if (header.type == FieldType::VECTOR && MergeFieldSignature::hasBytesColumn(header) &&
+            reader.fieldInfo(ordinal)->bytesColumn()->vectorEncoding == vcodec::TIEREDQ_IMAGE) {
+          candidate.hasTieredImage = true;
+          continue;
+        }
+        if (segs.size() == 1) continue;
         auto signature = MergeFieldSignature::classify(header, reader, ordinal);
         MergeCandidates::FieldKey key{space.path, std::string_view(header.name)};
         auto [it, inserted] = fields.try_emplace(key, result.fields.size());
@@ -1332,6 +1341,7 @@ struct IndexWriter::MergeAdmission {
   }
 
   Result offer(const MergeCandidate& candidate) {
+    if (candidate.hasTieredImage) return Result::SKIPPED;
     if (!candidate.compatibleWith(signatures)) return Result::SKIPPED;
     sawCompatiblePair |= !sources.empty();
     auto* seg = candidate.source.seg;
@@ -1473,6 +1483,8 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitForceMergeLocked(
     std::unique_lock<TimedMutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool pack) {
   if (segs.empty()) return {};
   auto selection = _collectMergeCandidatesLocked(segs);
+  if (std::ranges::any_of(selection.candidates, &MergeCandidate::hasTieredImage))
+    throw RequestError("force merge requires raw vectors for TieredQ segments");
   _resolveLiveContributions(lock, retire, selection);
   // Check persisted types, then string layouts, then vector dimensions.
   for (const auto& field : selection.fields) {

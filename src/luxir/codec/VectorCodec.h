@@ -38,6 +38,9 @@ enum class VectorEncoding : uint8_t { F32 = 0, F16 = 1, BF16 = 2, SQ8 = 3, BIT =
 
 namespace vcodec {
 
+// A whole IVF image in the values slice. Never pass it to a row decoder.
+inline constexpr uint8_t TIEREDQ_IMAGE = 5;
+
 inline constexpr int32_t SQ8_HEADER_BYTES = 2 * (int32_t)sizeof(float);
 inline constexpr int32_t SQ8_LEVELS = 255;
 // Largest finite binary16 value.

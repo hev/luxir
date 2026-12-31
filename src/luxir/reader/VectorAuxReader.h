@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "AuxReader.h"
+#include "luxir/codec/TieredQ.h"
 #include "ReaderErrors.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/api/luxir_types.hpp"
@@ -38,6 +39,7 @@
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
@@ -57,7 +59,7 @@ struct VectorAuxMeta {
   int32_t version = VERSION;
   int32_t dims = 0;
   int32_t metric = 0;       // raw luxir::api::VectorMetric value
-  int32_t engine = 0;       // ENGINE_IVFPQ or ENGINE_IVFRABITQ: the overlay's codec
+  int32_t engine = 0;       // Persisted overlay codec
   int32_t nlist = 0;
   int32_t pqM = 0;          // ENGINE_IVFPQ only
   int32_t pqBits = 0;       // ENGINE_IVFPQ only
@@ -81,6 +83,7 @@ struct VectorAuxMeta {
   static constexpr int32_t ENGINE_IVFPQ = 1;
   // Bare IndexIVFRaBitQ in rotated space; queries use the recorded transform.
   static constexpr int32_t ENGINE_IVFRABITQ = 2;
+  static constexpr int32_t ENGINE_IVFTIEREDQ = 3;
 
   std::string toBytes() const {
     return std::string((const char*)this, sizeof(VectorAuxMeta));
@@ -101,13 +104,13 @@ struct VectorAuxMeta {
         "VectorAuxMeta: aux '{}' has unsupported metadata version {}",
         auxName, (int32_t)meta.version));
     }
-    if (meta.engine != ENGINE_IVFPQ && meta.engine != ENGINE_IVFRABITQ) {
+    if (meta.engine != ENGINE_IVFPQ && meta.engine != ENGINE_IVFRABITQ && meta.engine != ENGINE_IVFTIEREDQ) {
       // (int32_t) copies: can't bind a reference to a packed field.
       throw std::runtime_error(std::format(
         "VectorAuxMeta: aux '{}' has unsupported vector engine {}",
         auxName, (int32_t)meta.engine));
     }
-    if (meta.nlist <= 0 || meta.faissHeaderBytes <= 0) {
+    if (meta.nlist <= 0 || (meta.engine != ENGINE_IVFTIEREDQ && meta.faissHeaderBytes <= 0)) {
       throw std::runtime_error(std::format(
         "VectorAuxMeta: aux '{}' has an invalid layout (nlist={} faissHeaderBytes={})",
         auxName, (int32_t)meta.nlist, (int64_t)meta.faissHeaderBytes));
@@ -594,6 +597,7 @@ public:
       file(std::move(file)), meta(meta), segment(segment) {
     decoding([this] {
       uint64_t size = this->file->size();
+      if (isTieredQ()) return;
       if (headBytes() > size || size - headBytes() < sizeof(VectorAuxListsFooter)) {
         throw std::runtime_error(std::format(
           "VectorAuxReader: aux '{}' file of {} bytes cannot hold its {}-byte header, list sizes and footer",
@@ -620,7 +624,7 @@ public:
     };
     std::vector<const VectorAuxReader*> cold;
     for (const auto* reader : readers) {
-      if (reader == nullptr || reader->loaded.load(std::memory_order_acquire)) continue;
+      if (reader == nullptr || reader->isTieredQ() || reader->loaded.load(std::memory_order_acquire)) continue;
       if (reader->directBase) {
         attempt([&] {
           reader->decode(reader->directBase, reader->directBase + reader->file->size() - sizeof(VectorAuxListsFooter));
@@ -675,6 +679,26 @@ public:
   int32_t getDims() const noexcept { return meta.dims; }
   int32_t getMetric() const noexcept { return meta.metric; }
   int32_t getEngine() const noexcept { return meta.engine; }
+  bool isTieredQ() const noexcept { return meta.engine == VectorAuxMeta::ENGINE_IVFTIEREDQ; }
+
+  // The list spans borrow the mapping or the caller's request pins.
+  TieredQ tieredIndex() const {
+    if (!isTieredQ()) throw std::logic_error("not a TieredQ overlay");
+    const char* base = directBase;
+    if (!base) {
+      auto whole = ReadPart::wholeFile(*file, PartKind::VECTORS);
+      if (!currentReadScope()) throw std::logic_error("TieredQ requires an active read scope");
+      base = currentReadScope()->pin(whole.whole()).data();
+    }
+    TieredQ model;
+    decoding([&] {
+      model = TieredQ::read({(const uint8_t*)base, file->size()});
+      if (model.dims() != meta.dims || model.nlist() != meta.nlist)
+        throw std::runtime_error("TieredQ overlay metadata mismatch");
+    });
+    return model;
+  }
+
   bool isRaBitQ() const noexcept { return meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ; }
   /// The overlay's lists also hold their rows in RaBitQBlockLayout.
   bool hasBlockLists() const noexcept { return meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS; }
@@ -716,6 +740,7 @@ public:
   // not load it. faiss::Index::search is thread-safe for concurrent readers
   // after construction.
   faiss::Index* getFaissIndex() const {
+    if (isTieredQ()) throw std::logic_error("TieredQ does not have a FAISS index");
     if (!isLoaded()) {
       const VectorAuxReader* self = this;
       load(std::span(&self, 1));

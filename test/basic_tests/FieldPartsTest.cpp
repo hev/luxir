@@ -996,7 +996,9 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
            "vector column must use fixed stride");
     reject("vec", [](auto& record) { record.field.bytes.values.bytes = 3; },
            "vector stride is not a whole vector in the column's encoding");
-    reject("vec", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::BIT + 1; },
+    reject("vec", [](auto& record) { record.field.bytes.vectorEncoding = vcodec::TIEREDQ_IMAGE; },
+           "invalid TieredQ image");
+    reject("vec", [](auto& record) { record.field.bytes.vectorEncoding = UINT8_MAX; },
            "unknown vector encoding");
     reject("bytes", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::F16; },
            "vector options on a non-vector column");

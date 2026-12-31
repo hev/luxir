@@ -48,6 +48,7 @@ class MergeReservations;
 /// ranking and doc collapse.
 class VectorIndexBuilder {
 public:
+  static std::vector<uint8_t> tieredImage(std::span<const float> rows, const VectorFieldType& ft);
   // Aux index name prefix (e.g. "vec.title_v").
   static constexpr std::string_view NAME_PREFIX = "vec.";
   static constexpr std::string_view KIND = "vector_faiss";

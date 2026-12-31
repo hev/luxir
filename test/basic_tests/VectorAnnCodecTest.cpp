@@ -908,3 +908,43 @@ TEST_F(VectorAnnCodecTest, intervalEndpointsSupportPaddedDimensionsAndQueryBits)
     EXPECT_EQ(knnIds(h, query, false, 0, false, 1, 1), knnIds(h, query, true, 0, false, 1, 1));
   }
 }
+
+TEST_F(VectorAnnCodecTest, tieredColumnAndOverlay) {
+  for (bool compact : {true, false}) {
+    CollectionHelper h("main");
+    h.clear();
+    api::VectorAnnDef ann;
+    ann.codec = api::VectorAnnDef::Codec::TIEREDQ;
+    ann.nlist = 8;
+    ann.tieredq.emplace();
+    ann.tieredq->bits_per_dim = 4.f;
+    ann.tieredq->no_rescore = compact;
+    installAnn(h.collection(), api::VectorMetric::COSINE, ann);
+    indexSegment(h, 0, 512);
+    std::shared_ptr<IndexReader> reader;
+    auto aux = overlays(h, reader);
+    ASSERT_EQ(aux.size(), 1u);
+    auto* field = reader->field("emb_v").at(0);
+    ASSERT_NE(field, nullptr);
+    if (compact) {
+      EXPECT_EQ(aux[0], nullptr);
+      EXPECT_EQ(field->bytesColumn()->vectorEncoding, vcodec::TIEREDQ_IMAGE);
+      EXPECT_LT(field->bytesStride(), DIMS * 4);
+      auto req = localReq(h.getSearchEngine());
+      auto& cur = req->collection("main").topDocs("q").limit(1).fields({"id"});
+      auto q = clustered(33, 33 % CLUSTERS);
+      cur.rawQuery() = qb::knn(cur.mr(), "emb_v", q, 1, ALL_LISTS, true, 0);
+      req->execute(1);
+      EXPECT_FALSE(req->ok());
+      EXPECT_NE(req->errorMsg().find("raw vector column"), std::string::npos);
+    } else {
+      ASSERT_NE(aux[0], nullptr);
+      EXPECT_EQ(aux[0]->getEngine(), VectorAuxMeta::ENGINE_IVFTIEREDQ);
+      EXPECT_EQ(field->bytesStride(), DIMS * 4);
+      EXPECT_GT(recallVsExact(h), .95);
+    }
+    auto ids = knnIds(h, clustered(33, 33 % CLUSTERS), false, 0);
+    ASSERT_EQ(ids.size(), 10u);
+    EXPECT_EQ(ids.front(), "d33");
+  }
+}

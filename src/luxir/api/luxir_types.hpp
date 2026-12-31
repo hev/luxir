@@ -102,7 +102,7 @@ namespace UpdateResponse_ { struct DocError; }
 namespace KnnQuery_ { struct Ivf; }
 namespace SchemaDef_ { struct IndexSort; namespace IndexSort_ { struct Key; } }
 namespace SchemaDef_ { struct AppendOnly; }
-namespace VectorAnnDef_ { struct RaBitQ; struct Pq; }
+namespace VectorAnnDef_ { struct RaBitQ; struct Pq; struct TieredQ; }
 
 // ---- nested enums (Foo_ namespace; matches generated metadata refs) ----
 namespace Error_ {
@@ -166,7 +166,7 @@ enum class LongTerms { TRUNCATE = 0, REJECT = 1, HASH128 = 2 };
 enum class IndexOptions { DOCS = 0, FREQS = 1, POSITIONS = 2 };
 enum class DateUnit { MS = 0, NS = 1 };
 }
-namespace VectorAnnDef_ { enum class Codec { RABITQ = 0, PQ = 1 }; }
+namespace VectorAnnDef_ { enum class Codec { RABITQ = 0, PQ = 1, TIEREDQ = 2 }; }
 namespace StoredResourceDef_ {
 enum class Codec { LZ4 = 0, ZSTD = 1 };
 enum class Layout { INLINE = 0, SEPARATED = 1 };
@@ -355,12 +355,15 @@ struct NormalizerDef {
   std::span<const AnalyzerComponent> filters;
 };
 namespace VectorAnnDef_ {
+struct TieredQ { std::optional<float> bits_per_dim; std::optional<bool> no_rescore; };
 struct RaBitQ { std::optional<int32_t> bits; std::optional<int32_t> query_bits; };
 struct Pq { std::optional<int32_t> m; std::optional<int32_t> bits; };
 } // namespace VectorAnnDef_
 struct VectorAnnDef {
   using Codec = luxir::api::VectorAnnDef_::Codec;
   using RaBitQ = luxir::api::VectorAnnDef_::RaBitQ;
+  using TieredQ = luxir::api::VectorAnnDef_::TieredQ;
+  std::optional<TieredQ> tieredq;
   using Pq = luxir::api::VectorAnnDef_::Pq;
   std::optional<RaBitQ> rabitq;                                 // align 4
   std::optional<Pq> pq;
@@ -2043,7 +2046,7 @@ LUXIR_TD(ColStr) LUXIR_TD(Column) LUXIR_TD(ColVal) LUXIR_TD(ColVector) LUXIR_TD(
 LUXIR_TD(ColFloat) LUXIR_TD(ColDouble)
 LUXIR_TD(AnalyzerComponent) LUXIR_TD(AnalyzerDef) LUXIR_TD(FieldDef) LUXIR_TD(MergePolicyDef) LUXIR_TD(SegmentOverlayDef) LUXIR_TD(SchemaDef)
 LUXIR_TD(FieldVariants) LUXIR_TD(FieldDefaults) LUXIR_TD(NormalizerDef) LUXIR_TD(StoredResourceDef)
-LUXIR_TD(VectorAnnDef) LUXIR_TD(VectorAnnDef_::RaBitQ) LUXIR_TD(VectorAnnDef_::Pq)
+LUXIR_TD(VectorAnnDef) LUXIR_TD(VectorAnnDef_::RaBitQ) LUXIR_TD(VectorAnnDef_::Pq) LUXIR_TD(VectorAnnDef_::TieredQ)
 LUXIR_TD(SchemaRequest) LUXIR_TD(SchemaResponse) LUXIR_TD(UpdateResponse_::DocError)
 LUXIR_TD(KnnQuery_::Ivf) LUXIR_TD(SchemaDef_::IndexSort) LUXIR_TD(SchemaDef_::IndexSort_::Key) LUXIR_TD(SchemaDef_::AppendOnly)
 LUXIR_TD(CreateCollectionRequest) LUXIR_TD(CreateCollectionResponse)

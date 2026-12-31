@@ -161,6 +161,10 @@ protected:
   }
 
 protected:
+  virtual void writeBuffered(OutputStream& out, RAMFile& values) const {
+    out.appendFile(values);
+  }
+
   /// Whether to persist a monotonic map from value ranks to owner docs, the
   /// reverse of end value ranks. Only written for multi-valued columns whose
   /// consumers need vector-rank -> doc resolution; VectorHandler overrides this to
@@ -391,7 +395,7 @@ private:
     if (valueStorage == ValueStorage::BUFFERED) {
       bufferedValuesOut.flush(true);
       auto out = postingsWriter.getOutputStream();
-      out->appendFile(valuesFile);
+      writeBuffered(*out, valuesFile);
       return postingsWriter.finishStream(std::move(out));
     }
     // Streamed values were finalized in finishIndexing().
