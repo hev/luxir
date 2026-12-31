@@ -115,6 +115,8 @@ public:
   }
   static int32_t dimensionsOf(const DecodedFieldRecord& fieldInfo, int32_t stride) {
     auto vectorEncoding = encodingOf(fieldInfo);
+    if ((uint8_t)vectorEncoding == vcodec::TIEREDQ_IMAGE)
+      throw RequestError("TieredQ no_rescore segments do not support raw reads or merges");
     if (!vcodec::valid((int32_t)vectorEncoding) || stride < 0) {
       throw std::runtime_error(std::format(
         "vector field '{}' has an unsupported column layout (encoding {})",

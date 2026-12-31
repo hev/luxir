@@ -420,10 +420,16 @@ static VectorAnnConfig resolveAnnConfig(const api::VectorAnnDef* def, int32_t di
   using Codec = api::VectorAnnDef_::Codec;
   if (def->codec) {
     Codec codec = *def->codec;
-    if (codec != Codec::RABITQ && codec != Codec::PQ) {
-      fail("unknown codec " + std::to_string((int)codec) + "; valid: rabitq, pq");
+    if (codec != Codec::RABITQ && codec != Codec::PQ && codec != Codec::TIEREDQ) {
+      fail("unknown codec " + std::to_string((int)codec) + "; valid: rabitq, pq, tieredq");
     }
-    cfg.codec = codec == Codec::PQ ? VectorAnnConfig::PQ : VectorAnnConfig::RABITQ;
+    cfg.codec = (VectorAnnConfig::Codec)codec;
+  }
+  if (def->tieredq) {
+    if (cfg.codec != VectorAnnConfig::TIEREDQ) fail("tieredq settings require codec tieredq");
+    cfg.bitsPerDim = def->tieredq->bits_per_dim.value_or(1.25f);
+    if (!(cfg.bitsPerDim > 0 && cfg.bitsPerDim <= 8)) fail("bits_per_dim must be in (0,8]");
+    cfg.noRescore = def->tieredq->no_rescore.value_or(false);
   }
   if (def->nlist) {
     if (*def->nlist < 0 || *def->nlist > 65536) fail("nlist must be in [0, 65536]");
@@ -1013,6 +1019,11 @@ struct FieldCompiler {
         bool truncated = r.vectorTruncateDims > 0;
         VectorAnnConfig ann = resolveAnnConfig(r.ann, truncated ? r.vectorTruncateDims : r.vectorDims,
                                                truncated ? "truncate_dims" : "dims", name);
+        if (ann.codec == VectorAnnConfig::TIEREDQ && (r.vectorDims <= 0 || r.vectorDims > 4096
+            || r.vectorMetric != VectorFieldType::METRIC_COSINE || (flags & FieldType::MULTI_VALUED)
+            || encoding != VectorEncoding::F32 || !(normalizeOnWrite || r.vectorNormalized))) {
+          throw SchemaError("tieredq requires single normalized cosine f32 vectors with dims 1..4096");
+        }
         ft = std::make_shared<VectorFieldType>(name, r.vectorDims, flags,
                                                r.vectorMetric, r.vectorNormalized, normalizeOnWrite,
                                                encoding, ann, r.vectorTruncateDims);

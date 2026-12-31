@@ -475,6 +475,12 @@ public:
     extents.add(io, column.values);
     if (header.type == FieldType::VECTOR) {
       if (column.endOffsets) io.invalid("vector column must use fixed stride");
+      if (column.vectorEncoding == vcodec::TIEREDQ_IMAGE) {
+        if ((header.flags & FieldType::MULTI_VALUED) || column.dictionary() ||
+            bytesStride(column, header.numValues) <= 0)
+          io.invalid("invalid TieredQ image");
+        return;
+      }
       if (!vcodec::valid(column.vectorEncoding)) io.invalid("unknown vector encoding");
       auto stride = bytesStride(column, header.numValues);
       if (stride <= 0 || vcodec::dimsFromBytes((VectorEncoding)column.vectorEncoding, stride) <= 0) {

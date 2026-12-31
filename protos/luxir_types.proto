@@ -4053,6 +4053,7 @@ message VectorAnnDef {
   enum Codec {
     RABITQ = 0;  // IVF + RaBitQ (randomly rotated, centroid-relative bit codes)
     PQ = 1;      // IVF + product quantization
+    TIEREDQ = 2;  // IVF + PCA scalar quantization
   }
   optional Codec codec = 1;  // absent: rabitq; pq requires explicit selection
 
@@ -4083,6 +4084,11 @@ message VectorAnnDef {
     optional int32 bits = 2;  // bits per sub-quantizer code, 1..8. Absent: 8.
   }
   Pq pq = 4;  // requires explicit codec pq
+  message TieredQ {
+    optional float bits_per_dim = 1;  // (0,8], default 1.25
+    optional bool no_rescore = 2;  // omit the raw column
+  }
+  TieredQ tieredq = 5;
 }
 
 // A field, template, or variant definition, named by its enclosing map key.

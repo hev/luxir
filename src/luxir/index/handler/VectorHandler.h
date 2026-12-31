@@ -6,6 +6,7 @@
 #include "luxir/util/ApiError.h"
 
 #include "StrColHandler.h"
+#include "luxir/index/VectorIndexBuilder.h"
 #include "luxir/schema/FieldType.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/util/log.h"
@@ -58,7 +59,8 @@ class VectorHandler final : public StrColHandler {
 public:
   VectorHandler(Inverter& inverter, const std::string_view& fieldName,
                 const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
-    : StrColHandler(inverter, fieldName, fieldType, space, ValueStorage::STREAMED) {
+    : StrColHandler(inverter, fieldName, fieldType, space,
+          ((const VectorFieldType&)*fieldType).ann().noRescore ? ValueStorage::BUFFERED : ValueStorage::STREAMED) {
     // Caller (Inverter::createPhysicalHandler) only constructs us for VECTOR-typed
     // fields, which fromProto always builds as VectorFieldType.
     auto* vft = (VectorFieldType*)(fieldType.get());
@@ -79,8 +81,22 @@ protected:
   // engine can group per-vector hits back to their owning document.
   bool writesOwners() const override { return true; }
 
+  // Only no_rescore vectors use buffered storage. Replace the in-memory
+  // training rows with the image before the segment writes any value bytes.
+  void writeBuffered(OutputStream& out, RAMFile& values) const override {
+    std::vector<float> rows(values.size()/sizeof(float));
+    auto dest = (char*)rows.data();
+    values.forEachBuffer([&](std::string_view bytes) {
+      std::memcpy(dest, bytes.data(), bytes.size());
+      dest += bytes.size();
+    });
+    auto image = VectorIndexBuilder::tieredImage(rows, (const VectorFieldType&)*fieldType);
+    out.write(image.data(), image.size());
+  }
+
   void describeColumn(field_parts::BytesColumn& column) const override {
-    column.vectorEncoding = (uint8_t)encoding;
+    column.vectorEncoding = ((const VectorFieldType&)*fieldType).ann().noRescore
+        ? vcodec::TIEREDQ_IMAGE : (uint8_t)encoding;
     column.vectorWrittenUnit = unit;
   }
 

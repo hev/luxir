@@ -780,12 +780,15 @@ struct VectorAnnConfig {
   enum Codec {
     RABITQ = 0,
     PQ = 1,
+    TIEREDQ = 2,
   };
   static constexpr int32_t DEFAULT_RABITQ_BITS = 0;
   static constexpr int32_t DEFAULT_RABITQ_QUERY_BITS = 4;
   static constexpr int32_t DEFAULT_PQ_BITS = 8;
 
   Codec codec = RABITQ;
+  float bitsPerDim = 1.25f;
+  bool noRescore = false;
   int32_t nlist = 0;  // 0 = sqrt(segment vectors), capped
   int32_t rabitqBits = DEFAULT_RABITQ_BITS;
   int32_t rabitqQueryBits = DEFAULT_RABITQ_QUERY_BITS;

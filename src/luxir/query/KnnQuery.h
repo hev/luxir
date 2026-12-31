@@ -1275,6 +1275,10 @@ public:
       return ctx.keepSelections && query.selection != nullptr;
     }
 
+    std::unique_ptr<Query::Weight::PreparedWeight> prepareTiered(
+        Query::Weight::PrepareContext& ctx, MemPool& scratch,
+        std::span<VectorAuxReader* const> overlays);
+
     template <bool Groups, bool Owned>
     std::unique_ptr<Query::Weight::PreparedWeight> prepareUnit(Query::Weight::PrepareContext& ctx) {
       prepareCallsForTests.fetch_add(1, std::memory_order_relaxed);
@@ -1336,6 +1340,15 @@ public:
               auxName, aux->getKind()));
           }
           vauxPerSeg[i] = vaux;
+        }
+      }
+
+      for (size_t i = 0; i < numSegs; i++) {
+        auto* f = segInfos.at(i);
+        if ((vauxPerSeg[i] && vauxPerSeg[i]->isTieredQ()) ||
+            (f && f->bytesColumn() && f->bytesColumn()->vectorEncoding == vcodec::TIEREDQ_IMAGE)) {
+          if constexpr (Groups || Owned) throw RequestError("TieredQ supports document kNN only");
+          return prepareTiered(ctx, scratch, vauxPerSeg);
         }
       }
 

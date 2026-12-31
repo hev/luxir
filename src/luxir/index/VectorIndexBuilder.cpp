@@ -450,6 +450,16 @@ VectorIndexBuilder::matchingOverlayNames(const std::vector<std::string>& selecto
   return out;
 }
 
+std::vector<uint8_t> VectorIndexBuilder::tieredImage(std::span<const float> rows, const VectorFieldType& ft) {
+  int dims = ft.storedDims();
+  size_t n = rows.size() / dims;
+  auto index = TieredQ::build(rows, dims, chooseIvfNList(ft.ann().nlist, n), ft.ann().bitsPerDim);
+  auto image = index.write();
+  // Preserve the fixed-stride column framing. Only the whole slice has meaning.
+  image.resize((image.size() + n - 1) / n * n);
+  return image;
+}
+
 std::optional<AuxInfo>
 VectorIndexBuilder::buildIvfField(std::string_view fieldName,
                                   const VectorFieldType& ft,
@@ -461,6 +471,8 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   // build site, so a listener can target a specific field and/or site.
   Signal::emit("vectorBuildField", (void*)&fieldName, (void*)(intptr_t)buildSite);
   const VectorAnnConfig& ann = ft.ann();
+  // A no-rescore segment already owns the index as its column.
+  if (ann.noRescore) return std::nullopt;
   int32_t dims = ft.storedDims();
   faiss::MetricType metric = toFaissMetric(ft.metric_);
   bool rabitq = ann.codec == VectorAnnConfig::RABITQ;
@@ -486,6 +498,40 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   }
 
   int32_t nlist = chooseIvfNList(ann.nlist, ntotal);
+  if (ann.codec == VectorAnnConfig::TIEREDQ) {
+    std::vector<float> data;
+    int64_t next = 0, base = 0;
+    forEachVectorSegment(segments_, fieldName, dims,
+        [&](PostingsReader& reader, const DecodedFieldRecord& field) {
+      appendTrainingVectors(data, ntotal, next, ntotal, base, reader, field, dims, normalizeSegmentForFaiss(ft, field));
+      base += field.numValues;
+      return true;
+    });
+    auto image = TieredQ::build(data, dims, nlist, ann.bitsPerDim).write();
+    AuxInfo info;
+    info.kind = std::string(KIND);
+    info.field = std::string(fieldName);
+    info.name = std::string(NAME_PREFIX) + info.field;
+    info.gen = overlayGen_;
+    auto path = Postings::getSegmentOverlayFileName(segments_.front().segId, info.name, overlayGen_, 0,
+        segments_.front().creatorEpoch, writerEpoch_);
+    outFilesToSync.push_back(path);
+    auto file = dir_.createFile(path);
+    OutputStream os;
+    os.setFile(&*file);
+    os.write(image.data(), image.size());
+    os.close();
+    dir_.finishFile(*file);
+    info.files.push_back(file->descriptor());
+    VectorAuxMeta meta;
+    meta.dims = dims;
+    meta.metric = (int32_t)ft.metric_;
+    meta.engine = VectorAuxMeta::ENGINE_IVFTIEREDQ;
+    meta.nlist = nlist;
+    auto bytes = meta.toBytes();
+    info.opaque_meta.assign((const std::byte*)bytes.data(), (const std::byte*)bytes.data() + bytes.size());
+    return info;
+  }
   // Training floor.  RaBitQ trains only the IVF centroids; PQ also trains
   // 2^bits centroids per sub-quantizer, which sets its (higher) floor.
   int32_t pqM = 0;
