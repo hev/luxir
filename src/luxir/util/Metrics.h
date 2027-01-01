@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "luxir/util/ApiError.h"
+#include "luxir/util/Clock.h"
 #include "luxir/util/Striped.h"
 
 namespace luxir {
@@ -23,13 +24,43 @@ namespace luxir {
 enum class MetricOperation { SEARCH, UPDATE, SCHEMA, COLLECTIONS, STATS, HEALTH, OTHER, COUNT };
 enum class MetricTransport { HTTP, GRPC, COUNT };
 enum class MetricOutcome { OK, ERROR, CANCELLED, COUNT };
-// Timed engine work. Searches, their execution and index batches are
-// request-sized; the rest runs in the background.
-enum class MetricStage { SEARCH, SEARCH_EXECUTION, INDEX_BATCH, FLUSH, COMMIT, DELETE_PASS, MERGE, VECTOR_BUILD, READER_REFRESH, COUNT };
-enum class MetricCounter {
-  SEARCH_RESOURCE_EXHAUSTED, SEARCH_WARNINGS, DOCUMENTS_ACCEPTED, DOCUMENTS_REJECTED, DELETE_IDS_ACCEPTED, COUNT
+// Timed engine work. Searches, their execution, index batches and the queue
+// waits ahead of searches and updates are request-sized; the rest runs in the
+// background. A wait records only completions, never in-flight work.
+// MERGE_PUBLISH is a merge layout's publication on the commit stage, so
+// COMMIT counts whole commits.
+enum class MetricStage {
+  SEARCH, SEARCH_EXECUTION, SEARCH_QUEUE_WAIT,
+  // The part of SEARCH_QUEUE_WAIT by where the scheduler placed the search, and how long one that
+  // ran on the thread that received it kept that thread.
+  SEARCH_LIGHT_WAIT, SEARCH_FAIR_WAIT, SEARCH_RECEIVER_HELD,
+  INDEX_BATCH, UPDATE_WAIT, FLUSH, COMMIT, MERGE_PUBLISH, DELETE_PASS,
+  MERGE, VECTOR_BUILD, FUZZY_TABLE_BUILD, READER_REFRESH, READER_WAIT, WORD_ROWS_BUILD, COLUMN_CODES_BUILD, COUNT
 };
+enum class MetricCounter {
+  SEARCH_RESOURCE_EXHAUSTED, SEARCH_WARNINGS, DOCUMENTS_ACCEPTED, DOCUMENTS_REJECTED, DELETE_IDS_ACCEPTED,
+  SEARCH_READ_ROUNDS, SEARCH_READ_RANGES, SEARCH_READ_BYTES,  // A finished search's ReadCounts.
+  SEARCH_SOURCE_REQUESTS, SEARCH_SOURCE_BYTES,  // Its ReadContext's counts.
+  UPDATE_BATCHES_HELD, UPDATE_HELD_MICROS,  // Held for the indexing budget; micros count at release.
+  COMMON_GRAMS_INDEX_RAM, COMMON_GRAMS_CACHE_PINS, COMMON_GRAMS_REPRESENTATION, COMMON_GRAMS_ALLOCATION,
+  COMMON_GRAMS_SCRATCH_SPACE,
+  COUNT
+};
+
+inline constexpr std::array<std::pair<MetricCounter, std::string_view>, 5> commonGramOmissionCounters = {{
+    {MetricCounter::COMMON_GRAMS_INDEX_RAM, "indexing_ram"},
+    {MetricCounter::COMMON_GRAMS_CACHE_PINS, "cache_pins"},
+    {MetricCounter::COMMON_GRAMS_REPRESENTATION, "representation_limit"},
+    {MetricCounter::COMMON_GRAMS_ALLOCATION, "allocation_failure"},
+    {MetricCounter::COMMON_GRAMS_SCRATCH_SPACE, "scratch_space"},
+}};
 enum class MetricTransportCounter { RECEIVED_BYTES, SENT_BYTES, STREAM_PAUSES, COUNT };
+// HTTP connection limits: connections refused past server.http.max-connections,
+// failed accepts, connections closed by each client timeout, and requests
+// refused at the buffered body cap.
+enum class MetricHttpEvent {
+  CONNECTION_REJECTED, ACCEPT_ERROR, HEADER_TIMEOUT, BODY_TIMEOUT, IDLE_TIMEOUT, BODY_REJECTED, COUNT
+};
 
 inline constexpr std::array<std::string_view, (size_t)MetricOperation::COUNT> metricOperations = {
     "search", "update", "schema", "collections", "stats", "health", "other"};
@@ -105,11 +136,6 @@ inline void addCells(MetricCounts& dst, const MetricCells& src) {
   addCells(dst.documentErrors, src.documentErrors);
 }
 
-inline uint64_t nanosSince(std::chrono::steady_clock::time_point start) {
-  auto elapsed = std::chrono::steady_clock::now() - start;
-  return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-}
-
 // Error kinds index counters; an unknown wire value counts as UNKNOWN.
 constexpr size_t errorKindIndex(ErrorKind kind) {
   return (size_t)kind < ERROR_KINDS ? (size_t)kind : (size_t)ErrorKind::UNKNOWN;
@@ -122,6 +148,11 @@ public:
   // Gauges that move per connection or thread, not per request.
   std::atomic<int64_t> httpConnections{0};
   std::atomic<int64_t> httpThreads{0};
+  // Bytes reserved by buffered HTTP request bodies; also the node-wide
+  // server.http.max-buffered-body-bytes ledger.
+  std::atomic<int64_t> httpBufferedBodyBytes{0};
+  // Rare events, counted without stripes.
+  std::array<std::atomic<uint64_t>, (size_t)MetricHttpEvent::COUNT> httpEvents{};
 
   MetricCells& local() { return cells.local(); }
 
@@ -131,6 +162,8 @@ public:
   void add(MetricTransportCounter counter, MetricTransport transport, uint64_t delta = 1) {
     local().transport[(size_t)counter][(size_t)transport].fetch_add(delta, std::memory_order_relaxed);
   }
+  void add(MetricHttpEvent event) { httpEvents[(size_t)event].fetch_add(1, std::memory_order_relaxed); }
+  uint64_t count(MetricHttpEvent event) const { return httpEvents[(size_t)event].load(std::memory_order_relaxed); }
   void requestError(MetricTransport transport, ErrorKind kind) {
     local().requestErrors[(size_t)transport][errorKindIndex(kind)].fetch_add(1, std::memory_order_relaxed);
   }
@@ -177,6 +210,8 @@ struct CollectionCellsT {
   C searchNanos{};
   std::array<C, (size_t)MetricOutcome::COUNT> batches{};
   C batchNanos{};
+  std::array<C, (size_t)MetricOutcome::COUNT> commits{};
+  C commitNanos{};
   C documentsAccepted{};
   C documentsRejected{};
   C deleteIdsAccepted{};
@@ -190,6 +225,8 @@ inline void addCells(CollectionCounts& dst, const CollectionCells& src) {
   addCells(dst.searchNanos, src.searchNanos);
   addCells(dst.batches, src.batches);
   addCells(dst.batchNanos, src.batchNanos);
+  addCells(dst.commits, src.commits);
+  addCells(dst.commitNanos, src.commitNanos);
   addCells(dst.documentsAccepted, src.documentsAccepted);
   addCells(dst.documentsRejected, src.documentsRejected);
   addCells(dst.deleteIdsAccepted, src.deleteIdsAccepted);
@@ -211,6 +248,12 @@ public:
     cell.documentsAccepted.fetch_add(accepted, std::memory_order_relaxed);
     cell.documentsRejected.fetch_add(rejected, std::memory_order_relaxed);
     cell.deleteIdsAccepted.fetch_add(deleteIds, std::memory_order_relaxed);
+  }
+
+  void commit(MetricOutcome outcome, uint64_t nanos) {
+    auto& cell = cells.local();
+    cell.commits[(size_t)outcome].fetch_add(1, std::memory_order_relaxed);
+    cell.commitNanos.fetch_add(nanos, std::memory_order_relaxed);
   }
 
   CollectionCounts counts() const {
@@ -242,6 +285,9 @@ public:
   ~MetricScope() { finish(MetricOutcome::CANCELLED); }
 
   bool active() const { return metrics != nullptr; }
+  uint64_t startNs() const {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count();
+  }
   void begin(Metrics& next, size_t nextActivity) noexcept {
     finish(MetricOutcome::CANCELLED);
     metrics = &next;
@@ -249,10 +295,13 @@ public:
     start = std::chrono::steady_clock::now();
     metrics->start(activity);
   }
-  void finish(MetricOutcome outcome = MetricOutcome::OK) noexcept {
-    if (!metrics) return;
+  // The recorded duration; 0 when nothing was in flight.
+  uint64_t finish(MetricOutcome outcome = MetricOutcome::OK) noexcept {
+    if (!metrics) return 0;
     auto* current = std::exchange(metrics, nullptr);
-    current->complete(activity, outcome, nanosSince(start));
+    auto nanos = nanosSince(start);
+    current->complete(activity, outcome, nanos);
+    return nanos;
   }
 };
 

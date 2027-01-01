@@ -7,10 +7,11 @@
 #include "test/CollectionHelper.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/PhraseQuery.h"
-#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/BooleanWeight.h"
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/query/AllQuery.h"
+#include "luxir/query/QueryPrep.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -40,7 +41,7 @@ public:
     // boolean that contains one) are scored through their PreparedWeight, so read
     // cost off the prepared supplier - that is the path materialized filters take.
     if (weight->needsPrepare()) {
-      Query::Weight::PrepareContext pctx{*reader, std::span<DocSet* const>{}, false, nullptr};
+      Query::Weight::PrepareContext pctx{*reader, std::span<DocSet* const>{}, nullptr, nullptr};
       auto prepared = weight->prepare(pctx);
       return prepared->scorerSupplier(pool, seg)->cost();
     }
@@ -73,6 +74,104 @@ public:
     return q->createWeight(ctx, flags)->isConstantScoring();
   }
 };
+
+TEST_F(ScorerCostTest, reorderedSumBoundsCoverFloatScore) {
+  auto& segment = reader->segments()[0];
+  Query::Context context(pool, *reader);
+  AllQuery all;
+  auto scorers = pool.make_span<Query::Scorer*>(6);
+  for (size_t i = 0; i < scorers.size(); ++i) {
+    auto* query = pool.make<ConstantScoreQuery>(&all, i == 0 ? 1.0f : 0x1.4p-24f);
+    scorers[i] = query->createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+    ASSERT_NE(nullptr, scorers[i]);
+  }
+  BooleanQuery::MaxScoreDisjunctionScorer scorer(pool, scorers, segment.maxDoc());
+  scorer.setMinCompetitiveScore(1.0f);
+  ASSERT_EQ(0, scorer.next());
+  int32_t upTo = scorer.advanceShallow(0);
+  float score = scorer.score();
+  EXPECT_EQ(0x1.00000ap0f, score);
+  EXPECT_GE(scorer.getMaxScore(upTo), score);
+  EXPECT_GE(scorer.refineMaxScore(upTo), score);
+  EXPECT_GE(scorer.getScoreBounds(upTo).hi, score);
+  EXPECT_GE(scorer.refineScoreBounds(upTo).hi, score);
+}
+
+TEST(SumScoreBoundsTest, cancellationUsesMagnitude) {
+  constexpr float small = 0x1.4p-24f;
+  for (float sign : {1.0f, -1.0f}) {
+    BooleanQuery::SumScoreBounds bounds;
+    for (float value : {-sign, sign, sign * small, sign * small}) {
+      bounds.add(ScoreBounds::exact(value));
+    }
+    float score = ((sign + sign * small) + sign * small) - sign;
+    EXPECT_LE(bounds.bounds().lo, score);
+    EXPECT_GE(bounds.bounds().hi, score);
+  }
+}
+
+TEST(SumScoreBoundsTest, disMaxLowerBoundCoversTieRounding) {
+  constexpr float tie = 0x1.000002p-2f;
+  constexpr float clause = -0x1.c00002p0f;
+  BooleanQuery::DisMaxBounds bounds;
+  bounds.add(ScoreBounds::exact(clause));
+  EXPECT_LE(bounds.bounds(tie, 1.0 + 5 * 0x1p-24).lo, (1.0f - tie) * clause + tie * clause);
+  EXPECT_EQ(clause, bounds.bounds(0.0f, 1.0).lo);
+}
+
+TEST_F(ScorerCostTest, docSetSupplierCarriesItsConstantThroughPullAndBulk) {
+  auto& segment = reader->segments()[0];
+  DocSetBuilder builder(segment.maxDoc());
+  builder.add(1); builder.add(4);
+  auto docs = builder.build();
+  QueryPrep::DocSetSupplier unscored(docs.get(), segment);
+  QueryPrep::DocSetSupplier scored(docs.get(), segment, 3.25f);
+  for (auto* supplier : {&unscored, &scored}) {
+    float expected = supplier == &unscored ? 0.0f : 3.25f;
+    EXPECT_EQ(docs.get(), supplier->exactDocSet());
+    EXPECT_EQ(2, supplier->cost());
+    auto* plan = supplier->resolve(pool, supplier->makePlanContext(
+        Query::Demand::fromLeadCost(segment.maxDoc())));
+    EXPECT_EQ(Query::DirectScorerKind::DOC_SET, plan->shape().directKind);
+    EXPECT_TRUE(plan->supportsReset());
+    auto* scorer = plan->build(pool);
+    ASSERT_NE(nullptr, scorer);
+    EXPECT_EQ(1, scorer->next());
+    EXPECT_FLOAT_EQ(expected, scorer->score());
+    EXPECT_FLOAT_EQ(expected, scorer->getMaxScore(segment.maxDoc()));
+    EXPECT_FLOAT_EQ(expected, scorer->refineMaxScore(segment.maxDoc()));
+    auto bounds = scorer->getScoreBounds(segment.maxDoc());
+    auto refined = scorer->refineScoreBounds(segment.maxDoc());
+    EXPECT_FLOAT_EQ(expected, bounds.lo); EXPECT_FLOAT_EQ(expected, bounds.hi);
+    EXPECT_FLOAT_EQ(expected, refined.lo); EXPECT_FLOAT_EQ(expected, refined.hi);
+    auto bulkPlan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+    ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, bulkPlan.available);
+    auto* bulk = supplier->buildBulk(pool, bulkPlan);
+    ScoreWindow window;
+    bulk->scoreNextWindow(window, nullptr, 0, segment.maxDoc(), expected);
+    ASSERT_EQ(2, window.size);
+    EXPECT_EQ(1, window.docs[0]); EXPECT_EQ(4, window.docs[1]);
+    EXPECT_FLOAT_EQ(expected, window.scores[0]);
+    EXPECT_FLOAT_EQ(expected, window.scores[1]);
+    EXPECT_EQ(2, QueryPrep::supplierCount(supplier));
+    auto* countBulk = supplier->buildBulk(pool, bulkPlan);
+    int64_t count = 0;
+    countBulk->countNextWindow(count, nullptr, nullptr, 0, segment.maxDoc());
+    EXPECT_EQ(2, count);
+  }
+}
+
+TEST_F(ScorerCostTest, weightConstantContributionIsKnownWithoutExecution) {
+  Query::Context context(pool, *reader);
+  auto* variable = term("a");
+  EXPECT_EQ(std::nullopt, variable->createWeight(
+      context, Query::NEED_SCORES)->constantContribution());
+  EXPECT_EQ(0.0f, variable->createWeight(context, 0)->constantContribution());
+  ConstantScoreQuery constant(variable, 3.25f);
+  EXPECT_EQ(6.5f, constant.createWeight(
+      context, Query::NEED_SCORES, 2.0f)->constantContribution());
+  EXPECT_EQ(0.0f, constant.createWeight(context, 0)->constantContribution());
+}
 
 TEST_F(ScorerCostTest, termCostIsDocFreq) {
   EXPECT_EQ(6, cost(term("a")));

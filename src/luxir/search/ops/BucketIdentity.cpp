@@ -6,13 +6,16 @@
 
 namespace luxir {
 
-bool FacetReq::numericIdentitiesLead(size_t segment, const SegFieldInfo& info, DocSet* eligibility,
+bool FacetReq::numericIdentitiesLead(size_t segment, const DecodedFieldRecord& info, DocSet* eligibility,
                                     size_t count,
                                     std::function_ref<PointsReader::ValueRange(size_t)> bounds) {
   if (!eligibility) return true;
   uint64_t remaining = (uint64_t)eligibility->card();
   if (remaining == 0) return false;
-  PointsReader points(reader.segments()[segment].postingsReader(), info);
+  // Prices from the directory alone.
+  luxir::ColumnRange window;
+  auto& postings = reader.segments()[segment].postingsReader();
+  PointsReader points(postings, info, PointsReader::windowIfCached(postings, info, window));
   for (size_t i = 0; i < count; i++) {
     auto range = bounds(i);
     auto fence = points.fenceRange(range.lo, range.hi);
@@ -35,7 +38,7 @@ DomainHandle FacetReq::numericPredicateIdentity(size_t segment, int64_t lo, int6
   auto* weight = identity.createWeight(context, 0);
   return DomainHandle(QueryPrep::materialize(*weight, nullptr, reader.segments()[segment], eligibility,
                                              Query::SupplierExecutionMode::ORDINARY,
-                                             QueryPrep::MaterializeMode::DOMAIN_DRIVEN));
+                                             QueryPrep::MaterializeMode::DOMAIN_DRIVEN)).scoped(reader.segments()[segment]);
 }
 
 }  // namespace luxir

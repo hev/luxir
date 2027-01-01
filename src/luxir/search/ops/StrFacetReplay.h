@@ -132,6 +132,14 @@ struct StrFacetBucketDomainPlan {
     if (bucketDomainBytes(numBuckets, numSegments, domainDocs) > MAX_BYTES) {
       return false;
     }
+    return columnFaster(domainDocs, selectedDocs, maxDocs, numBuckets);
+  }
+
+  // The speed half alone, for a column pass whose residency is bounded
+  // elsewhere (a numeric facet builds its column domains in chunks).
+  static bool columnFaster(int64_t domainDocs, int64_t selectedDocs,
+                           int64_t maxDocs, int64_t numBuckets) {
+    if (domainDocs <= 0 || maxDocs <= 0 || numBuckets <= 0) return false;
     __int128 postingsRead =
         (__int128)selectedDocs * maxDocs / domainDocs
         + (__int128)numBuckets * SEEK_DOC_EQUIVALENT;
@@ -236,6 +244,18 @@ void forEachSelectedBucketDoc(
     std::string_view label, Callback&& callback) {
   int64_t parentMissing = 0;
   if (!parentColumn.multiValued()) {
+    // A run's docs share one owner: look it up once per run.
+    if (forEachOrdRun(
+            domain, parentColumn, OrdMap::SegToGlobal::identity(), maxDoc,
+            parentMissing, [&](int64_t localOrd, const OrdRun& run) {
+              int32_t owner = StrFacetSelectedOrdMap::owner(selectedMap, localOrd);
+              if (owner < 0) return;
+              run.forEachDoc([&](int32_t docid) {
+                callback(docid, std::span<const int32_t>(&owner, 1));
+              });
+            })) {
+      return;
+    }
     forEachOrdValue(
         domain, parentColumn, OrdMap::SegToGlobal::identity(), maxDoc,
         parentMissing,

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "luxir/analysis/AnalysisRegistry.h"
+#include "luxir/util/StrRef.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/plugin/Registries.h"
 #include "luxir/server/Collection.h"
@@ -33,6 +35,17 @@ api::AnalyzerComponent component(std::string_view name) {
   api::AnalyzerComponent c;
   c.name = name;
   return c;
+}
+
+void addVersionedTokenizer(AnalysisRegistry& registry, std::string_view version) {
+  struct Factory final : TokenizerFactory {
+    std::unique_ptr<Tokenizer> create() const override { return std::make_unique<WhitespaceTokenizer>(); }
+  };
+  registry.addTokenizer("versioned", [version = std::string(version)](const api::AnalyzerComponent&) {
+    auto factory = std::make_unique<Factory>();
+    factory->version = version;
+    return factory;
+  });
 }
 
 std::string compileError(const AnalysisRegistry& registry, std::string_view json) {
@@ -88,7 +101,7 @@ TEST_F(AnalysisRegistryTest, builtinNamesAreListedSorted) {
   EXPECT_EQ((std::vector<std::string>{"english_possessive", "fold", "kstem", "lowercase", "nfkc_cf", "stop"}),
             registry.filterNames());
   EXPECT_EQ((std::vector<std::string>{"html_strip", "mapping", "nfkc_cf"}), registry.charFilterNames());
-  EXPECT_EQ((std::vector<std::string>{"english", "standard"}), registry.analyzerNames());
+  EXPECT_EQ((std::vector<std::string>{"english", "keyword", "standard", "whitespace"}), registry.analyzerNames());
 }
 
 TEST_F(AnalysisRegistryTest, duplicatesAndBadNamesThrow) {
@@ -139,9 +152,40 @@ TEST_F(AnalysisRegistryTest, unknownNamesListValidOnesSorted) {
             compileError(registry, R"({"tokenizer":"standard"})"));
   EXPECT_EQ("unknown char filter 'html'; valid char filters: html_strip, mapping, nfkc_cf",
             compileError(registry, R"({"char_filters":["html"]})"));
-  EXPECT_EQ("unknown analyzer 'french'; valid analyzers: english, standard",
+  EXPECT_EQ("unknown analyzer 'french'; valid analyzers: english, keyword, standard, whitespace",
             compileError(registry, R"("french")"));
   EXPECT_NE(std::string::npos, compileError(registry, R"({"filters":[{"params":{}}]})").find("has no name"));
+}
+
+TEST_F(AnalysisRegistryTest, duplicateStopParametersRejected) {
+  AnalysisRegistry registry;
+  std::string_view a[] = {"a"}, b[] = {"b"};
+  api::Val first{api::ArrStr{a}}, second{api::ArrStr{b}};
+  std::pair<std::string_view, hpp_proto::indirect_view<api::Val>> params[] = {
+      {"words", &first}, {"words", &second}};
+  auto stop = component("stop");
+  stop.params = params;
+  api::AnalyzerDef def;
+  def.filters = {&stop, 1};
+  try {
+    Analyzer::compile(def, registry);
+    FAIL() << "duplicate stop parameters accepted";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_STREQ("filter 'stop': duplicate parameter 'words'; parameter names must be unique", e.what());
+  }
+}
+
+TEST_F(AnalysisRegistryTest, duplicateNestedParametersRejected) {
+  AnalysisRegistry registry;
+  for (auto [definition, expected] : {
+      std::pair{R"({"tokenizer":{"name":"whitespace","params":{"nested":{"key":1,"key":2}}}})",
+                "tokenizer 'whitespace': duplicate parameter 'key'; parameter names must be unique"},
+      {R"({"filters":[{"name":"stop","params":{"words":[{"key":1,"key":2}]}}]})",
+       "filter 'stop': duplicate parameter 'key'; parameter names must be unique"},
+      {R"({"char_filters":[{"name":"mapping","params":{"mappings":[{"key":1,"key":2}]}}]})",
+       "char filter 'mapping': duplicate parameter 'key'; parameter names must be unique"}}) {
+    EXPECT_EQ(expected, compileError(registry, definition));
+  }
 }
 
 TEST_F(AnalysisRegistryTest, namedAnalyzerExpandsToTheAuthoredCanonicalForm) {
@@ -163,10 +207,118 @@ TEST_F(AnalysisRegistryTest, namedAnalyzerExpandsToTheAuthoredCanonicalForm) {
             compileWith(registry, R"("standard")")->canonical);
   // the example plugin's preset carries a char filter in the canonical form
   auto example = compileWith(globalAnalysisRegistry(), R"("example")");
-  EXPECT_EQ(R"({"char_filters":["strip_x"],"filters":["lowercase","reverse"],"tokenizer":"whitespace"})",
+  EXPECT_EQ(R"({"char_filters":["strip_x"],"filters":["lowercase","example_reverse"],"tokenizer":"whitespace"})",
             example->canonical);
   EXPECT_EQ(example->canonical, compileWith(globalAnalysisRegistry(),
-      R"({"char_filters":["strip_x"],"tokenizer":"whitespace","filters":["lowercase","reverse"]})")->canonical);
+      R"({"char_filters":["strip_x"],"tokenizer":"whitespace","filters":["lowercase","example_reverse"]})")->canonical);
+}
+
+TEST_F(AnalysisRegistryTest, builtinTermsAndPositionsMatchTheirVersions) {
+  struct Case {
+    std::string_view definition;
+    std::string_view input;
+    std::string_view version;
+    uint64_t output;
+  };
+  const Case cases[] = {
+      {R"("whitespace")", "A\tB \u00a0 C", "1", 0x1070252a0d57af9c},
+      {R"("keyword")", " A\tB ", "1", 0xbc6d8e9b1781d87e},
+      {R"({"tokenizer":"unicode_word"})", "Can\u2019t 3.14 \u6771,\u4eac!", "1/15001000", 0x1a7791d68ff685c5},
+      {R"({"filters":["lowercase"]})", "ABC \u00c9 \u03a3", "1/15001000", 0x0ea36e551b2cb6f8},
+      {R"({"filters":["nfkc_cf"]})", "\uff21 Stra\u00dfe co\u00adop", "1/15001000", 0x1d5bf2eed7ea07e7},
+      {R"({"filters":["fold"]})", "CAF\u00c9 re\u0301sume\u0301", "1/15001000", 0xefe34c1658bdfd74},
+      {R"({"filters":["english_possessive"]})", "cat's Dog\u2019S birds", "1", 0x888848336195aaa2},
+      {R"({"filters":["kstem"]})", "american's ponies", "1", 0xac66a6aa8be05262},
+      {R"({"filters":[{"name":"stop","params":{"words":["the"]}}]})", "the a the b the", "1", 0xee179d926e3ac16c},
+      {R"({"tokenizer":"keyword","char_filters":["nfkc_cf"]})", "\uff21 Stra\u00dfe co\u00adop",
+       "1/15001000", 0x5080474c379b7dde},
+      {R"({"tokenizer":"keyword","char_filters":[{"name":"mapping","params":{"mappings":["& => and"]}}]})",
+       "a & b", "1", 0x155e1d834102affb},
+      {R"({"tokenizer":"keyword","char_filters":["html_strip"]})", "<b>A</b>&amp;&#x42;", "1", 0xa717418151eec949},
+  };
+  AnalysisRegistry registry;
+  EXPECT_EQ(std::size(cases), registry.tokenizerNames().size() + registry.filterNames().size() +
+                             registry.charFilterNames().size());
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.definition);
+    auto analyzer = compileWith(registry, c.definition);
+    const auto& version = !analyzer->filters.empty() ? analyzer->filters.front()->version
+        : !analyzer->charFilters.empty() ? analyzer->charFilters.front()->version : analyzer->tokenizer->version;
+    EXPECT_EQ(c.version, version);
+    auto chain = analyzer->createChain();
+    chain->setValue(c.input);
+    chain->reset();
+    std::string output;
+    const auto& token = chain->getToken();
+    while (chain->tail->incrementToken())
+      fmt::format_to(std::back_inserter(output), "{}:{}:{}", token.positionIncrement, token.text.size(), token.text);
+    fmt::format_to(std::back_inserter(output), "/{}", chain->end());
+    EXPECT_EQ(c.output, XXH3_64bits(output.data(), output.size()))
+        << "If the change is intended, bump the component version and update this fixture. Output: " << output;
+  }
+}
+
+TEST_F(AnalysisRegistryTest, fingerprintUsesExpandedAnalysisAndLongTermPolicy) {
+  AnalysisRegistry registry;
+  auto named = compileWith(registry, R"("english")");
+  auto inlineDef = compileWith(registry, R"({"tokenizer":"unicode_word","filters":["nfkc_cf","fold","kstem"]})");
+  auto other = compileWith(registry, R"("standard")");
+  auto fingerprint = named->fingerprint(TermPolicy::HASH128);
+  EXPECT_NE(0u, fingerprint);
+  EXPECT_EQ(fingerprint, inlineDef->fingerprint(TermPolicy::HASH128));
+  EXPECT_NE(fingerprint, other->fingerprint(TermPolicy::HASH128));
+  EXPECT_NE(fingerprint, named->fingerprint(TermPolicy::TRUNCATE));
+}
+
+TEST_F(AnalysisRegistryTest, fingerprintUsesComponentVersions) {
+  AnalysisRegistry first, second;
+  addVersionedTokenizer(first, "1");
+  addVersionedTokenizer(second, "2");
+  constexpr auto definition = R"({"tokenizer":"versioned"})";
+  auto a = compileWith(first, definition);
+  auto b = compileWith(second, definition);
+  EXPECT_EQ(a->canonical, b->canonical);
+  ASSERT_NE(0u, a->fingerprint(TermPolicy::HASH128));
+  ASSERT_NE(0u, b->fingerprint(TermPolicy::HASH128));
+  EXPECT_NE(a->fingerprint(TermPolicy::HASH128), b->fingerprint(TermPolicy::HASH128));
+}
+
+TEST_F(AnalysisRegistryTest, fingerprintPreservesParameterTypesAndSortsKeys) {
+  AnalysisRegistry registry;
+  addVersionedTokenizer(registry, "1");
+  const std::byte raw[] = {std::byte{'a'}};
+  api::Val binary{hpp_proto::bytes_view{raw}}, string{std::string_view("YQ==")}, number{int64_t{1}};
+  using Entry = std::pair<std::string_view, hpp_proto::indirect_view<api::Val>>;
+  Entry fields[] = {{"b", &number}, {"a", &binary}};
+  api::Val nested{api::Map{fields}};
+  const Entry params[] = {{"nested", &nested}};
+  api::AnalyzerDef def;
+  def.tokenizer = component("versioned");
+  def.tokenizer->params = params;
+  auto analyzer = Analyzer::compile(def, registry);
+  auto fingerprint = analyzer->fingerprint(TermPolicy::HASH128);
+  ASSERT_NE(0u, fingerprint);
+  registry.addAnalyzer("typed", def);
+  EXPECT_EQ(fingerprint, compileWith(registry, R"("typed")")->fingerprint(TermPolicy::HASH128));
+  std::swap(fields[0], fields[1]);
+  EXPECT_EQ(fingerprint, Analyzer::compile(def, registry)->fingerprint(TermPolicy::HASH128));
+  fields[0].second.reset(&string);
+  auto withString = Analyzer::compile(def, registry);
+  EXPECT_EQ(analyzer->canonical, withString->canonical);
+  EXPECT_NE(fingerprint, withString->fingerprint(TermPolicy::HASH128));
+  EXPECT_FALSE(analyzer->sameDefinitionAs(*withString));
+}
+
+TEST_F(AnalysisRegistryTest, frozenPresetsShareCompiledPlans) {
+  AnalysisRegistry registry;
+  EXPECT_FALSE(registry.compiledAnalyzer("english"));
+  registry.freeze();
+  const Analyzer* english = registry.compiledAnalyzer("english").get();
+  ASSERT_NE(nullptr, english);
+  EXPECT_EQ(english, registry.compiledAnalyzer("english").get());
+  EXPECT_EQ(english, compileWith(registry, R"("english")").get());
+  EXPECT_NE(english, compileWith(registry, R"({"name":"english","char_filters":["html_strip"]})").get());
+  EXPECT_FALSE(registry.compiledAnalyzer("missing"));
 }
 
 TEST_F(AnalysisRegistryTest, namedAnalyzerTakesOnlyCharFilters) {
@@ -179,7 +331,7 @@ TEST_F(AnalysisRegistryTest, namedAnalyzerTakesOnlyCharFilters) {
   EXPECT_EQ("english", withCharFilters->presetName);
   EXPECT_EQ(R"({"char_filters":["html_strip"],"filters":["nfkc_cf","fold","kstem"],"tokenizer":"unicode_word"})",
             withCharFilters->canonical);
-  EXPECT_EQ(R"({"char_filters":["nfkc_cf"],"filters":["lowercase","reverse"],"tokenizer":"whitespace"})",
+  EXPECT_EQ(R"({"char_filters":["nfkc_cf"],"filters":["lowercase","example_reverse"],"tokenizer":"whitespace"})",
             compileWith(globalAnalysisRegistry(), R"({"name":"example","char_filters":["nfkc_cf"]})")->canonical);
 }
 
@@ -207,6 +359,16 @@ TEST_F(AnalysisRegistryTest, freezeRejectsPresetWithMissingComponent) {
   EXPECT_FALSE(registry.frozen());
 }
 
+TEST_F(AnalysisRegistryTest, freezePreparesPresetFilters) {
+  AnalysisRegistry registry;
+  std::pmr::monotonic_buffer_resource arena;
+  api::AnalyzerDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"filters":[{"name":"stop","params":{"words":["two words"]}}]})", arena));
+  registry.addAnalyzer("bad_stop", def);
+  EXPECT_THROW(registry.freeze(), std::invalid_argument);
+  EXPECT_FALSE(registry.compiledAnalyzer("bad_stop"));
+}
+
 TEST_F(AnalysisRegistryTest, addAnalyzerCopiesTheDefinition) {
   AnalysisRegistry registry;
   {
@@ -229,12 +391,12 @@ TEST_F(AnalysisRegistryTest, examplePluginComponentsAreRegistered) {
   auto has = [](const std::vector<std::string>& names, std::string_view name) {
     return std::find(names.begin(), names.end(), name) != names.end();
   };
-  EXPECT_TRUE(has(analysis.filterNames(), "reverse"));
+  EXPECT_TRUE(has(analysis.filterNames(), "example_reverse"));
   EXPECT_TRUE(has(analysis.filterNames(), "stop"));  // built-ins stay alongside plugin components
   EXPECT_TRUE(has(analysis.charFilterNames(), "strip_x"));
   EXPECT_TRUE(has(analysis.analyzerNames(), "example"));
   EXPECT_TRUE(has(analysis.analyzerNames(), "english"));
-  api::AnalyzerComponent withParams = component("reverse");
+  api::AnalyzerComponent withParams = component("example_reverse");
   EXPECT_NO_THROW(analysis.makeFilter(withParams));
 }
 
@@ -244,7 +406,7 @@ TEST_F(AnalysisRegistryTest, pluginComponentsIndexAndMatchEndToEnd) {
   CollectionHelper helper;
   putSchema(helper.collection(), R"({"fields":{
     "ex":{"type":"text","analyzer":{"name":"example"}},
-    "rv":{"type":"text","analyzer":{"tokenizer":"whitespace","filters":["reverse"]}},
+    "rv":{"type":"text","analyzer":{"tokenizer":"whitespace","filters":["example_reverse"]}},
     "en":{"type":"text","analyzer":"english"}
   }})");
   ASSERT_TRUE(helper.index(flatdoc("id", "d1", "ex", "Hxello WORLD", "rv", "abc def", "en", "The Winter's Ponies"),
@@ -265,6 +427,43 @@ TEST_F(AnalysisRegistryTest, pluginComponentsIndexAndMatchEndToEnd) {
   // built-in preset by bare name: possessive and plural stemming
   EXPECT_EQ(2, matches(helper, "en", "pony winter"));
   EXPECT_EQ(1, matches(helper, "en", "winter"));
+
+  auto req = localReq(helper.getSearchEngine());
+  // only the whole example chain (strip x, reverse) turns dxef into the indexed fed
+  EXPECT_EQ(0, matches(helper, "rv", "dxef"));
+  auto& cursor = req->collection("main").topDocs("q").matchQuery("rv", "dxef").withStats();
+  std::get<api::Match>(cursor.rawQuery().kind).analyzer = "example";
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  EXPECT_EQ(1, req->getMatchCount());
+}
+
+TEST_F(AnalysisRegistryTest, namedTokenizersInSchemaAndQuery) {
+  CollectionHelper helper;
+  putSchema(helper.collection(), R"({"fields":{
+    "keyword":{"type":"text","analyzer":"whitespace","variants":{"folded":{"type":"text","analyzer":"standard"}}},
+    "whole":{"type":"text","analyzer":"keyword"}
+  }})");
+  ASSERT_TRUE(helper.index(flatdoc("id", "d1", "keyword", "Red Fox", "whole", "Red Fox"),
+                           UpdateMessage::COMMIT).success);
+  EXPECT_EQ(1, matches(helper, "keyword", "Fox"));
+  EXPECT_EQ(1, matches(helper, "keyword__folded", "FOX"));
+  EXPECT_EQ(0, matches(helper, "whole", "Fox"));
+
+  for (std::string_view name : {"keyword", "keyword__folded"}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cursor = req->collection("main").topDocs("q").matchQuery("whole", "Red Fox").withStats();
+    std::get<api::Match>(cursor.rawQuery().kind).analyzer = name;
+    req->execute();
+    if (name == "keyword") {
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(1, req->getMatchCount());
+    } else {
+      EXPECT_EQ("unknown_analyzer", req->errorCode()) << req->errorMsg();
+      EXPECT_NE(std::string::npos, req->errorMsg().find("valid analyzers: ")) << req->errorMsg();
+      EXPECT_NE(std::string::npos, req->errorMsg().find("whitespace")) << req->errorMsg();
+    }
+  }
 }
 
 // A collection whose schema names a component this binary lacks (a plugin that
@@ -284,8 +483,7 @@ TEST_F(AnalysisRegistryTest, missingComponentAtOpenFailsTheCollectionOnly) {
     }
   }
   // Rewrite the committed schema of "bad" as if a plugin's filter were absent.
-  FSDirectory container(path / "t" / "t0" / "bad");
-  FSDirectory dir(path / "t" / "t0" / "bad" / *CollectionStorage::current(container));
+  FSDirectory dir(test::incarnationPath(path, "bad"));
   auto loaded = readDurableIndexInfo(dir);
   api::SchemaDef missing;
   std::string error;
@@ -294,9 +492,18 @@ TEST_F(AnalysisRegistryTest, missingComponentAtOpenFailsTheCollectionOnly) {
       << error;
   std::vector<std::byte> schemaBytes, manifest;
   ASSERT_TRUE(api::encode(missing, schemaBytes));
-  loaded.info.schema->source_def = std::span<const std::byte>(schemaBytes);
+  api::SchemaInfo stored;
+  stored.source_def = schemaBytes;
+  std::vector<std::byte> storedBytes;
+  ASSERT_TRUE(api::encode(stored, storedBytes));
+  auto contents = Manifest::withFooter(storedBytes);
+  auto& file = loaded.info.schema_file;
+  file.size = contents.size();
+  file.xxh3 = XXH3_64bits(contents.data(), contents.size());
+  dir.publishFile(file.name, contents, Directory::PublishMode::REPLACE);
   ASSERT_TRUE(api::encode(loaded.info, manifest));
-  Manifest::write(dir, loaded.info.index_gen, manifest);
+  dir.publishFile(Manifest::name(loaded->index_gen, loaded->writer_epoch),
+      Manifest::withFooter(manifest), Directory::PublishMode::REPLACE);
 
   LuxirNode node(config);
   CollectionHelper good(node, "good");

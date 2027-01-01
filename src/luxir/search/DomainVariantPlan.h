@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <type_traits>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -41,13 +40,18 @@ public:
 
   struct QuerySpec {
     Query* query;
-    FilterKey identity;
+    std::optional<FilterKey> key;
   };
 
 private:
+  // On 3M docs in one segment, separate membership sped up common terms and
+  // unions, while sparse conjunctions took up to 23% longer. Split at an
+  // estimated match density of 1/512, including for count-only lists.
+  static constexpr int32_t kSharedMatchMaterializationDensityInverse = 512;
+
   struct QuerySource {
     Query* query;
-    FilterKey identity;
+    std::optional<FilterKey> key;
     Query::Weight* weight = nullptr;
     FilterCache::Use* use = nullptr;
   };
@@ -61,6 +65,7 @@ private:
     std::vector<uint64_t> included;
     size_t inheritBase = 0;
     size_t resetSource = std::numeric_limits<size_t>::max();
+    bool bucketParentFilters = false;
     std::vector<size_t> extraSources;
   };
 
@@ -75,6 +80,7 @@ private:
   std::vector<Variant> variants;
   std::vector<ChildRoute> childRoutes;
   std::vector<QuerySource> querySources;
+  std::vector<size_t> bucketResetFilters;
 
   static bool bitIncluded(
       std::span<const uint64_t> words, size_t filter) {
@@ -92,12 +98,14 @@ private:
     auto found = std::find_if(
         querySources.begin(), querySources.end(),
         [&](const QuerySource& source) {
-          return source.identity == spec.identity;
+          // An uncacheable source has only query-object identity.
+          return spec.key ? source.key == spec.key
+                          : !source.key && source.query == spec.query;
         });
     if (found != querySources.end()) {
       return (size_t) (found - querySources.begin());
     }
-    querySources.push_back({spec.query, spec.identity});
+    querySources.push_back({spec.query, spec.key});
     return querySources.size() - 1;
   }
 
@@ -164,11 +172,13 @@ public:
   };
 
   static inline std::optional<Offer> forcedOfferForTests;
+  static inline bool disableSharedMatchMaterializationForTests = false;
 
   struct CostedOffer {
     Offer offer = Offer::IDENTITY;
     int64_t cpuCost = 0;
     size_t peakBytes = 0;
+    bool materializeSharedMatches = false;
   };
 
   struct Selection {
@@ -225,6 +235,11 @@ public:
       bool applyParentFilters = false,
       std::span<const QuerySpec> extraFilters = std::span<const QuerySpec>());
 
+  void addBucketResetFilters(std::span<const QuerySpec> filters) {
+    for (const auto& filter : filters) bucketResetFilters.push_back(internSource(filter));
+  }
+
+  void declareReads(ReadDeclarer& reads, Query::PlanningContext& planning, int32_t requestFlags) const;
   void buildWeights(
       Query::Context& context, Query::PlanningContext& planning,
       int32_t requestFlags);
@@ -266,10 +281,24 @@ public:
 
   bool sourceIsExtra(size_t source) const {
     assert(source < querySources.size());
+    if (std::ranges::find(bucketResetFilters, source) != bucketResetFilters.end()) return true;
     return std::ranges::any_of(variants, [&](const Variant& variant) {
       return std::ranges::find(variant.extraSources, source)
           != variant.extraSources.end();
     });
+  }
+
+  bool hasConsumingExtras(size_t variant) const {
+    return std::ranges::any_of(extraSources(variant), [&](size_t source) {
+      return sourceWeight(source)->consumesDomain();
+    });
+  }
+
+  bool hasConsumingInheritExtras() const {
+    for (size_t variant = 1; variant < variantCount(); variant++) {
+      if (frame(variant) == Frame::INHERIT && hasConsumingExtras(variant)) return true;
+    }
+    return false;
   }
 
   bool sourceIsResetExtra(size_t source) const {
@@ -389,7 +418,8 @@ public:
   Selection selectOffer(
       int64_t rawQueryCost, int32_t maxDoc, DomainHandle base,
       std::span<const DomainHandle> filters, bool implicitMatches,
-      bool reusableRawArtifact, bool exactDomainsServeParent) const {
+      bool reusableRawArtifact, bool exactDomainsServeParent,
+      std::optional<double> estimatedMatches = std::nullopt) const {
     assert(needsInheritProduction());
     assert(filters.size() == filterCount);
     int64_t rawCost = std::max<int64_t>(0, rawQueryCost);
@@ -412,30 +442,27 @@ public:
     }
     size_t setBytes = estimatedSetBytes(maxDoc);
     size_t produced = inheritBaseCount();
+    int64_t rankingCost = exactDomainsServeParent ? 0 : defaultRankingCost;
     Selection selection;
     if (implicitMatches) {
       selection.offers[selection.count++] = {
-          Offer::IDENTITY,
-          exactDomainsServeParent ? 0 : defaultRankingCost,
+          Offer::IDENTITY, rankingCost,
           saturatedMultiply(produced + 1, setBytes)};
     }
-    int64_t sharedCost = reusableRawArtifact || implicitMatches
-        ? (exactDomainsServeParent ? 0 : defaultRankingCost)
-        : rawCost;
+    bool hasRawMatches = reusableRawArtifact || implicitMatches;
+    bool materializeSharedMatches = !hasRawMatches && !disableSharedMatchMaterializationForTests
+        && estimatedMatches && *estimatedMatches * kSharedMatchMaterializationDensityInverse >= maxDoc;
+    int64_t sharedCost = hasRawMatches ? rankingCost
+        : materializeSharedMatches ? saturatedAdd(rawCost, rankingCost) : rawCost;
     selection.offers[selection.count++] = {
         Offer::SHARED_M, sharedCost,
         saturatedMultiply(
             produced + 1
                 + (size_t) (!reusableRawArtifact
                             || base.get() != nullptr),
-            setBytes)};
-    int64_t independentCost = independentMembershipCost;
-    if (!exactDomainsServeParent) {
-      independentCost = saturatedAdd(
-          independentCost, defaultRankingCost);
-    }
+            setBytes), materializeSharedMatches};
     selection.offers[selection.count++] = {
-        Offer::INDEPENDENT, independentCost,
+        Offer::INDEPENDENT, saturatedAdd(independentMembershipCost, rankingCost),
         saturatedMultiply(produced + 2, setBytes)};
     auto less = [](const CostedOffer& left, const CostedOffer& right) {
       if (left.cpuCost != right.cpuCost) return left.cpuCost < right.cpuCost;
@@ -473,10 +500,11 @@ public:
   template <bool Tracked = false>
   DomainHandle constrainRaw(
       DomainHandle rawMatches, DomainHandle base, RequestMemTracker* tracker = nullptr) const {
+    rawMatches.assertSameScope(base);
     if (rawMatches.get() == nullptr) return freeze(std::move(base));
     if (base.get() == nullptr) return freeze(std::move(rawMatches));
     std::array<DocSet*, 2> parts{rawMatches.get(), base.get()};
-    auto result = freeze(DomainHandle(DocSet::intersect(parts)));
+    auto result = freeze(DomainHandle(DocSet::intersect(parts)).scopedLike(base));
     if constexpr (Tracked) return account(std::move(result), *tracker, "constrained bucket matches");
     else return result;
   }
@@ -503,8 +531,9 @@ public:
     std::vector<DomainHandle> output(inheritBaseCount());
     for (size_t variant = 0; variant < output.size(); variant++) {
       DomainHandle eligibility = composeBase<Tracked>(variant, base, filters, tracker);
-      output[variant] = freeze(producer(eligibility.get()));
-      if constexpr (Tracked) {
+      output[variant] = freeze(producer(eligibility.get()).scopedLike(eligibility));
+      output[variant] = canonicalLiveDomain(std::move(output[variant]));
+      if constexpr (Tracked) if (output[variant].ownsStorage()) {
         output[variant] = account(std::move(output[variant]), *tracker, "independent bucket matches");
       }
       assert(output[variant].isDeliverable());
@@ -519,17 +548,7 @@ public:
   }
 
   static DomainHandle compose(std::vector<DomainHandle> parts) {
-    std::vector<DocSet*> sets;
-    DomainHandle single;
-    sets.reserve(parts.size());
-    for (auto& part : parts) {
-      if (part.get() == nullptr) continue;
-      sets.push_back(part.get());
-      single = part;
-    }
-    if (sets.empty()) return {};
-    if (sets.size() == 1) return freeze(std::move(single));
-    return freeze(DomainHandle(DocSet::intersect(sets)));
+    return canonicalLiveDomain(freeze(DomainHandle::intersect(parts)));
   }
 
   // Exact content equality for whole-reader preparation dedupe. Pointer
@@ -598,6 +617,8 @@ public:
       size_t left, size_t right, std::span<IndexReader::Segment> segments) {
     assert(domains.size() == segments.size());
     for (size_t segnum = 0; segnum < segments.size(); segnum++) {
+      domains[segnum][left].assertScope(segments[segnum]);
+      domains[segnum][right].assertScope(segments[segnum]);
       if (!sameEffectiveDomain(
               domains[segnum][left].get(), domains[segnum][right].get(),
               segments[segnum].maxDoc())) {
@@ -629,41 +650,26 @@ public:
 
   static DomainHandle composeTracked(std::vector<DomainHandle> parts, RequestMemTracker& tracker);
 
-  // One active segment's primitive sources, shared by every bucket using
-  // this plan. Cache admission may build a primitive once; a bypass stays
-  // scoped to each structural input instead of forcing an index-wide scan.
+  // A view of one segment. Rentals and membership live on the request's Use.
   struct SegmentSources {
-    struct Source {
-      Query::Weight* weight = nullptr;
-      FilterCache::Use* use = nullptr;
-      std::optional<DomainHandle> stable;
-      bool bypassed = false;
-    };
     IndexReader& reader;
     Query::PlanningContext& planning;
-    int32_t segment;
+    IndexReader::Segment& segment;
     RequestMemTracker& tracker;
-    RequestMemResource resource;
-    std::pmr::vector<Source> values;
 
-    SegmentSources(const DomainVariantPlan& plan, IndexReader& reader,
-                   Query::PlanningContext& planning, int32_t segment, RequestMemTracker& tracker);
+    DomainHandle resolve(Query::Weight& weight, FilterCache::Use* use, DomainHandle base,
+                         const QueryPrep::PreparedSource* prepared = nullptr) const;
+    int64_t count(Query::Weight& weight, FilterCache::Use* use, const DomainHandle& base,
+                  const QueryPrep::PreparedSource* prepared = nullptr) const;
 
-    SegmentSources(std::span<Query::Weight* const> weights, std::span<FilterCache::Use* const> uses,
-                   IndexReader& reader, Query::PlanningContext& planning, int32_t segment,
-                   RequestMemTracker& tracker);
-
-    void init(size_t source, Query::Weight* weight, FilterCache::Use* use);
-
-    SegmentSources(const SegmentSources&) = delete;
-    SegmentSources& operator=(const SegmentSources&) = delete;
-
-    DomainHandle materialize(size_t source, DocSet* base);
-    DomainHandle materialize(size_t source, DocSet* base, FilterCache::Probe acquired);
-
-    DomainHandle resolve(size_t source, DomainHandle base,
-                         const QueryPrep::PreparedSource* prepared = nullptr);
+  private:
+    DocSet* membership(Query::Weight& weight, FilterCache::Use* use,
+                       const QueryPrep::PreparedSource* prepared) const;
   };
+
+  FilterCache::Use* segmentSourceUse(size_t source) const {
+    return querySources[source].query->recoverableAsPredicate() ? sourceUse(source) : nullptr;
+  }
 
   template <typename Resolve, typename Compose>
   std::vector<DomainHandle> composeVariants(DomainHandle inherited, DomainHandle resetBase,
@@ -695,6 +701,9 @@ public:
         parts.push_back(std::move(value));
       };
       if (kind == Frame::RESET) add(resetSource(variant));
+      if (variants[variant - 1].bucketParentFilters) {
+        for (size_t source : bucketResetFilters) add(source);
+      }
       for (size_t source : extraSources(variant)) add(source);
       output[variant] = composeResult(std::move(parts));
     }
@@ -711,8 +720,8 @@ public:
         prepared, ready, variantBases, onlyFrame);
   }
 
-  std::vector<DomainHandle> produceSegment(SegmentSources& sources,
-      DomainHandle inherited, DomainHandle resetBase, RequestMemTracker& tracker,
+  std::vector<DomainHandle> produceSegment(const SegmentSources& sources,
+      DomainHandle inherited, DomainHandle resetBase,
       std::span<const DomainHandle> variantBases = {}, std::optional<Frame> onlyFrame = {}) const;
 
   struct PreparedResetVariants {
@@ -720,254 +729,63 @@ public:
     std::vector<uint8_t> ready;
   };
 
-  struct NoPreparedCharge {
-    std::shared_ptr<Reservation> operator()(const Query::Weight::PreparedWeight&) const { return {}; }
-    void retain(std::shared_ptr<Reservation>) const {}
-  };
+  static std::shared_ptr<Reservation> reservePreparedWindow(
+      RequestMemTracker& tracker, const Query::Weight::PreparedWeight& window);
 
-  // The structural caller owns canonical prepared windows. Temporary variant
-  // windows keep a local charge; ordinary preparation has no accounting state.
-  struct PreparedAccounting {
-    RequestMemTracker& tracker;
-    std::function_ref<void(std::shared_ptr<Reservation>)> retain;
-    std::shared_ptr<Reservation> operator()(const Query::Weight::PreparedWeight& window) const {
-      return std::make_shared<Reservation>(tracker, window.retainedBytes(), "reset prepared window");
-    }
-  };
+  std::vector<QueryPrep::PreparedSource> preparePredicates(Query::Weight::PrepareContext& live) const;
 
-  template <typename Reserve, typename PreparedCharge = NoPreparedCharge,
-            typename Finish = std::nullptr_t>
-  PreparedResetVariants prepareResetVariants(
-      std::vector<QueryPrep::PreparedSource>& preparedSources,
-      const std::vector<std::vector<DomainHandle>>& eligibility,
-      std::span<DocSet* const> canonicalDomains,
-      IndexReader& reader, bool parallel, ExecutionWarnings* warnings,
-      Reserve&& reserve, PreparedCharge chargePrepared = {},
-      Finish&& finish = nullptr) const {
-    auto segments = reader.segments();
-    assert(preparedSources.size() == sourceCount());
-    assert(eligibility.size() == segments.size());
-    assert(canonicalDomains.size() == segments.size());
-    size_t count = variantCount();
+  // All groups belong to one execution of this plan in one reader view.
+  // Keep the bases pinned for exact comparison and own the materialized sets.
+  class ScopedSources {
+  public:
+    using Reserve = std::function_ref<std::shared_ptr<Reservation>(const IndexReader::Segment&)>;
 
-    // A group key is the interned query-source index plus exact effective
-    // domain content across every segment. Pointer identity handles the usual
-    // case; sameEffectiveDomain closes semantic aliases such as an excluded
-    // match-all filter that produces a separately materialized full set.
+  private:
     struct Group {
       size_t source;
-      size_t variant;
+      std::vector<DomainHandle> base;
+      std::vector<DomainHandle> matches;
     };
+    const DomainVariantPlan& plan;
+    IndexReader& reader;
+    FanoutScope* fanout;
+    ExecutionWarnings* warnings;
+    RequestMemTracker& tracker;
+    Reserve reserve;
+    bool structural;
     std::vector<Group> groups;
-    std::vector<size_t> groupForVariant(
-        count, std::numeric_limits<size_t>::max());
-    for (size_t variant = 1; variant < count; variant++) {
-      if (frame(variant) != Frame::RESET) continue;
-      size_t source = resetSource(variant);
-      auto found = std::ranges::find_if(groups, [&](const Group& group) {
-        return group.source == source
-            && sameWholeReaderEffectiveDomain(
-                eligibility, variant, group.variant, segments);
-      });
-      if (found == groups.end()) {
-        groupForVariant[variant] = groups.size();
-        groups.push_back({source, variant});
-      } else {
-        groupForVariant[variant] = (size_t) (found - groups.begin());
-      }
-    }
 
-    std::vector<std::vector<size_t>> groupsBySource(sourceCount());
-    for (size_t group = 0; group < groups.size(); group++) {
-      groupsBySource[groups[group].source].push_back(group);
-    }
-    PreparedResetVariants result;
-    result.domains.assign(
-        segments.size(), std::vector<DomainHandle>(count));
-    result.ready.assign(count, 0);
-    std::vector<std::vector<DomainHandle>> groupMatches(
-        groups.size(), std::vector<DomainHandle>(segments.size()));
-    for (size_t source = 0; source < sourceCount(); source++) {
-      if (groupsBySource[source].empty()) continue;
-      bool preparedAsExtra = sourceIsExtra(source);
-      if (!preparedAsExtra) {
-        auto canonical = std::ranges::find_if(
-            groupsBySource[source], [&](size_t group) {
-              size_t variant = groups[group].variant;
-              for (size_t segnum = 0; segnum < segments.size(); segnum++) {
-                if (!sameEffectiveDomain(
-                        eligibility[segnum][variant].get(),
-                        canonicalDomains[segnum],
-                        segments[segnum].maxDoc())) {
-                  return false;
-                }
-              }
-              return true;
-            });
-        if (canonical != groupsBySource[source].end()) {
-          std::iter_swap(groupsBySource[source].begin(), canonical);
-        }
-      }
-      size_t firstGroup = groupsBySource[source].front();
-      size_t firstVariant = groups[firstGroup].variant;
-      if (!preparedAsExtra) {
-        std::vector<DocSet*> views(segments.size());
-        for (size_t segnum = 0; segnum < segments.size(); segnum++) {
-          views[segnum] = eligibility[segnum][firstVariant].get();
-        }
-        Query::Weight::PrepareContext context{
-          reader,
-          std::span<DocSet* const>(views.data(), views.size()),
-          parallel, warnings};
-        std::array<Query::Weight*, 1> weights{sourceWeight(source)};
-        std::array<FilterCache::Use*, 1> uses{sourceUse(source)};
-        auto prepared = QueryPrep::prepareFilterSources(
-            weights, uses, context);
-        preparedSources[source] = std::move(prepared[0]);
-      }
-      if (!preparedAsExtra && preparedSources[source].prepared) {
-        if (auto charge = chargePrepared(*preparedSources[source].prepared)) {
-          chargePrepared.retain(std::move(charge));
-        }
-      }
-      if (preparedSources[source].domainDependence
-          == PreparedDomainDependence::QUERY_CANONICAL) {
-        continue;
-      }
+    std::vector<std::shared_ptr<Reservation>> reserveSegments() const;
+    std::vector<DomainHandle> materialize(Query::SegmentSource& source, std::span<const DomainHandle> base,
+                                         std::span<const std::shared_ptr<Reservation>> reservations) const;
 
-      for (size_t group : groupsBySource[source]) {
-        size_t variant = groups[group].variant;
-        std::vector<std::shared_ptr<Reservation>> reservations(
-            segments.size());
-        for (size_t segnum = 0; segnum < segments.size(); segnum++) {
-          reservations[segnum] = reserve(variant, segnum);
-        }
-        Query::Weight::PreparedWeight* variantWeight = nullptr;
-        std::unique_ptr<Query::Weight::PreparedWeight> ownedWeight;
-        bool reuseInitial = !preparedAsExtra && group == firstGroup;
-        if (preparedAsExtra) {
-          reuseInitial = true;
-          for (size_t segnum = 0; segnum < segments.size(); segnum++) {
-            if (!sameEffectiveDomain(
-                    eligibility[segnum][variant].get(),
-                    canonicalDomains[segnum], segments[segnum].maxDoc())) {
-              reuseInitial = false;
-              break;
-            }
-          }
-        }
-        if (reuseInitial) {
-          variantWeight = preparedSources[source].prepared.get();
-        } else {
-          std::vector<DocSet*> views(segments.size());
-          for (size_t segnum = 0; segnum < segments.size(); segnum++) {
-            views[segnum] = eligibility[segnum][variant].get();
-          }
-          Query::Weight::PrepareContext context{
-            reader,
-            std::span<DocSet* const>(views.data(), views.size()),
-            parallel, warnings};
-          ownedWeight = sourceWeight(source)->prepare(context);
-          variantWeight = ownedWeight.get();
-        }
-        std::shared_ptr<Reservation> windowCharge;
-        if (ownedWeight) windowCharge = chargePrepared(*ownedWeight);
-        for (size_t segnum = 0; segnum < segments.size(); segnum++) {
-          auto reservation = reservations[segnum];
-          DomainHandle matches(QueryPrep::materialize(
-              *sourceWeight(source), variantWeight, segments[segnum],
-              eligibility[segnum][variant].get()));
-          if (matches.get() != nullptr) {
-            reservation->grow(matches.get()->ramBytesUsed());
-          }
-          if constexpr (std::is_same_v<PreparedCharge, NoPreparedCharge>) {
-            groupMatches[group][segnum] = std::move(matches).retainedWith(reservation);
-          } else {
-            groupMatches[group][segnum] = std::move(matches).chargedWith(reservation);
-          }
-        }
-      }
-    }
-    for (size_t variant = 1; variant < count; variant++) {
-      size_t group = groupForVariant[variant];
-      if (group == std::numeric_limits<size_t>::max()
-          || preparedSources[groups[group].source].domainDependence
-              == PreparedDomainDependence::QUERY_CANONICAL) {
-        continue;
-      }
-      result.ready[variant] = 1;
-      for (size_t segnum = 0; segnum < segments.size(); segnum++) {
-        result.domains[segnum][variant] = groupMatches[group][segnum];
-      }
-    }
-    if constexpr (!std::is_same_v<Finish, std::nullptr_t>) {
-      if (finish) for (size_t variant = 1; variant < count; variant++) {
-        if (frame(variant) != Frame::RESET) continue;
-        std::vector<DomainHandle> domains;
-        domains.reserve(segments.size());
-        size_t source = resetSource(variant);
-        for (size_t segment = 0; segment < segments.size(); segment++) {
-          if (result.ready[variant]) domains.push_back(result.domains[segment][variant]);
-          else {
-            auto charge = reserve(variant, segment);
-            DomainHandle matches(QueryPrep::materialize(preparedSources[source].segmentSource(),
-                segments[segment], eligibility[segment][variant].get()));
-            if (matches.get()) charge->grow(matches.get()->ramBytesUsed());
-            domains.push_back(std::move(matches).chargedWith(std::move(charge)));
-          }
-        }
-        domains = finish(std::move(domains));
-        for (size_t segment = 0; segment < segments.size(); segment++) {
-          result.domains[segment][variant] = std::move(domains[segment]);
-        }
-        result.ready[variant] = 1;
-      }
-    }
-    return result;
-  }
+  public:
+    ScopedSources(const DomainVariantPlan& plan, IndexReader& reader, FanoutScope* fanout,
+                  ExecutionWarnings* warnings, RequestMemTracker& tracker, Reserve reserve, bool structural)
+        : plan(plan), reader(reader), fanout(fanout), warnings(warnings), tracker(tracker),
+          reserve(reserve), structural(structural) {}
 
-  // New bucket production borrows segment primitives and owns only scoped
-  // results. Root and top-level TopDocs retain their existing production and
-  // pre-composition reservations.
-  using Sources = std::function_ref<SegmentSources&(size_t)>;
+    using Predicate = std::function_ref<DomainHandle(size_t, size_t, const DomainHandle&)>;
+    // The group's match storage remains valid for the lifetime of this object.
+    std::span<const DomainHandle> resolve(size_t source, std::span<const DomainHandle> base);
+    std::vector<DomainHandle> filter(std::span<const size_t> sources, std::span<const DomainHandle> base,
+                                     Predicate predicate);
+    std::vector<DomainHandle> materialize(Query::SegmentSource& source, std::span<const DomainHandle> base) const;
+  };
+
   using Finish = std::function<std::vector<DomainHandle>(std::vector<DomainHandle>)>;
 
-  struct BucketProduction {
-    RequestMemTracker& tracker;
-    Sources sources;
-    std::shared_ptr<Reservation> reserve(size_t, std::string detail) {
-      return std::make_shared<Reservation>(tracker, 0, std::move(detail));
-    }
-    std::shared_ptr<Reservation> reserveVariant(size_t segment, std::string detail) {
-      return reserve(segment, std::move(detail));
-    }
-    std::shared_ptr<Reservation> chargePrepared(const Query::Weight::PreparedWeight& prepared) {
-      return std::make_shared<Reservation>(tracker, prepared.retainedBytes(), "reset prepared window");
-    }
-    void release(const QueryPrep::PreparedSource&, IndexReader::Segment&) {
-      // Prepared release hooks can delegate into shared child Weights too.
-      // Owned windows die with their unique_ptrs; only the executor releases
-      // shared query pools, after its retention guards leave.
-    }
-    DomainHandle composeResult(std::vector<DomainHandle> parts) {
-      return composeTracked(std::move(parts), tracker);
-    }
-    DomainHandle resolve(size_t source, const QueryPrep::PreparedSource& input,
-                         size_t segment, DomainHandle base, Reservation&) {
-      return sources(segment).resolve(source, std::move(base), &input);
-    }
-  };
+  PreparedResetVariants prepareResetVariants(
+      const std::vector<QueryPrep::PreparedSource>& preparedSources,
+      const std::vector<std::vector<DomainHandle>>& eligibility,
+      ScopedSources& scoped, const Finish& finish = {}) const;
 
   std::vector<std::vector<DomainHandle>> produceBucketDomains(
       IndexReader& reader, Query::PlanningContext& planning,
       std::span<const DomainHandle> inherited, std::span<const DomainHandle> resetBase,
-      bool parallel, ExecutionWarnings* warnings, RequestMemTracker& tracker,
-      Sources sources, const Finish& finish = {}) const;
+      FanoutScope* fanout, ExecutionWarnings* warnings, RequestMemTracker& tracker,
+      const Finish& finish = {}) const;
 
-  std::vector<std::vector<DomainHandle>> producePreparedDomains(
-      IndexReader& reader, Query::PlanningContext& planning,
-      std::span<const DomainHandle> inherited, std::span<const DomainHandle> resetBase,
-      bool parallel, ExecutionWarnings* warnings, BucketProduction& production, const Finish& finish) const;
 
   void retainReservation(
       std::vector<DomainHandle>& domains,

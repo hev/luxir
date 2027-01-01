@@ -47,14 +47,19 @@ enum class FilterKeyTag : uint8_t {
   BOOLEAN_OPTIONAL = 41,
   BOOLEAN_PROHIBITED = 42,
   BOOLEAN_FILTER = 43,
+  CHOSEN_WORD = 44,  // no query, see FilterCache::Fact
+  NEAREST_SCANS = 45,
 };
 
-// Correctness envelope: schemaGen and timeZone always, plus coreGen for CORE_STABLE scope.
+// Correctness envelope: output path, schemaGen and timeZone, plus coreGen for CORE_STABLE scope.
 struct FilterKeyContext {
   uint64_t schemaGen = 0;
   uint64_t coreGen = 0;
-  int32_t fuzzyMaxExpansions = 10000;
   std::string_view timeZone;
+  std::string_view path = {};
+  // The operator limits how many dictionary terms a request may examine, so what
+  // a query finds may depend on the ones beside it.
+  bool limitedScans = false;
 };
 
 class FilterKey {
@@ -112,6 +117,8 @@ class FilterKeyBuilder {
   }
 
 public:
+  bool isEmpty() const { return bytes.empty(); }
+
   void appendKind(QueryKind kind) {
     bytes.push_back((std::byte)kind);
   }
@@ -188,7 +195,9 @@ public:
                              const FilterKeyContext& ctx) && {
     FilterKeyBuilder envelope;
     envelope.appendUInt64(ctx.schemaGen);
-    envelope.bytes.push_back((std::byte)scope);
+    // Root keys retain their compact envelope. The scoped envelope has a
+    // distinct tag, followed by the output path; no root payload can alias it.
+    envelope.bytes.push_back((std::byte)((uint8_t)scope + (ctx.path.empty() ? 0 : 128)));
     if (scope == FilterKeyScope::CORE_STABLE) {
       envelope.appendUInt64(ctx.coreGen);
     }
@@ -196,6 +205,7 @@ public:
     // identity makes cross-timezone reuse impossible even when two coercions
     // happen to produce the same value.
     envelope.appendString(ctx.timeZone);
+    if (!ctx.path.empty()) envelope.appendString(ctx.path);
     envelope.appendBytes(bytes);
     return FilterKey(std::move(envelope.bytes));
   }

@@ -132,6 +132,24 @@ TEST_F(BooleanNormalizeTest, requiredPureNegativeChildInlinesAsComplement) {
                    collectScores(*testIndex.reader, filterParent));
 }
 
+TEST_F(BooleanNormalizeTest, mergingLastRequiredNegationKeepsTermOptional) {
+  TestIndex index;
+  const std::string_view bodies[] = {"excluded", "ranked", "other"};
+  buildBodyIndex(index, bodies);
+  TermQuery excluded("body_w", "excluded"), ranked("body_w", "ranked");
+  Query* prohibited[] = {&excluded};
+  BooleanQuery negative({}, {}, prohibited, {});
+  Query* required[] = {&negative};
+  Query* optional[] = {&ranked};
+  BooleanQuery outer(required, optional, {}, {});
+
+  auto view = shape(outer);
+  ASSERT_EQ(1u, view.mandatoryCount);
+  EXPECT_EQ(std::type_index(typeid(AllQuery)), view.mandatoryTypes[0]);
+  EXPECT_EQ(1u, view.prohibitedCount);
+  EXPECT_EQ(2, countHits(*index.reader, outer));
+}
+
 TEST_F(BooleanNormalizeTest, standalonePureNegativeSeedsAllAndStaysBoolean) {
   TestIndex testIndex;
   const std::string_view bodies[] = {"a", "a b", "b", "c"};
@@ -234,6 +252,20 @@ TEST_F(BooleanNormalizeTest, positionalUniformScores) {
   for (const auto& [doc, score] : collectScores(*testIndex.reader, nested)) {
     unused(doc);
     EXPECT_FLOAT_EQ(2.0f, score);
+  }
+}
+
+TEST_F(BooleanNormalizeTest, forcePreparePreservesScoreProfile) {
+  ExistsQuery exists("body_w");
+  ConstantScoreQuery constant(&exists, 3.0f);
+  TermQuery term("body_w", "a");
+  Query* children[]{&exists, &constant, &term};
+  for (Query* child : children) {
+    ForcePrepareQuery force(child);
+    auto expected = scoreProfile(*child);
+    auto actual = scoreProfile(force);
+    EXPECT_EQ(expected.kind, actual.kind);
+    EXPECT_FLOAT_EQ(expected.value, actual.value);
   }
 }
 

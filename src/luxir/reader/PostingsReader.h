@@ -11,64 +11,43 @@
 #include <string_view>
 #include <vector>
 #include "luxir/codec/NumColumnFormat.h"
-#include "SegFieldInfo.h"
+#include "FieldRecordCodec.h"
+#include "Space.h"
 #include "StoredFieldsMetadata.h"
-#include "VersionRuns.h"
-#include "luxir/store/Directory.h"
 #include "luxir/store/InputStream.h"
 
 namespace luxir {
 
-class PostingsReader;
-class FieldReader;
+class SegmentCore;
+class FieldCursor;
 class TermsEnum;
 class DocsEnum;
 
 
-// Lowest level postings reader class that needs to correspond to the PostingsWriter class that created the data.
-// PostingsReader should be thread-safe at the top level, but any iterators it supplies would not be.
-// This does not contain deleted docs, so one instance serves every index snapshot that holds the segment
-// (IndexReader::openSnapshot shares it from the writer or the previous snapshot, and the writer from
-// the published snapshot), and with it the views derived from the segment's bytes that it caches.
-class PostingsReader {
-  // Indexed by physical filenum and intentionally sparse. Segment finalize
-  // folds buffered streams without renaming survivors, which keeps already
-  // spilled filesystem/object-store keys stable.
-  std::vector<std::shared_ptr<InputFile>> files;
-  std::vector<InputStream> inputStreams;
-  int64_t segInfoOffset;  // after this is segInfo, before this is the field index
-  int32_t maxdoc;
-  VersionRuns versions;
+// Opens numeric leaf metadata and reports corrupt index bytes with their context.
+NumColumnFormat::LeafMeta readNumericLeafMeta(std::span<const char> index, int64_t numValues,
+                                              SegmentReadContext context = SegmentReadContext());
 
-  // Ordinals follow the sorted field index. Only the directory is allocated
-  // at open; slot pages and immutable headers are published on first use.
+// Opens fields in one row space and shares the decoded records and metadata
+// with all readers of the segment. Each snapshot supplies its own live docs.
+class PostingsReader {
+  SegmentCore& segmentCore;
+  int32_t maxdoc = 0;  // Number of docs in the row space.
+  const SpaceOrdinal space;
+
+  // Ordinals follow the sorted field table. The array of page pointers is
+  // allocated at open. Pages and field records are published on first use.
   struct FieldPage;
+  struct LeafResource;
+  using OpenedField = std::atomic<const LeafResource*>;
+  struct StoredResource;
+  std::atomic<StoredResource*> storedResources = nullptr;  // Published resource states, keyed by field ordinal.
   static constexpr size_t FIELDS_PER_PAGE = 64;
-  int32_t nFields = 0;
-  const uint32_t* fieldOffsets = nullptr;
-  int64_t fieldOffsetsLoc = 0;
-  std::unique_ptr<std::atomic<FieldPage*>[]> fieldPages;
+  int32_t nFields = 0;  // Number of records in its field table.
+  std::unique_ptr<std::atomic<FieldPage*>[]> fieldPages;  // One slot per record page.
 
 public:
-  struct Field : SegFieldInfo {
-    struct ColumnBounds {
-      int64_t min, max;
-    };
-    std::optional<ColumnBounds> columnBounds;
-    // Field-sort planning reads every segment's leaf bounds. Keep the view
-    // with the header rather than rebuilding it for each request.
-    std::optional<NumColumnFormat::LeafMeta> leafMeta;
-    std::unique_ptr<const StoredFieldsMetadata> stored;
-
-    size_t allocatedBytes() const {
-      return sizeof(*this) + (stored ? stored->allocatedBytes() : 0);
-    }
-    const NumColumnFormat::LeafMeta* numericLeafMeta() const noexcept {
-      return leafMeta ? &*leafMeta : nullptr;
-    }
-  };
-
-  // used as a sentinel value for docs and positions iterators in a single segment.
+  // Sentinel for docs and positions iterators in a segment.
   static constexpr int32_t END = std::numeric_limits<int32_t>::max();
 
   // Soft cap on a segment's maxDoc: merge admission gates on it and an inverter
@@ -84,24 +63,22 @@ public:
   // so a doc id below this can neither overflow int32 nor reach END.  Asserts
   // check this rather than MAX_SEGMENT_DOCS, so they trip on a runaway doc id and
   // stay quiet on a legal overshoot of the soft cap.
-  static constexpr int32_t HARD_MAX_DOC = END - (1 << 20);
+  static constexpr int32_t HARD_MAX_DOC = HARD_MAX_ROW_COUNT;
 
-  // Static factory method to create PostingsReader with optional handling of missing files.
-  // Returns nullptr if missingFileOK=true and any required files are missing.
-  // If expectSynced=true, the opened files are expected to have been fsynced (committed state).
-  static std::shared_ptr<PostingsReader> create(Directory& dir, uint64_t segId, bool missingFileOK = false, bool expectSynced = false);
-
-  explicit PostingsReader(Directory& dir, uint64_t segId);
   ~PostingsReader();
   PostingsReader(const PostingsReader&) = delete;
   PostingsReader& operator=(const PostingsReader&) = delete;
 
 private:
-  // Private default constructor for factory method
-  PostingsReader() = default;
-
-  // Initialize from files, returns false if missing files and missingFileOK=true
-  bool initializeFromFiles(Directory& dir, uint64_t segId, bool missingFileOK, bool expectSynced = false);
+  friend class SegmentCore;
+  PostingsReader(SegmentCore& core, SpaceOrdinal space) : segmentCore(core), space(space) {}
+  void initialize(int32_t maxDoc, int32_t count);
+  static size_t numFieldPages(int32_t count) noexcept {
+    return ((size_t)count + FIELDS_PER_PAGE - 1) / FIELDS_PER_PAGE;
+  }
+  size_t fieldPageSize(size_t pageIndex) const noexcept;
+  FieldPage& fieldPage(size_t pageIndex);
+  OpenedField& openedField(const DecodedFieldRecord& fieldInfo);
 
 public:
 
@@ -109,60 +86,43 @@ public:
     return maxdoc;
   }
 
+  SpaceOrdinal spaceOrdinal() const noexcept { return space; }
   int32_t numFields() const noexcept { return nFields; }
-  const VersionRuns& versionRuns() const { return versions; }
+  PackedTerm fieldName(int32_t ordinal) const noexcept;
+  SegmentCore& core() const noexcept { return segmentCore; }
 
-  // Immutable headers, decoded on first use and shared by all snapshots.
-  // Missing names and ordinals outside the field index return nullptr.
+  // Immutable field records, decoded on first use and shared by all snapshots.
+  // Missing names and ordinals outside the field table return nullptr.
   int32_t findOrdinal(std::string_view field) const;
-  const Field* fieldInfo(std::string_view field);
-  const Field* fieldInfo(int32_t ordinal);
+  const DecodedFieldRecord* fieldInfo(std::string_view field);
+  const DecodedFieldRecord* fieldInfo(int32_t ordinal);
+  FieldRecordHeader fieldHeader(int32_t ordinal) const;
 
+  // Decode without publishing to the field cache.
+  FieldRecordPtr decodeField(int32_t ordinal) const;
+
+
+  // Acquired views are shared for the reader's lifetime.
+  const NumColumnFormat::LeafMeta* openNumericLeafMeta(const DecodedFieldRecord& fieldInfo);
+  const StoredFieldsMetadata* openStoredMetadata(const DecodedFieldRecord& fieldInfo,
+                                                bool residentOnly = false);
+
+  // Allocations owned by this row space's field cache.
   struct FieldCacheStats {
-    size_t pages = 0;
-    size_t entries = 0;
-    size_t entryBytes = 0;
-    size_t bytes = 0;
+    size_t pages = 0;  // Published record pages.
+    size_t pageBytes = 0;  // Record page allocations, excluding their decoded records.
+    size_t entries = 0;  // Published field records.
+    size_t entryBytes = 0;  // Whole allocations for published records.
+    size_t bytes = 0;  // Total cache bytes including the page pointer array.
+    size_t openedPages = 0;  // Published numeric metadata pages.
+    size_t openedPageBytes = 0;  // Numeric metadata slot arrays.
+    size_t openedEntries = 0;  // Published numeric views, resources and dictionaries.
+    size_t openedEntryBytes = 0;  // Allocations owned by opened entries.
   };
   FieldCacheStats fieldCacheStats() const noexcept;
 
-  // Total bytes in the physical base-segment files this reader can merge.
-  uint64_t sizeInBytes() const noexcept {
-    uint64_t total = 0;
-    for (const auto& file : files) {
-      if (file == nullptr) continue;
-      uint64_t bytes = (uint64_t) file->size();
-      total = bytes > std::numeric_limits<uint64_t>::max() - total
-          ? std::numeric_limits<uint64_t>::max() : total + bytes;
-    }
-    return total;
-  }
-
-  InputFile* getFile(uint32_t fnum) {
-    assert(fnum < files.size());
-    assert(files[fnum] != nullptr);
-    return files[fnum].get();
-  }
-
-  // We can't get & cache the InputStream in PostingsReader unless we create them all in the constructor (for thread safety)
-  // But if we're using mmap, that's probably fine?  Would not be fine if we need to read everything in the constructor.
-  // TODO: could also have a mode that opens on demand (and hence synchronizes)... that would be good for something like IndexWriter
-  // that needs to only read the ID field to handle overwrites / deletions.  That file *might* already be open by another IndexReader
-  // though?  How to coordinate?
-  InputStream getInputStream(uint32_t fnum) {
-    assert(fnum < inputStreams.size());
-    assert(files[fnum] != nullptr);
-    return inputStreams[fnum];
-  }
-
-  // return an InputStream positioned on the current location specified
-  InputStream getInputStreamSeek(seg_location sloc) {
-    InputStream is = getInputStream(sloc.filenum());
-    is.seek(sloc.offset());
-    return is;
-  }
-
-  friend class FieldReader;
+private:
+  friend class FieldCursor;
 };
 
 

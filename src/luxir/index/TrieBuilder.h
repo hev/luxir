@@ -8,10 +8,14 @@
 #include <assert.h>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string_view>
 #include <vector>
 
 #include "luxir/util/StrRef.h"
+#include "luxir/store/ScratchBytes.h"
+#include "luxir/store/OutputStream.h"
+#include "luxir/reader/Postings.h"
 
 namespace luxir {
 
@@ -72,8 +76,6 @@ public:
   static constexpr uint8_t STRATEGY_ARRAY = 1;
   static constexpr uint8_t STRATEGY_REVERSE_ARRAY = 2;
 
-  static constexpr uint32_t ORD_WIDTH = 3;
-  static constexpr uint32_t MAX_BLOCKS = 0xFFFFFF;
 
 private:
   struct FrontierNode {
@@ -84,6 +86,10 @@ private:
     uint32_t firstOrd = 0;
   };
 
+  static constexpr size_t WINDOW = 64 << 10;
+  std::optional<ScratchBytes> spill;
+  std::function<bool(int64_t)> stage;
+  size_t charged = 0;
   std::vector<char> buf;
   std::array<FrontierNode, PackedTerm::MAX_LEN + 2> frontier;
   std::array<uint8_t, PackedTerm::MAX_LEN> prevKey{};
@@ -123,8 +129,8 @@ private:
   }
 
   static void writeOrd(std::vector<char>& out, uint32_t ord) {
-    assert(ord < MAX_BLOCKS);
-    writeLE(out, ord, ORD_WIDTH);
+    assert(ord < Postings::MAX_TERM_BLOCKS);
+    writeLE(out, ord, Postings::TERM_BLOCK_ORD_BYTES);
   }
 
   static void resetNode(FrontierNode& node, uint32_t firstOrd, bool terminal) {
@@ -191,8 +197,24 @@ private:
     return out;
   }
 
+  bool resizeStaging(size_t bytes) {
+    if (bytes != charged && !stage((int64_t)bytes - (int64_t)charged)) return false;
+    charged = bytes;
+    return true;
+  }
+
+  void releaseStaging() {
+    spill.reset();
+    resizeStaging(0);
+  }
+
   uint64_t freezeNode(const FrontierNode& node) {
-    uint64_t nodeFp = (uint64_t)buf.size();
+    if (spill && buf.size() >= WINDOW) {
+      spill->append({buf.data(), buf.size()}, [&](size_t peak) { return resizeStaging(peak); });
+      resizeStaging(spill->ramBytes());
+      buf.clear();
+    }
+    uint64_t nodeFp = (spill ? spill->size() : 0) + buf.size();
     uint32_t childCount = (uint32_t)node.childLabels.size();
 
     if (childCount == 0) {
@@ -250,7 +272,38 @@ public:
     reset();
   }
 
+  ~TrieBuilder() { releaseStaging(); }
+
+  // A merge can bound completed nodes without retaining the entire routing
+  // suffix beside the document-to-ordinal transpose. The frontier stays live.
+  static size_t encodedWorkspace(size_t blocks, bool filesystem, size_t maxLength = PackedTerm::MAX_LEN) {
+    constexpr size_t maxNode = 3 + 32 + 256 * (8 + Postings::TERM_BLOCK_ORD_BYTES);
+    size_t worst = (1 + blocks * maxLength) * 16 + Postings::TERM_TRIE_PAD;
+    return filesystem ? 3 * std::min(worst, WINDOW + maxNode) : 3 * worst;
+  }
+  void useScratch(const std::filesystem::path& path, std::function<bool(int64_t)> account) {
+    if (path.empty()) return; // The field already priced resident nodes on a RAM directory.
+    stage = std::move(account);
+    spill.emplace(path, SIZE_MAX, 0);
+  }
+
+  uint64_t writeTo(OutputStream& out) {
+    if (spill && spill->size()) {
+      spill->finish();
+      std::array<char, WINDOW> block;
+      for (uint64_t off = 0; off < spill->size();) {
+        auto part = std::span(block).first(std::min<uint64_t>(block.size(), spill->size() - off));
+        spill->read(off, part);
+        out.write(part.data(), part.size());
+        off += part.size();
+      }
+    }
+    out.write(buf.data(), buf.size());
+    return (spill ? spill->size() : 0) + buf.size();
+  }
+
   void reset() {
+    releaseStaging();
     buf.clear();
     for (FrontierNode& node : frontier) {
       resetNode(node, 0, false);
@@ -266,8 +319,8 @@ public:
     assert(!done);
     assert(!key.empty());
     assert(key.size() <= PackedTerm::MAX_LEN);
+    if (!Postings::fitsTermBlocks(ord, 1)) throw std::length_error(Postings::TERM_BLOCK_LIMIT_ERROR);
     assert(ord == nBlocks);
-    assert(ord < MAX_BLOCKS);
     if (hasPrev) {
       assert(compareBytes(key, prevKey.data(), prevLen) > 0);
     }
@@ -292,7 +345,7 @@ public:
 
   uint64_t finish() {
     assert(!done);
-    assert(nBlocks <= MAX_BLOCKS);
+    assert(nBlocks <= Postings::MAX_TERM_BLOCKS);
     if (hasPrev) {
       for (uint32_t depth = prevLen; depth > 0; depth--) {
         freezeDepth(depth);
@@ -301,15 +354,17 @@ public:
     uint64_t rootFp = freezeNode(frontier[0]);
     // See the class comment: readers may use one unaligned 8-byte load at the
     // end of the trie region, so leave initialized zero slack after the root.
-    for (int i = 0; i < 8; i++) {
-      buf.push_back(0);
-    }
+    buf.insert(buf.end(), Postings::TERM_TRIE_PAD, 0);
     done = true;
     return rootFp;
   }
 
   const std::vector<char>& bytes() const {
     return buf;
+  }
+
+  void releaseBuffer() {
+    std::vector<char>().swap(buf);
   }
 
   uint32_t blockCount() const {

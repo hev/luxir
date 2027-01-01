@@ -1,8 +1,12 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
+#include <set>
+
+#include "luxir/reader/SegmentCore.h"
 #include "test/TestUtils.h"
-#include "luxir/reader/FieldReader.h"
+#include "luxir/reader/FieldCursor.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -81,14 +85,14 @@ protected:
     std::array<int32_t, 256> maxTfPerNorm;
     for (int32_t span = 0; span < numSpans; span++) {
       expected.offsets.push_back((int32_t) expected.tfs.size());
-      if (!(hasFreqs && hasNorms)) {
+      if (!hasFreqs) {
         continue;
       }
       maxTfPerNorm.fill(0);
       int32_t start = span * spanDocs;
       int32_t end = std::min(start + spanDocs, numDocs);
       for (int32_t doc = start; doc < end; doc++) {
-        int32_t norm = SmallFloat::intToByte4(impactTokenCountForDoc(doc));
+        int32_t norm = hasNorms ? SmallFloat::intToByte4(impactTokenCountForDoc(doc)) : 0;
         maxTfPerNorm[(size_t) norm] = std::max(maxTfPerNorm[(size_t) norm], impactTfForDoc(doc));
       }
       int32_t runningMaxTf = 0;
@@ -166,13 +170,13 @@ protected:
                                    std::string_view term = "hot") {
     ASSERT_FALSE(tfs.empty());
     ASSERT_EQ(norms.size(), tfs.size());
-    PostingsWriter postingsWriter(dir, 0, (int32_t) tfs.size() + Postings::DOCS_BLOCK_SIZE + 100);
+    PostingsWriter postingsWriter(dir, 0, 1, (int32_t) tfs.size() + Postings::DOCS_BLOCK_SIZE + 100);
     {
       TextWriter writer(postingsWriter);
-      auto& finfo = postingsWriter.addField("f");
-      finfo.type = FieldType::TEXT;
-      finfo.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
-      writer.startField(&finfo);
+      auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
+      finfo.header.type = FieldType::TEXT;
+      finfo.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+      writer.startField(finfo.space, finfo);
       writer.setNorms(TextNormsView(norms, nullptr));
 
       TermRef tref(pool, term.data(), (uint32_t) term.size());
@@ -181,7 +185,8 @@ protected:
         writer.addDoc(doc, tfs[(size_t) doc]);
       }
       writer.endTerm(tref);
-      writer.endField();
+      finfo.setPostings(writer.endField());
+      luxir::test::writeTextFieldPresence(postingsWriter, finfo, std::views::iota(0, (int32_t)tfs.size()), norms);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
@@ -371,13 +376,13 @@ protected:
     }
 
     std::vector<uint8_t> norms((size_t) maxDoc, 1);
-    PostingsWriter postingsWriter(dir, 0, maxDoc);
+    PostingsWriter postingsWriter(dir, 0, 1, maxDoc);
     {
       TextWriter writer(postingsWriter);
-      auto& finfo = postingsWriter.addField("f");
-      finfo.type = FieldType::TEXT;
-      finfo.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
-      writer.startField(&finfo);
+      auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
+      finfo.header.type = FieldType::TEXT;
+      finfo.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+      writer.startField(finfo.space, finfo);
       writer.setNorms(TextNormsView(norms, nullptr));
       for (const CheckpointTermModel& model : models) {
         TermRef term(pool, model.term.data(), (uint32_t) model.term.size());
@@ -391,7 +396,12 @@ protected:
         }
         writer.endTerm(term);
       }
-      writer.endField();
+      finfo.setPostings(writer.endField());
+      std::set<int32_t> docs;
+      for (const auto& model : models) {
+        for (const auto& posting : model.postings) docs.insert(posting.docid);
+      }
+      luxir::test::writeTextFieldPresence(postingsWriter, finfo, docs, norms);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
@@ -449,13 +459,13 @@ protected:
   void writeRawSingleTerm(RAMDir& dir, MemPool& pool, std::string_view term,
                           const std::vector<int32_t>& docs) {
     ASSERT_FALSE(docs.empty());
-    PostingsWriter postingsWriter(dir, 0, docs.back() + Postings::DOCS_BLOCK_SIZE + 100);
+    PostingsWriter postingsWriter(dir, 0, 1, docs.back() + Postings::DOCS_BLOCK_SIZE + 100);
     {
       TextWriter writer(postingsWriter);
-      auto& finfo = postingsWriter.addField("f");
-      finfo.type = FieldType::TEXT;
-      finfo.flags = FieldType::INDEX_DOCS_FREQS;
-      writer.startField(&finfo);
+      auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
+      finfo.header.type = FieldType::TEXT;
+      finfo.header.flags = FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS;
+      writer.startField(finfo.space, finfo);
 
       TermRef tref(pool, term.data(), (uint32_t) term.size());
       writer.startTerm(tref);
@@ -463,7 +473,8 @@ protected:
         writer.addDoc(doc, 1 + (doc % 5));
       }
       writer.endTerm(tref);
-      writer.endField();
+      finfo.setPostings(writer.endField());
+      luxir::test::writeFieldPresence(postingsWriter, finfo, docs);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
@@ -552,13 +563,13 @@ protected:
                              const DocsEnumMeta::ImpactFrontiers* expectedGroupFrontiers = nullptr) {
     RAMDir dir;
     MemPool pool;
-    PostingsWriter postingsWriter(dir, 0, numDocs + Postings::DOCS_BLOCK_SIZE + 100);
+    PostingsWriter postingsWriter(dir, 0, 1, numDocs + Postings::DOCS_BLOCK_SIZE + 100);
     {
       TextWriter writer(postingsWriter);
-      auto& finfo = postingsWriter.addField("f");
-      finfo.type = FieldType::TEXT;
-      finfo.flags = flags;
-      writer.startField(&finfo);
+      auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
+      finfo.header.type = FieldType::TEXT;
+      finfo.header.flags = flags;
+      writer.startField(finfo.space, finfo);
 
       TermRef term(pool, "hot", 3);
       writer.startTerm(term);
@@ -573,16 +584,19 @@ protected:
         writer.addDoc(numDocs + 10 + doc, 31);
       }
       writer.endTerm(nextTerm);
-      writer.endField();
+      finfo.setPostings(writer.endField());
+      auto docs = std::views::iota(0, numDocs + Postings::DOCS_BLOCK_SIZE + 3)
+          | std::views::transform([&](int32_t doc) { return doc < numDocs ? doc : doc + 10; });
+      luxir::test::writeFieldPresence(postingsWriter, finfo, docs);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
 
-    PostingsReader reader(dir, 0);
-    FieldReader fieldReader(reader);
-    ASSERT_TRUE(fieldReader.readNextField()) << label;
-    SegFieldInfo fieldInfo;
-    fieldReader.readFieldInfo(fieldInfo);
+    SegmentCore readerCore(dir, 0, 1);
+    auto& reader = readerCore.rootReader();
+    FieldCursor fieldCursor(reader);
+    ASSERT_TRUE(fieldCursor.next()) << label;
+    const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
     TermsEnum tenum(pool, reader, fieldInfo);
     ASSERT_TRUE(tenum.seek("hot")) << label;
     DocsOnlyEnum denum(tenum);
@@ -744,13 +758,13 @@ TEST_F(DocsEnumAdvanceTest, advanceCrossesL1AndTailOnTrailerFreeSlice) {
   const int32_t N = DocsEnumMeta::L1_DOCS + Postings::DOCS_BLOCK_SIZE + 13;
   RAMDir dir;
   MemPool pool;
-  PostingsWriter postingsWriter(dir, 0, N + Postings::DOCS_BLOCK_SIZE + 100);
+  PostingsWriter postingsWriter(dir, 0, 1, N + Postings::DOCS_BLOCK_SIZE + 100);
   {
     TextWriter writer(postingsWriter);
-    auto& finfo = postingsWriter.addField("f");
-    finfo.type = FieldType::TEXT;
-    finfo.flags = FieldType::INDEX_DOCS;
-    writer.startField(&finfo);
+    auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
+    finfo.header.type = FieldType::TEXT;
+    finfo.header.flags = FieldType::INDEX_DOCS;
+    writer.startField(finfo.space, finfo);
 
     TermRef hot(pool, "hot", 3);
     writer.startTerm(hot);
@@ -765,16 +779,19 @@ TEST_F(DocsEnumAdvanceTest, advanceCrossesL1AndTailOnTrailerFreeSlice) {
       writer.addDoc(N + 10 + doc, 1);
     }
     writer.endTerm(zzz);
-    writer.endField();
+    finfo.setPostings(writer.endField());
+    auto docs = std::views::iota(0, N + Postings::DOCS_BLOCK_SIZE + 7)
+        | std::views::transform([&](int32_t doc) { return doc < N ? doc : doc + 10; });
+    luxir::test::writeFieldPresence(postingsWriter, finfo, docs);
   }
   luxir::test::writeUnversionedRuns(postingsWriter);
   postingsWriter.finish();
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("hot"));
   DocsFreqEnum denum(tenum);
@@ -875,17 +892,43 @@ TEST_F(DocsEnumAdvanceTest, trackedAndUntrackedSkipParityCrossesL1) {
   EXPECT_EQ(scoredProbe(false), scoredProbe(true));
 }
 
+// Each document of a list is checked against the segment, not against the
+// words that hold the bits: the last word has room for some past its end.
+TEST_F(DocsEnumAdvanceTest, shortListsStayWithinTheSegment) {
+  TestIndex testIndex;
+  TestField field(testIndex, "body_w");
+  field.startIndexing();
+  for (int32_t doc : {3, 50, 90}) field.add(doc, doc == 50 ? "one" : "two");
+  testIndex.flush();
+  field.startReading();
+
+  for (std::string_view term : {"one", "two"}) {
+    int32_t last = term == "one" ? 50 : 90;
+    for (int32_t maxDoc : {last, last + 1}) {
+      TermsEnum terms = field.createTermsEnum();
+      ASSERT_TRUE(terms.seek(term));
+      std::array<uint64_t, 2> bits{};
+      auto add = [&] { return terms.addShortLists(1, bits, maxDoc, [](const auto&) { FAIL(); }); };
+      if (maxDoc == last) {
+        EXPECT_THROW(add(), SegmentCorruptError);
+      } else {
+        EXPECT_EQ(term == "one" ? 1 : 2, add());
+      }
+    }
+  }
+}
+
 TEST_F(DocsEnumAdvanceTest, docsTierAdvanceProbesWordBlocksWithoutDecoding) {
   const std::vector<int32_t> docs = makeWordProbeDocs(3);
   RAMDir dir;
   MemPool pool;
   writeRawSingleTerm(dir, pool, "wordprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("wordprobe"));
 
@@ -918,11 +961,11 @@ TEST_F(DocsEnumAdvanceTest, docsTierNextDocWalksResidentWordBlock) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "wordprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("wordprobe"));
 
@@ -955,11 +998,11 @@ TEST_F(DocsEnumAdvanceTest, docsTierBitsetBlockWithZeroPopcountTailByteDoesNotOv
   MemPool pool;
   writeRawSingleTerm(dir, pool, "tailzero", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("tailzero"));
 
@@ -979,11 +1022,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetUsesResidentWordBlockAndStopsInsideWindow)
   MemPool pool;
   writeRawSingleTerm(dir, pool, "wordprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("wordprobe"));
 
@@ -1019,11 +1062,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetPackedScatterClipsAndCrossesWords) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "packedscatter", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("packedscatter"));
 
@@ -1063,11 +1106,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetStraddleWordBlockStaysResidentAcrossWindow
   MemPool pool;
   writeRawSingleTerm(dir, pool, "wordprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("wordprobe"));
 
@@ -1103,11 +1146,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetJumpsGapAfterResidentWordBlock) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "wordgap", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("wordgap"));
 
@@ -1143,11 +1186,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetFirstStraddleWithNoEmitDoesNotConsume) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "gapword", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("gapword"));
 
@@ -1191,11 +1234,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetPackedStraddleWithNoEmitDoesNotConsume) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "packedgap", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("packedgap"));
 
@@ -1231,11 +1274,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetStraddleContiguousBlockReachesBlockBoundar
   MemPool pool;
   writeRawSingleTerm(dir, pool, "runprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("runprobe"));
 
@@ -1267,11 +1310,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetStraddleKeepsFreqStreamAlignedForFollowing
   MemPool pool;
   writeRawSingleTerm(dir, pool, "mixedprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("mixedprobe"));
 
@@ -1315,11 +1358,11 @@ TEST_F(DocsEnumAdvanceTest, intoBitSetRandomPartitionsMatchNextDocOracle) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "mixedprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("mixedprobe"));
 
@@ -1365,11 +1408,11 @@ TEST_F(DocsEnumAdvanceTest, advanceAndIntoBitSetProbeContiguousRuns) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "runprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("runprobe"));
 
@@ -1405,11 +1448,11 @@ TEST_F(DocsEnumAdvanceTest, residentDocsBlockPeekAndConsumeMaterializeSpan) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "wordprobe", docs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("wordprobe"));
 
@@ -1444,7 +1487,8 @@ TEST_F(DocsEnumAdvanceTest,
   RAMDir dir;
   MemPool pool;
   writeRawSingleTerm(dir, pool, "mixed", docs);
-  PostingsReader reader(dir, 0);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
   int32_t maxDoc = reader.maxDoc();
 
   RAMBitDocSet domain(maxDoc);
@@ -1460,10 +1504,9 @@ TEST_F(DocsEnumAdvanceTest,
     }
   }
 
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum terms(pool, reader, fieldInfo);
   ASSERT_TRUE(terms.seek("mixed"));
   int32_t docFreq = terms.docFreq();
@@ -1494,14 +1537,14 @@ TEST_F(DocsEnumAdvanceTest,
   RAMDir dir;
   MemPool pool;
   writeRawSingleTerm(dir, pool, "mixed", docs);
-  PostingsReader reader(dir, 0);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
   int32_t maxDoc = reader.maxDoc();
 
   auto materialize = [&](DocSet* domain, bool identity = false) {
-    FieldReader fieldReader(reader);
-    EXPECT_TRUE(fieldReader.readNextField());
-    SegFieldInfo fieldInfo;
-    fieldReader.readFieldInfo(fieldInfo);
+    FieldCursor fieldCursor(reader);
+    EXPECT_TRUE(fieldCursor.next());
+    const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
     TermsEnum terms(pool, reader, fieldInfo);
     EXPECT_TRUE(terms.seek("mixed"));
     int32_t docFreq = terms.docFreq();
@@ -1630,12 +1673,12 @@ TEST_F(DocsEnumAdvanceTest, blockImpactHeadersRoundTrip) {
   std::vector<int32_t> expectedNoNorms = expectedBlockMinNorm(N, false);
   DocsEnumMeta::ImpactFrontiers expectedFrontiers =
       expectedSpanFrontiers(N, true, true, Postings::DOCS_BLOCK_SIZE);
-  DocsEnumMeta::ImpactFrontiers expectedNoFrontiers =
-      expectedSpanFrontiers(N, true, false, Postings::DOCS_BLOCK_SIZE);
   DocsEnumMeta::ImpactFrontiers expectedGroupFrontiers =
       expectedSpanFrontiers(N, true, true, DocsEnumMeta::L1_DOCS);
-  DocsEnumMeta::ImpactFrontiers expectedNoGroupFrontiers =
-      expectedSpanFrontiers(N, true, false, DocsEnumMeta::L1_DOCS);
+  auto zeroNormFrontiers = expectedSpanFrontiers(N, true, false, Postings::DOCS_BLOCK_SIZE);
+  auto zeroNormGroupFrontiers = expectedSpanFrontiers(N, true, false, DocsEnumMeta::L1_DOCS);
+  auto docsOnlyFrontiers = expectedSpanFrontiers(N, false, false, Postings::DOCS_BLOCK_SIZE);
+  auto docsOnlyGroupFrontiers = expectedSpanFrontiers(N, false, false, DocsEnumMeta::L1_DOCS);
 
   {
     TestIndex testIndex;
@@ -1668,10 +1711,10 @@ TEST_F(DocsEnumAdvanceTest, blockImpactHeadersRoundTrip) {
                                 &expectedFrontiers, &expectedGroupFrontiers);
   }
 
-  checkRawImpactHeaders(FieldType::INDEX_DOCS_FREQS, expectedFreqImpacts, expectedNoNorms, N,
-                        "docs+freqs", &expectedNoFrontiers, &expectedNoGroupFrontiers);
+  checkRawImpactHeaders(FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS, expectedFreqImpacts,
+                        expectedNoNorms, N, "docs+freqs", &zeroNormFrontiers, &zeroNormGroupFrontiers);
   checkRawImpactHeaders(FieldType::INDEX_DOCS, expectedDocsOnlyImpacts, expectedNoNorms, N,
-                        "docs-only", &expectedNoFrontiers, &expectedNoGroupFrontiers);
+                        "docs-only", &docsOnlyFrontiers, &docsOnlyGroupFrontiers);
 }
 
 TEST_F(DocsEnumAdvanceTest, packedL1GroupFrontierRoundTripShapesAndWidths) {
@@ -1683,23 +1726,16 @@ TEST_F(DocsEnumAdvanceTest, packedL1GroupFrontierRoundTripShapesAndWidths) {
     MemPool pool;
     writeRawPositionsImpactTerm(dir, pool, norms, tfs);
 
-    PostingsReader reader(dir, 0);
-    FieldReader fieldReader(reader);
-    ASSERT_TRUE(fieldReader.readNextField());
-    SegFieldInfo fieldInfo;
-    fieldReader.readFieldInfo(fieldInfo);
+    SegmentCore readerCore(dir, 0, 1);
+    auto& reader = readerCore.rootReader();
+    FieldCursor fieldCursor(reader);
+    ASSERT_TRUE(fieldCursor.next());
+    const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
     TermsEnum tenum(pool, reader, fieldInfo);
     ASSERT_TRUE(tenum.seek("hot"));
     DocsOnlyEnum denum(tenum);
 
-    DocsEnumMeta::GroupImpactCursor cursor;
-    DocsEnumMeta::GroupImpactHeader firstHeader;
-    ASSERT_EQ(denum.readGroupImpactHeadersThrough(
-                  cursor, 0, false,
-                  [&](const DocsEnumMeta::GroupImpactHeader& header) {
-                    firstHeader = header;
-                  }),
-              1);
+    auto firstHeader = denum.groupImpactHeader(0);
     ASSERT_EQ((int32_t) firstHeader.frontierNorms.size(), expectedCount);
     ASSERT_EQ(firstHeader.frontierTfWidth, expectedWidth);
     ASSERT_EQ(firstHeader.spanMaxTf, expectedMaxTf);
@@ -1761,11 +1797,11 @@ TEST_F(DocsEnumAdvanceTest, packedL1SkipToBlockAcrossManyGroups) {
   MemPool pool;
   writeRawPositionsImpactTerm(dir, pool, norms, tfs);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   TermsEnum tenum(pool, reader, fieldInfo);
   ASSERT_TRUE(tenum.seek("hot"));
   DocsFreqEnum denum(tenum);
@@ -1790,11 +1826,11 @@ TEST_F(DocsEnumAdvanceTest, l0CheckpointParityAndPositionTracking) {
   std::vector<CheckpointTermModel> models;
   writeCheckpointTerms(dir, pool, models);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   CheckpointToggleGuard guard;
 
   auto runFreqs = [&](const CheckpointTermModel& model,
@@ -1929,11 +1965,11 @@ TEST_F(DocsEnumAdvanceTest, l0CheckpointEngagementAndKillSwitch) {
   std::vector<CheckpointTermModel> models;
   writeCheckpointTerms(dir, pool, models);
 
-  PostingsReader reader(dir, 0);
-  FieldReader fieldReader(reader);
-  ASSERT_TRUE(fieldReader.readNextField());
-  SegFieldInfo fieldInfo;
-  fieldReader.readFieldInfo(fieldInfo);
+  SegmentCore readerCore(dir, 0, 1);
+  auto& reader = readerCore.rootReader();
+  FieldCursor fieldCursor(reader);
+  ASSERT_TRUE(fieldCursor.next());
+  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
   const CheckpointTermModel& dense = models.back();
   CheckpointToggleGuard guard;
   SkipStats::enabled = true;
@@ -2011,12 +2047,14 @@ TEST_F(DocsEnumAdvanceTest, wrongSegmentMagicIsRejected) {
   MemPool pool;
   writeRawSingleTerm(dir, pool, "hot", {0, 7, 19, 43});
 
-  std::string segName = Postings::getIndexFileName(Postings::getSortableString(0), 0);
+  std::string segName = Postings::getIndexFileName(Postings::segmentKey(0, 1), 0);
   auto input = dir.openFile(segName);
   ASSERT_NE(input, nullptr);
-  std::string bytes(input->read());
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::DOCS).whole());
+  std::string bytes(hold.data(), hold.size());
   ASSERT_GE(bytes.size(), Postings::LUXIR_HEADER.size());
-  memcpy(bytes.data(), "LUXIR007", Postings::LUXIR_HEADER.size());
+  bytes[Postings::LUXIR_HEADER.size() - 1] ^= 1;
 
   ASSERT_TRUE(dir.deleteFile(segName));
   auto outFile = dir.createFile(segName);
@@ -2025,7 +2063,7 @@ TEST_F(DocsEnumAdvanceTest, wrongSegmentMagicIsRejected) {
   out.close();
   dir.finishFile(*outFile);
 
-  EXPECT_THROW({ PostingsReader reader(dir, 0); }, std::runtime_error);
+  EXPECT_THROW({ SegmentCore readerCore(dir, 0, 1); }, std::runtime_error);
 }
 
 // Position reads after far advances must land exactly where sequential decoding

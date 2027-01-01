@@ -14,27 +14,29 @@ namespace luxir {
 class VersionRunsOutput {
   OutputStream& out;
   size_t start;
+  size_t dataStart;
   std::vector<VersionBlockDirectory> directory;
 
 public:
-  explicit VersionRunsOutput(OutputStream& out, uint32_t blocks = 0) : out(out) {
+  explicit VersionRunsOutput(OutputStream& out, uint32_t blocks = 0)
+      : out(out), start(out.size()) {
     directory.reserve(blocks);
     out.align(8);
-    start = out.size();
+    dataStart = out.size();
   }
   void add(std::span<const char> block, uint32_t firstDoc) {
-    directory.push_back({firstDoc, 0, out.size() - start});
+    directory.push_back({firstDoc, 0, out.size() - dataStart});
     out.write(block.data(), block.size());
   }
-  seg_location finish(uint32_t count) {
-    if (!count) return {};
-    uint64_t directoryOffset = out.size() - start;
+  uint64_t finish(uint32_t count) {
+    if (!count) return 0;
+    uint64_t directoryOffset = out.size() - dataStart;
     out.write(directory.data(), directory.size() * sizeof(VersionBlockDirectory));
-    auto location = out.slocation();
+    auto trailerOff = out.size() - start;
     VersionRunsHeader header{VersionRuns::ENCODING, count, directoryOffset,
-        out.size() - start + sizeof(VersionRunsHeader)};
+        out.size() - dataStart + sizeof(VersionRunsHeader)};
     out.write(&header, sizeof(header));
-    return location;
+    return trailerOff;
   }
 };
 
@@ -110,14 +112,16 @@ public:
         + ((size() + VersionRuns::BLOCK_SIZE - 1) / VersionRuns::BLOCK_SIZE) * sizeof(VersionBlockDirectory);
   }
 
-  void add(uint32_t start, uint64_t version) {
+  // split keeps a later start as its own run even when its version equals
+  // the previous run's (a merge writing one run per doc).
+  void add(uint32_t start, uint64_t version, bool split = false) {
     VersionRun last = tail.empty() ? sealedLast : tail.back();
     if (start < last.firstDocId) throw std::runtime_error("Request-version runs must increase");
     if (start == last.firstDocId) {
       assert(!tail.empty()); // Sealing requires a later, nonempty boundary.
       tail.back().version = version;
       if (size() > 1 && (tail.size() > 1 ? tail[tail.size() - 2].version : sealedLast.version) == version) tail.pop_back();
-    } else if (last.version != version) {
+    } else if (last.version != version || split) {
       if (tail.size() == VersionRuns::BLOCK_SIZE) seal();
       tail.push_back({start, version});
       if (tail.size() > 1) tailDense &= start == tail.front().firstDocId + tail.size() - 1;

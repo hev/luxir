@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <bit>
+#include <cmath>
 #include <format>
 #include <limits>
+#include <numeric>
 #include <type_traits>
 #include <variant>
 #include <string>
@@ -11,6 +13,8 @@
 
 #include <gtest/gtest.h>
 
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/RescoreQuery.h"
@@ -111,6 +115,37 @@ protected:
     b.set(col);
   }
 };
+
+TEST(MinScoreFloorTest, firstChildThatReachesTheFloor) {
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float max = std::numeric_limits<float>::max();
+  const float step = std::numeric_limits<float>::denorm_min();
+  SplitMix64 rng(17);
+  std::vector<float> floors{0.0f, max, std::nextafter(max, 0.0f), inf};
+  for (int k = 1; k <= 64; k++) floors.push_back((float)k * step);
+  for (int i = 0; i < 4000; i++) {
+    floors.push_back(std::ldexp(1.0f + (float)(rng() % 4096) / 4096.0f, (int)(rng() % 270) - 150));
+  }
+  for (double multiplier : {0.1, 0.3, 0.5, 0.75, 0.99999994, 1.0, 2.5,
+                            1e-20, 1e-40, 1e20, (double)step, (double)max}) {
+    auto scale = [&](float child) { return (float)((double)child * multiplier); };
+    for (float magnitude : floors) {
+      for (float floor : {magnitude, -magnitude}) {
+        float child = Query::unscaleScoreFloor(floor, multiplier);
+        ASSERT_GE(scale(child), floor) << "multiplier " << multiplier << " child floor " << child;
+        if (child != -inf) {
+          ASSERT_LT(scale(std::nextafter(child, -inf)), floor)
+              << "multiplier " << multiplier << " child floor " << child;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(-5.0f, MinScoreQuery::childFloor(-inf, -5.0f, 2.0f, true));
+  EXPECT_EQ(Query::unscaleScoreFloor(inf, 2.0), MinScoreQuery::childFloor(inf, -5.0f, 2.0f, true));
+  for (double invalid : {-1.0, 0.0, std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_EQ(-inf, Query::unscaleScoreFloor(1.0f, invalid));
+  }
+}
 
 TEST_F(MinScoreTest, topDocsExcludesHitsCountsAndFacets) {
   CollectionHelper h;
@@ -308,7 +343,7 @@ TEST_F(MinScoreTest, jsonShorthandAndFusionSource) {
   EXPECT_EQ(2, fused->getMatchCount());
 }
 
-// Elasticsearch-style shorthand bodies as a gateway sends them: a match query
+// Elasticsearch-style shorthand bodies as a client sends them: a match query
 // with a top-level min_score, as a float or an integer, beside ops.
 TEST_F(MinScoreTest, jsonShorthandMatchQueryWithOps) {
   CollectionHelper h;
@@ -482,6 +517,63 @@ TEST_F(MinScoreTest, bulkTopKCountAndDomain) {
       }
     }
   }
+}
+
+// The sum of 1, f and f depends on the order. In a small domain a union adds
+// in the order of the returned score, unless ranking checks near ties itself.
+TEST_F(MinScoreTest, unionInSmallDomainDecidesByReturnedScore) {
+  CollectionHelper h;
+  CollectionHelper::UpdateBuilder update;
+  for (int32_t doc = 0; doc < 100000; doc++) {
+    update.add(flatdoc("body_w", doc < 10000 ? "a b c" : doc < 80000 ? "a"
+        : doc >= 90000 && doc < 91000 ? "d" : "pad"));
+  }
+  ASSERT_TRUE(h.submit(update.commit()).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments().front();
+  TermQuery a("body_w", "a"), b("body_w", "b"), c("body_w", "c"), d("body_w", "d"), pad("body_w", "pad");
+  constexpr float f = 0x1.000004p-2f;
+  ConstantScoreQuery ca(&a, 1.0f), cb(&b, f), cc(&c, f), cd(&d, 0.125f);
+  Query* clauses[] = {&ca, &cb, &cc, &cd};
+  Query* excluded[] = {&pad};
+  BooleanQuery plain({}, clauses, {}, {}), without({}, clauses, excluded, {});
+  using Use = Query::ExecutionUse;
+  for (int32_t size : {500, 840}) for (Query* disjunction : {&plain, &without}) {
+    std::vector<int32_t> docs((size_t) size);
+    std::iota(docs.begin(), docs.end(), 0);
+    ArrDocSet domain(std::move(docs));
+    for (float floor : {1.5f, 0x1.800002p+0f}) {
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      MinScoreQuery query(disjunction, floor);
+      auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+      auto plan = supplier->planBulk(Use::COUNT_WINDOWS, {});
+      ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+      auto* bulk = supplier->buildBulk(pool, plan);
+      ASSERT_NE(nullptr, bulk);
+      bulk->prepareMembership();
+      EXPECT_EQ(floor > 1.5f ? 0 : size, countMatchesWindowed(bulk, &domain, nullptr, segment.maxDoc()));
+    }
+  }
+
+  // Equal scores in different windows, and a list too long to drive.
+  std::vector<int32_t> docs(1002);
+  docs[0] = 5000;
+  docs[1] = 8500;
+  std::iota(docs.begin() + 2, docs.end(), 80000);
+  ArrDocSet domain(std::move(docs));
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  MinScoreQuery query(&plain, 1.0f);
+  auto* supplier = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING)->scorerSupplier(pool, segment);
+  auto plan = supplier->planBulk(Use::SCORED_WINDOWS, {});
+  ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+  TopDocsCollector collector(1);
+  collectTopKWindowed(0, supplier->buildBulk(pool, plan), &domain, collector, nullptr, segment.maxDoc());
+  auto hits = collector.sort();
+  ASSERT_EQ(1u, hits.size());
+  EXPECT_EQ(5000, hits[0].doc.docId());
 }
 
 TEST_F(MinScoreTest, selectiveConjunctionAndProhibitionBoundVerification) {

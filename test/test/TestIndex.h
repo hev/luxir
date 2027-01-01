@@ -3,6 +3,8 @@
 
 #pragma once
 #include <gtest/gtest.h>
+#include "test/StorageTestUtils.h"
+#include "test/StrictStorage.h"
 #include "luxir/util/random.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/IndexWriter.h"
@@ -166,6 +168,7 @@ namespace luxir::test {
 
     void initWriter() {
       if (iw.get() == nullptr) {
+        reserveIncarnation(dir);
         iw = std::make_unique<IndexWriter>(snapshots);
       }
       inverter = &iw->obtainInverter();
@@ -195,8 +198,7 @@ namespace luxir::test {
     }
 
     void initReader() {
-      // auto indexReader = iw->snapshots.readers.getReader();
-      reader = std::make_shared<IndexReader>(dir);
+      reader = std::make_shared<IndexReader>(*strictReadDirectory(dir));
     }
 
 
@@ -211,7 +213,9 @@ namespace luxir::test {
 
     // segment-level reading
     int currSeg = -1;
-    SegFieldInfo fieldInfo;
+    const DecodedFieldRecord* field = nullptr;
+
+    const DecodedFieldRecord& fieldInfo() const { return *field; }
     std::unique_ptr<IntColReader> colReader;
     std::unique_ptr<IntColReader::Iterator> iter;
     std::unique_ptr<OrdColReader> ordReader;
@@ -338,11 +342,11 @@ namespace luxir::test {
         currSeg++;
 
         Segment &seg = segments[currSeg];
-        auto* field = seg.postingsReader().fieldInfo(name);
+        field = seg.postingsReader().fieldInfo(name);
         auto found = (field != nullptr);
         if (!found) continue;
 
-        fieldInfo = *field;
+        const auto& fieldInfo = *field;
         if (fieldInfo.type == FieldType::TEXT) {
           normsReader = std::make_unique<NormsReader>(seg.postingsReader(), fieldInfo);
           normsIter = std::make_unique<NormsReader::Iterator>(*normsReader);
@@ -350,7 +354,7 @@ namespace luxir::test {
           iter.reset();
           ordReader.reset();
           ordIter.reset();
-        } else if (fieldInfo.ordFormat != SegFieldInfo::ORD_NONE) {
+        } else if (fieldInfo.ordColumn()) {
           ordReader = std::make_unique<OrdColReader>(seg.postingsReader(), fieldInfo);
           ordIter = std::make_unique<OrdColReader::Iterator>(*ordReader);
           colReader.reset();
@@ -381,7 +385,7 @@ namespace luxir::test {
 
     TermsEnum createTermsEnum() {
       if (currSeg < 0) { nextSegment(); }
-      return TermsEnum(testIndex.pool, currentSegment()->postingsReader(), fieldInfo);
+      return TermsEnum(testIndex.pool, currentSegment()->postingsReader(), fieldInfo());
     }
     DocsPosEnum createDocsEnum(TermsEnum& termsEnum) {
       if (currSeg < 0) { nextSegment(); }

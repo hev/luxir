@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Scrubber.h"
+#include "luxir/store/SourceFiles.h"
 #include "Collections.h"
 #include "LuxirNode.h"
 #include "ReplicationFollower.h"
 #include "luxir/store/FileVerifier.h"
+#include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/util/thread.h"
 #include <algorithm>
 #include <sys/resource.h>
@@ -56,6 +58,9 @@ void Scrubber::run(std::stop_token stop) {
 }
 
 size_t Scrubber::scrub(std::stop_token stop) {
+  if (node.collections().storage().find<ObjectDirFactory>()) {
+    throw ReadOnlyError("scrub is unavailable on object storage");
+  }
   // Announce first: a background pass yields at its next chunk. The lock
   // orders the announcement before the pass's predicate check, so a notify
   // cannot slip between that check and its wait.
@@ -100,23 +105,27 @@ size_t Scrubber::pass(std::stop_token stop, bool preemptible) {
       auto snapshot = registry.snapshot();
       if (!snapshot) continue;
       for (const auto& file : snapshot->files) {
+        if (isSourceFile(file.name)) continue;
         std::string problem;
         try {
           auto reader = registry.openChecksum(file, true);
           if (!reader) {
-            if (node.readOnly()) continue; // the live writer retired this name
+            if (shard->isReadOnly() && !node.following()) continue; // the live writer retired this name
             problem = "missing file: " + file.name;
           } else {
             problem = checksumMismatch(file, reader->checksum(pace));
           }
         } catch (const FileEIOError& e) {
-          problem = "unreadable file: " + file.name + ": " + e.what();
+          // The problem becomes the collection's client-visible reason; the
+          // I/O error's text carries the full path, so it goes to the log.
+          LOG_WARN("scrub: unreadable file {}: {}", file.name, e.what());
+          problem = "unreadable file: " + file.name;
         } catch (const std::exception& e) {
           // A newer publication retired it, or the collection closed.
           auto* api = dynamic_cast<const ApiError*>(&e);
           if (api && api->code == "file_not_held") continue;
           errors.fetch_add(1, std::memory_order_relaxed);
-          LOG_WARN("Could not scrub file '{}' of collection '{}': {}", file.name, entry.id.label(), e.what());
+          LOG_WARN("Could not scrub file '{}' of collection '{}': {}", file.name, entry.collection->getId().label(), e.what());
           continue;
         }
         files.fetch_add(1, std::memory_order_relaxed);
@@ -124,10 +133,11 @@ size_t Scrubber::pass(std::stop_token stop, bool preemptible) {
         mismatches.fetch_add(1, std::memory_order_relaxed);
         corrupted++;
         std::array<std::string, 1> suspects{file.name};
-        collections.fail(entry.id, entry.collection, problem, suspects);
+        auto name = entry.collection->getId();
+        collections.fail(name, entry.collection, problem, suspects);
         LOG_ERROR("Collection '{}' (commit {}) is corrupt and no longer serves: {}",
-                  entry.id.label(), snapshot->id.token(), problem);
-        if (auto* follower = node.getFollower()) follower->repair(entry.id, entry.collection, problem, std::span(&file, 1));
+                  name.label(), snapshot->id.token(), problem);
+        if (auto* follower = node.getFollower()) follower->repair(name, entry.collection, problem, std::span(&file, 1));
         break;
       }
     }

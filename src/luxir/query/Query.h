@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <cstdint>
 #include <cmath>
 #include <limits>
@@ -22,10 +24,14 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/util/MemPool.h"
 #include "ExecutionWarnings.h"
+#include "MultiTermBudget.h"
+#include "SegmentMask.h"
+#include "ExecutionProfile.h"
 #include "Warnings.h"
 #include "luxir/util/proto.h"
 #include "luxir/util/StrRef.h"
 #include "luxir/search/IndexReader.h"
+#include "luxir/search/RequestMemTracker.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/reader/DocsEnum.h"
@@ -33,6 +39,9 @@
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/FilterKey.h"
 #include "luxir/search/Similarity.h"
+#include "QueryVisitor.h"
+#include "TermFactsCache.h"
+
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
@@ -40,9 +49,18 @@
 
 namespace luxir {
 
+class CatalogSummaryView;
+class QueryPruning;
+class ReadDeclarer;
+class TermHeadsSearch;
+class WordRowsSearch;
+class ColumnCodesSearch;
+
+class FanoutScope;
 class DocSet;
 class DocSetBuilder;
 class WindowFilter;
+struct CombinedNormTables;
 
 enum class QueryKind : uint8_t {
   TERM = 1,
@@ -61,15 +79,21 @@ enum class QueryKind : uint8_t {
   EXISTS,
   GEO_BOX,
   GEO_DISTANCE,
+  GEO_POLYGON,
   ALL,
   NONE,
   RESCORE,
+  RANGE_FIELD,
   MIN_SCORE,
   COMBINED_FIELDS,
   DIS_MAX,
   // Every query a plugin query type builds (QueryRegistry). Shape questions
   // get the conservative answers, as for TEST.
   PLUGIN,
+  TO_PARENT,
+  PHRASE_PREFIX,
+  TYPO,
+  FIRST_FOUND,
   TEST,
 };
 
@@ -97,12 +121,46 @@ struct ScoreBounds {
   static ScoreBounds nonNegative(float hi) { return {0.0f, hi}; }
 };
 
+// What a bulk scorer that takes one tells of the matches in its windows, those included
+// that it passes over as they cannot be among the first hits.
+struct MatchTally {
+  int64_t enough = -1;               // count all matches, until there are more than so many
+  DocSetBuilder* domain = nullptr;   // gets all of them, where they are counted
+  int64_t matches = 0;
+  int64_t complete = 0;              // of the first enough ones, those with all words of the query, where some may lack any
+
+  bool counts() const { return matches <= enough; }
+};
+
 struct ScoreWindow {
   int32_t min = 0;
   int32_t max = 0;
   int32_t size = 0;
-  std::span<int32_t> docs;
-  std::span<float> scores;
+  std::span<int32_t> docs = {};
+  std::span<float> scores = {};
+  // Set by a bulk scorer that supports exact candidate scoring when every
+  // score in the window is the sum its scoreCandidatesExact would produce, so
+  // rescoring cannot change it. The caller clears it before each call.
+  bool canonicalScores = false;
+};
+
+// Supplies an inclusive floor in the producer's score units for each document
+// in an increasing batch of verified matches. False leaves the window floor in use.
+struct ScoreFloorProvider {
+  virtual bool floors(std::span<const int32_t> docs, std::span<float> out) = 0;
+
+  // A bound of the factor that the parent multiplies scores with, without
+  // reading what the factor reads: the product of what each of these has for
+  // the code of a document.
+  struct Coded {
+    const uint8_t* byDoc;
+    std::array<float, 256> highest;
+  };
+  virtual bool hasCeilings() const { return false; }
+  // Worked out by the first call.
+  virtual std::span<const Coded> ceilings() { return {}; }
+  // What a score times its factor needs, inclusive. Not positive: nothing.
+  virtual float floor() const { return 0.0f; }
 };
 
 // NOTE: no virtual destructor, so subclasses should not be owned or deleted through this type.
@@ -117,6 +175,12 @@ public:
     unused(topK, allowPruning);
   }
 
+  // The consumer decides near ties by exact scores, or lets no clause be left
+  // out. Then windows may add their clauses in the order that is fastest, if
+  // that moves no sum by more than the consumer's margin. A wrapper that
+  // decides by the sums it gets does not pass this on.
+  virtual void allowAnySumOrder() {}
+
   virtual bool willCountDense() const {
     return false;
   }
@@ -128,6 +192,12 @@ public:
   // True when scoreCandidatesExact can rescore an increasing batch of known
   // matches in the exhaustive path's canonical accumulation order.
   virtual bool supportsExactCandidateScoring() const {
+    return false;
+  }
+
+  // True when every window's scores are the canonical ones, whichever clauses
+  // its threshold leaves out: no order of adding them rounds.
+  virtual bool scoresInAnyOrder() const {
     return false;
   }
 
@@ -156,6 +226,17 @@ public:
     return false;
   }
 
+  // Count the matches of the windows that scoreNextWindow goes through in a tally: see
+  // Weight::tallies(). The windows then end where they are counted to.
+  virtual bool attachTally(MatchTally* tally) {
+    unused(tally);
+    return false;
+  }
+
+  // A producer may test these floors during pricing, after recording membership.
+  // It still emits canonical scores in its own units.
+  virtual void attachScoreFloors(ScoreFloorProvider* provider) { unused(provider); }
+
   // Produce the next window of verified competitive candidates in [min, max),
   // intersected with filter (null = all), filtered by minCompetitiveScore.
   // Returns the docid to resume from (first window not produced), or PostingsReader::END.
@@ -175,6 +256,9 @@ public:
   // A lookahead resume beyond max has the same bounded continuation rule:
   // the next range may begin at max. Within a range, honor the returned
   // resume; across ranges, the forward frontier is min(resume, previous max).
+  // From call to call neither min nor max goes back. A producer that opts in
+  // may accept a smaller max on a scored call when min is at or beyond the
+  // consumed frontier. It retains lookahead beyond max for later calls.
   // Reposition-capable membership producers bound exact verification to
   // [min, max), including their children and attached window filters. An
   // approximation may navigate beyond max without verifying that document.
@@ -287,10 +371,6 @@ public:
 template <typename KeyType, typename ValType>
 class PoolMapVec {
 public:
-  // Example:
-  // using SegFieldInfoMap = PoolMapVec<std::string_view, SegFieldInfo>;
-  // SegFieldInfoMap segFieldInfoMap;
-
   using key_type = KeyType;
   using value_type = ValType;
   using valptr = u_ptr<value_type>;
@@ -311,38 +391,6 @@ public:
   }
 };
 
-struct CachedTermInfo {
-  Similarity::TermStats termStats = {};
-  Similarity::BM25Scorer* simScorer = nullptr;  // This may be null even if other elements are fille in (phrase query would have different one)
-  std::span<const TermsEnum::PostingsState*> postingsStates = {};
-
-  /// Construct an independent tiered docs enum from the immutable state captured by the
-  /// original term seek. No dictionary re-seek or shared mutable enum is involved.
-  template<DocsEnumTier Tier>
-  BasicDocsEnum<Tier>* useDocsEnum(MemPool& targetPool, IndexReader::Segment& segment) {
-    auto* state = postingsStates[segment.ord];
-    if (state == nullptr) {
-      return nullptr;
-    }
-    return targetPool.make<BasicDocsEnum<Tier>>(*state);
-  }
-
-  int32_t docFreq(int32_t segmentOrd) const {
-    auto* state = postingsStates[segmentOrd];
-    return state == nullptr ? 0 : state->docFreq;
-  }
-};
-
-struct CachedFieldInfo {
-  IndexReader::FieldSegments segInfos;
-  Similarity::FieldStats fieldStats = {};
-  std::span<TermsEnum*> termsEnums = {};  // TODO: cache align if they will be used in multiple threads
-  boost::unordered_node_map<std::string_view, CachedTermInfo, PackedTermHash, PackedTermEqual, MemPool::allocator<std::pair<const std::string_view, CachedTermInfo>>> termInfos;
-
-  explicit CachedFieldInfo(MemPool& pool, size_t initialMapSize=4) : termInfos(initialMapSize, pool.getAllocator()) {}
-};
-
-
 // NOTE: no virtual destructor, so subclasses of Query should be made trivially destructible
 // Scored TOP_k filter routing crossover, shared by the boolean window-mask
 // gate and the filter cache's scored-route gate: below maxDoc/this the pull
@@ -362,6 +410,14 @@ struct CachedFieldInfo {
 // band on pull, where it lost up to 1.85x overall and 2.98x on unions.
 inline constexpr int64_t kMaskFilterDensityInverse = 256;
 
+inline bool filterDensityBelow(int64_t cost, int32_t maxDoc,
+                                int64_t densityInverse) noexcept {
+  assert(cost >= 0);
+  assert(maxDoc >= 0);
+  assert(densityInverse > 0);
+  return maxDoc > 0 && cost <= ((int64_t) maxDoc - 1) / densityInverse;
+}
+
 class Query {
 protected:
   const QueryKind kind;
@@ -373,6 +429,13 @@ protected:
   ~Query() = default;
 
 private:
+  enum class Preparation : uint8_t { UNKNOWN, UNNEEDED, REQUIRED };
+  // Conservative result for this fixed subtree, independent of the planning
+  // context and weight flags. Every successful validateLogical overwrites it.
+  mutable Preparation preparation = Preparation::UNKNOWN;
+  // Planning this subtree adds no warning to the request. Logical validation
+  // passes it on to every query below.
+  mutable bool quiet = false;
   // Structural hash, computed once by hash(). Only planning reaches it, and
   // planning runs single-threaded per request; a default copy carries it.
   mutable uint64_t cachedHash = 0;
@@ -386,10 +449,33 @@ private:
 public:
   QueryKind getKind() const { return kind; }
 
+  // Unvalidated queries conservatively keep their real weight.
+  bool mayRequirePreparation() const noexcept {
+    return preparation != Preparation::UNNEEDED;
+  }
+
   // Predicates recover structural membership segmentwise. Selection queries
   // choose a window and need fresh preparation over the reset's complete
   // input. Preparation/caching provenance is a separate property.
   virtual bool recoverableAsPredicate() const noexcept { return false; }
+
+  // A ranked tally can take the filtered domain directly. Folding those filters
+  // into a surrounding Boolean would hide that tally from the list.
+  virtual bool prefersExternalFiltersForTally() const noexcept { return false; }
+
+  // The same query over the documents that all of `filter` and none of
+  // `prohibited` match, for a query that wants them below itself. Null leaves
+  // them beside it.
+  virtual Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const {
+    unused(pool, filter, prohibited);
+    return nullptr;
+  }
+
+  // Positional prices are substantially dearer than membership.
+  virtual bool hasPositionalPrices() const noexcept { return false; }
+
+  // For what a user typed, who has not asked for warnings.
+  void planQuietly() { quiet = true; }
 
   void markPlannerGenerated() {
 #ifndef NDEBUG
@@ -405,6 +491,25 @@ public:
   class ScorerSupplier;
   class SegmentSource;
 
+  struct ReadEdge {
+    enum class Role {
+      CHILD, FORWARD, EQUIVALENT, MANDATORY, RAW_MANDATORY, OPTIONAL, PROHIBITED, FILTER,
+      MAIN, ROUTED_MEMBERSHIP, EXHAUSTIVE, COMPOSED_COUNT, COMPOSED_RANKING,
+      EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT, WORDS,
+      MATCH_COUNTS, QUOTE_COUNT, QUOTE_LEAD
+    };
+    Role role;
+    size_t slot;
+    constexpr ReadEdge(Role role = Role::CHILD, size_t slot = 0) : role(role), slot(slot) {}
+    auto operator<=>(const ReadEdge&) const = default;
+
+    // A same-space parent already checks the intrinsic proof on these edges.
+    constexpr bool inheritsProof() const noexcept {
+      return role == Role::FORWARD || role == Role::EQUIVALENT || role == Role::MANDATORY ||
+          role == Role::RAW_MANDATORY || role == Role::FILTER;
+    }
+  };
+
   /// Input flags for createWeight(). NEED_SCORES is propagated down the query
   /// tree and cleared for clauses whose score the parent never reads.
   static constexpr int32_t NEED_SCORES = 1;
@@ -415,6 +520,21 @@ public:
   /// expensive exact-fill scorers expose the window contract only to
   /// exclusion consumers, without changing positive-side execution.
   static constexpr int32_t EXCLUSION_WINDOW_FILL = 1 << 2;
+  // An optional open-quote lead can use the term facts the request already has.
+  static constexpr int32_t TERM_STATS_ONLY = 1 << 3;
+
+  static int32_t membershipWeightFlags(int32_t flags) {
+    return flags & ~(NEED_SCORES | ALLOW_PRUNING);
+  }
+
+  static int32_t rankingWeightFlags(int32_t flags) {
+    return flags | NEED_SCORES | ALLOW_PRUNING;
+  }
+
+  static int32_t exhaustiveWeightFlags(int32_t flags) {
+    return flags & ~ALLOW_PRUNING;
+  }
+
 
   // Query-tree score semantics, derived before Weight creation. This is
   // intentionally separate from Weight::IS_CONSTANT_SCORING: the latter is
@@ -474,17 +594,6 @@ public:
     PARTIAL,
     ABSENT,
     UNKNOWN,
-  };
-
-  // Logical approximation of the Weight-time flat-term-conjunction veto in
-  // the field-sort cache router. The veto is for genuine conjunctions of two
-  // or more literal terms; a shape whose unscored residue is a single clause
-  // classifies as that residue. DYNAMIC_TERMS means a MultiTerm child can
-  // only be classified after Weight construction and segment expansion.
-  enum class FieldSortConjunction : uint8_t {
-    NOT_FLAT,
-    FLAT_LITERAL_CONJUNCTION,
-    DYNAMIC_TERMS,
   };
 
   // An inclusive range of encoded numeric column values (the column's
@@ -561,11 +670,22 @@ public:
     // clause's other approximations, or a filtered body's matches.
     // candidates stays the lead's opportunity count.
     double expectedCandidates = -1;
+    // The share of this clause's matches whose score is asked for: what the
+    // clauses beside it leave, and the exclusions.
+    double scoredShare = 1;
     // The consumer's own work, in point emissions, that producing this entry
     // would spare in proportion to the candidates it rejects: siblings it
     // would align or advance and lead emissions it would skip. A verifier
     // cannot spare it, because it is confirmed after that work.
     double sparedWork = 0;
+    // The consumer sees every window of the span whatever it finds there: no
+    // limit and no threshold stops it early.
+    bool drains = false;
+    // Expected postings windows visited when another clause supplies the
+    // opportunities. Negative leaves the choice to the consumer's horizon.
+    float expectedWindows = -1;
+
+    bool operator==(const Demand&) const = default;
 
     // Child opportunities precede sibling rejection. Scale a child's own
     // full-domain estimate by the original consumer exposure, not final K.
@@ -576,9 +696,12 @@ public:
       double fraction = (double)std::max<int64_t>(0, expectedSpan)
           / std::max(1, maxDoc);
       Demand exposed = *this;
-      exposed.candidates = (int64_t)std::ceil(std::min(candidates, (int64_t)maxDoc) * fraction);
+      // The product can come out just above the span and round up past it.
+      exposed.candidates = std::min((int64_t)std::ceil(std::min(candidates, (int64_t)maxDoc) * fraction),
+                                    std::max<int64_t>(0, expectedSpan));
       exposed.span = std::min(span, expectedSpan);
       if (expectedCandidates >= 0) exposed.expectedCandidates = expectedCandidates * fraction;
+      if (expectedWindows >= 0) exposed.expectedWindows = (float)(expectedWindows * fraction);
       exposed.sparedWork = sparedWork * fraction;
       return exposed;
     }
@@ -612,13 +735,21 @@ public:
       FORCE_EAGER,
       FORCE_WINDOWED,
       FORCE_HEAP,
+      FORCE_ORDINAL,
     };
 
     Demand demand;
     // Retained across nested resolution; local demand has already been priced.
     int64_t expectedSpan = std::numeric_limits<int64_t>::max();
+    // See BulkScorerContext::prefixSpan.
+    int64_t prefixSpan = std::numeric_limits<int64_t>::max();
+    // Whether others decide with the matches how far the consumer gets: a filter
+    // or another clause that picks from them, or segments that are searched at
+    // the same time and count for the same limit. It can then stop long before
+    // the end of the prefix.
+    bool prefixUncertain = false;
     MembershipConsumption membershipConsumption = MembershipConsumption::WINDOWS;
-    MultiTermScorerMode multiTermScorerModeForTests =
+    MultiTermScorerMode multiTermScorerMode =
         MultiTermScorerMode::AUTO;
     size_t multiTermMaxLazyStateBytes = 32u << 20;
     bool multiTermDisableDenseFillForTests = false;
@@ -628,8 +759,16 @@ public:
     bool numericPredicateDisableShapesForTests = false;
     bool disableBooleanTwoPhaseForTests = false;
     bool disableDisjunctionTwoPhaseForTests = false;
+    bool disableClauseFloorForwardingForTests = false;
     bool disableMandNotTwoPhaseForTests = false;
     bool disableFilteredUnionWandForTests = false;
+    // A parent that consumes membership before testing a score bound.
+    bool scoresAfterMembership = false;
+    // The consumer passes over documents that lack a word (see ListStep::words), so the
+    // query that knows about it may leave them out.
+    bool passesLacking = false;
+
+    bool operator==(const PlanContext&) const = default;
 
     static PlanContext fromLeadCost(
         int64_t leadCost,
@@ -654,6 +793,17 @@ public:
     DocsOnlyAccess docsOnly = DocsOnlyAccess::UNKNOWN;
     DirectDocSetAccess directDocSet = DirectDocSetAccess::UNKNOWN;
     MembershipConsumption membershipConsumption = MembershipConsumption::WINDOWS;
+    // Point emissions (see Demand) of one two-phase check, when the arm knows
+    // it. A parent choosing where verification runs prices the checks a
+    // schedule adds with it.
+    std::optional<double> verificationPoints = {};
+    // Receiving a floor on this scorer's own score saves work, and a floor
+    // that skips nothing has negligible cost. False is always conservative.
+    bool competitiveFloorPays = false;
+    // Both candidate-pricing calls can score verified matches behind docId().
+    bool scoresVisitedCandidates = false;
+    // A score costs much more than to find its match.
+    bool dearScores = false;
 
     bool hasUnknown() const noexcept {
       return matchState == MatchState::UNKNOWN
@@ -668,12 +818,6 @@ public:
     }
   };
 
-  virtual FieldSortConjunction fieldSortConjunction(
-      PlanningContext& context) const {
-    unused(context);
-    return FieldSortConjunction::NOT_FLAT;
-  }
-
   // The values this query requires of the numeric column `field` (a
   // physical field name): every doc it matches has a value of `field`
   // inside the returned envelope (some value, for a multi-valued field).
@@ -686,16 +830,49 @@ public:
     return std::nullopt;
   }
 
+  // Whether this query can match any document in the segment. EMPTY proves
+  // absence over live and deleted rows alike. UNKNOWN is always legal;
+  // NONEMPTY gives no proof of absence. Proofs read the physical fields'
+  // catalog records, and never a segment's data; a term membership overlay
+  // behind the view may read its own bytes. An EMPTY node supplies its reason
+  // with view.prove() or forwards its child's proof. Queries without a rule
+  // return UNKNOWN.
+  //
+  // Only absence is proven today. The opposite proof, that every row of the
+  // segment matches (ALL_ROWS: exists on a field every row has, a range that
+  // covers the field's bounds), can be answered by this same walk from the
+  // same headers when something needs it, such as count shortcuts or
+  // dropping a filter that excludes nothing. Like EMPTY it would describe
+  // rows as written, deleted ones included. A wrapper may forward EMPTY from
+  // its child but not ALL_ROWS when it can reject rows itself (min_score).
+  virtual MatchState mayMatch(const CatalogSummaryView&) const {
+    return MatchState::UNKNOWN;
+  }
+
   // Validate the complete logical tree once during serial request planning,
   // before cache lookup or Weight construction. Every concrete query must
   // make an explicit validation decision. A composite MUST override
   // validateLogicalImpl to visit every raw child, including score-only and
   // otherwise unused clauses, and pass the multiplier that applies to that
-  // child's score semantics.
+  // child's score semantics. A query that introduces a prepare pass calls
+  // context.requirePreparation() from its validator.
   void validateLogical(
       PlanningContext& context, float multiplier = 1.0f) const;
 
+  // Serial planning only, like createWeight. May cache dictionary expansion,
+  // charged once to the request multi-term budget and shared with execution.
+  // Visitor views borrow query/context storage. Plugin queries may override
+  // visitImpl; the default reports an opaque leaf.
+  void visit(QueryVisitor& visitor, Context& context, float boost = 1.0f) const {
+    visitImpl(visitor, context, boost);
+  }
+
 protected:
+  virtual void visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
+    unused(context, boost);
+    visitor.leaf(*this);
+  }
+
   virtual void validateLogicalImpl(
       PlanningContext& context, float multiplier) const {
     unused(context);
@@ -767,6 +944,27 @@ public:
   virtual Query::Weight* createWeight(Query::Context& context, int32_t flags,
                                       float multiplier = 1.0f) = 0;
 
+  // Cover exact-term lookups and their products for this child weight mode.
+  // The default leaves the subtree on demand. Declaration may normalize the
+  // logical tree but never opens dictionaries or registers filter uses.
+  virtual void declareReads(ReadDeclarer& reads, PlanningContext& planning,
+                            int32_t flags, float multiplier = 1.0f) const;
+
+  // Dispatch child weights through the verification scope in test builds.
+  Weight* buildWeight(Context& context, int32_t flags, float multiplier = 1.0f) {
+#ifndef NDEBUG
+    if (verifyReadDeclarationsForTests) return buildCheckedWeight(context, flags, multiplier);
+#endif
+    return createWeight(context, flags, multiplier);
+  }
+
+  static inline bool verifyReadDeclarationsForTests = false;
+
+private:
+  Weight* buildCheckedWeight(Context& context, int32_t flags, float multiplier);
+
+public:
+
   static float checkedBoostProduct(float inherited, float local) {
     float product = inherited * local;
     if (!std::isfinite(product)) {
@@ -774,6 +972,10 @@ public:
     }
     return product;
   }
+
+  // The first float whose scaled score reaches the inclusive floor.
+  // The multiplier is finite and positive.
+  static float unscaleScoreFloor(float floor, double multiplier);
 
   /// The constant a uniform-scoring weight contributes: its boost product
   /// when scores are requested, 0 otherwise (built unscored means score 0
@@ -791,20 +993,31 @@ public:
     int64_t maxMatches;
     CountHow how;
     Weight* resolver = nullptr;
-    int64_t minMatches = 0; // Live-match floor under no additional domain.
+    int64_t minMatches = 0; // Live-match floor under the requested domain.
+
+    int64_t minimum() const { return how == CountHow::METADATA ? maxMatches : minMatches; }
   };
+
+  static bool isCanonicalCountDomain(IndexReader::Segment& segment, DocSet* domain) {
+    if (domain == nullptr) return true;
+    auto [minimum, maximum] = segment.liveCountBounds();
+    // An unresolved child live view cannot be the supplied domain.
+    return minimum == maximum && domain == segment.liveDocSet();
+  }
 
   // Restrict header totals by cheap eligibility bounds; restrictions need iteration.
   static CountShortcut countBound(IndexReader::Segment& segment, DocSet* domain,
                                   int64_t docs, CountHow how = CountHow::ITERATE) {
-    int64_t bound = std::min<int64_t>(docs, segment.numLive());
+    auto [minLive, maxLive] = segment.liveCountBounds();
+    int64_t bound = std::min<int64_t>(docs, maxLive);
     if (domain && domain->cachedCard() >= 0) {
       bound = std::min<int64_t>(bound, domain->cachedCard());
     }
     if (bound == 0) return {0, CountHow::METADATA};
-    int64_t minMatches = how == CountHow::METADATA && domain == nullptr
-        ? std::max<int64_t>(0, docs - (segment.maxDoc() - segment.numLive())) : 0;
-    if (domain || segment.liveDocs()) how = CountHow::ITERATE;
+    bool canonical = isCanonicalCountDomain(segment, domain);
+    int64_t minMatches = how == CountHow::METADATA && canonical
+        ? std::max<int64_t>(0, docs - (segment.maxDoc() - minLive)) : 0;
+    if (!canonical || minLive != segment.maxDoc()) how = CountHow::ITERATE;
     return {bound, how, nullptr, minMatches};
   }
 
@@ -851,6 +1064,29 @@ public:
       // Economics only: total expected consumption, including disjoint windows
       // and revisits. Never limits the scorer's membership or exhaustion.
       Demand expectedConsumption{};
+      // Economics only: the consumer reads forward from the segment start and
+      // expects to stop for good after about this many documents. Unlike
+      // expectedConsumption, whose windows may lie anywhere, this lets a
+      // supplier produce membership front to back. It can be far off, so the
+      // supplier must bound what a full read costs. Its windows and matches
+      // stay those it produces without the hint.
+      int64_t prefixSpan = std::numeric_limits<int64_t>::max();
+      // Economics only: the fewest documents a sibling matches, where the
+      // consumer reads this supplier's whole membership to intersect it with
+      // its siblings'. Declining leaves the consumer to a plan that can check
+      // that sibling's documents instead.
+      int64_t siblingCost = std::numeric_limits<int64_t>::max();
+      // Ask only whether native pruned scores need no survivor rescoring.
+      bool requireExactRankingScores = false;
+      // With it: ask whether one clause makes the whole score. Then no pass
+      // adds anything, which says nothing about what a parent would add.
+      bool requireLoneScore = false;
+      // A score-transforming consumer needs canonical scores before it can
+      // use a window. Planners may use this to skip resolving other routes.
+      bool requireCanonicalWindowScores = false;
+      // For COUNT_WINDOWS: a pass of its own ranks this many hits beside the
+      // count. Without a plan one pass does both.
+      int64_t hitsRankedApart = 0;
 
       bool hasFilter() const noexcept { return filterCost >= 0; }
     };
@@ -862,6 +1098,8 @@ public:
     };
 
     enum class WindowFilterConsumption : uint8_t { NO, FILL, FILL_OR_PROBE };
+
+    enum class WindowScores : uint8_t { UNKNOWN, EXACT_NONNEGATIVE };
 
     struct BulkPlan {
       BulkAnswer available = BulkAnswer::NO;
@@ -875,6 +1113,12 @@ public:
       // the owner hook. Stateless leaves record their complete answer here.
       // Neither route is consulted during ordinary forward iteration.
       BulkAnswer statelessReposition = BulkAnswer::NO;
+      // For EXACT_CANDIDATE_SCORING, with no bulk: one scorer produces every
+      // score, so a pruned ranking pass needs no rescoring of its survivors.
+      BulkAnswer rankingScoresExact = BulkAnswer::NO;
+      // EXACT_NONNEGATIVE promises exhaustive pull bits and no negative
+      // scores, including when competitive pruning is enabled.
+      WindowScores windowScores = WindowScores::UNKNOWN;
 
       [[gnu::cold]] BulkAnswer supportsReposition() const noexcept {
         if (buildState == nullptr) return statelessReposition;
@@ -909,6 +1153,11 @@ public:
     /// lead iterators before creating scorers.
     virtual int64_t cost() = 0;
 
+    // The estimate once the work is done that any scorer of this supplier needs
+    // first, such as reading its terms from the dictionary. For a caller that
+    // is about to build one.
+    virtual int64_t settledCost() { return cost(); }
+
     // Cold membership economics, separate from reset availability and from
     // cost(), whose cardinality heuristic serves lead selection. Instructions are used
     // here so the linear L1 prefix walk is priced in the same units as fills.
@@ -929,6 +1178,12 @@ public:
       // the docid runs that hold no match. A conjunction leapfrogging a
       // produced supplier skips its siblings' documents in those runs.
       double hull = 1;
+      // Whether hull estimates where the matches lie, which yield knowledge
+      // does not imply (an exact doc set knows its count, not its spread):
+      // for a dense single-valued numeric column, the share of documents in
+      // leaves that can match. Pricing that relies on the matches' support
+      // requires it.
+      bool knownHull = false;
 
       void addWork(const MembershipWork& child) {
         produce += child.produce;
@@ -1125,7 +1380,33 @@ public:
 
   // NOTE: no virtual destructor, so subclasses should not be owned or deleted through this type.
   class SegmentSource {
+    friend class Context;
+    friend class Weight;
+    const SegmentUse* membership = nullptr;
+#ifndef NDEBUG
+    const SegmentMask* intrinsicMembership = nullptr; // Proof for this source's own query and raw key.
+#endif
+
   public:
+#ifndef NDEBUG
+    bool rawMembershipComplete(const IndexReader::Segment& segment) const noexcept {
+      return !provenEmpty(segment) || (intrinsicMembership && !intrinsicMembership->test((size_t)segment.ord));
+    }
+#endif
+    bool provenEmpty(const IndexReader::Segment& segment) const noexcept {
+      return membership && !membership->test((size_t)segment.ord);
+    }
+    // For a segment this source excludes. Detailed reasons are optional.
+    std::string_view proofReason(const IndexReader::Segment& segment) const {
+      assert(provenEmpty(segment));
+      auto* proof = membership ? membership->exclusion((size_t)segment.ord) : nullptr;
+      if (proof && !proof->reasons.empty()) {
+        const auto& reason = proof->reasons[(size_t)segment.ord];
+        if (!reason.empty()) return reason;
+      }
+      return "proven empty";
+    }
+
     /// Drop refillable transient state only; preserve semantics and prepared
     /// results. Idempotent. No plan or scorer from this source for the segment
     /// may still be in use, including plans abandoned during route selection.
@@ -1138,6 +1419,7 @@ public:
         MemPool& targetPool, IndexReader::Segment& segment,
         SupplierExecutionMode executionMode =
             SupplierExecutionMode::ORDINARY) {
+      if (provenEmpty(segment)) return nullptr;
       return scorerSupplierImpl(targetPool, segment, executionMode);
     }
 
@@ -1145,9 +1427,12 @@ public:
         MemPool& targetPool, IndexReader::Segment& segment,
         SupplierExecutionMode executionMode) = 0;
 
-    /// Direct scorer construction implemented by SegmentSources whose supplier
-    /// delegates its build to the source.
-    virtual Query::Scorer* createScorer(MemPool& targetPool, IndexReader::Segment& segment) = 0;
+    /// Direct segment scoring can run concurrently on workers. Allocate
+    /// scorer state from targetPool and leave request planning state alone.
+    Query::Scorer* createScorer(MemPool& targetPool, IndexReader::Segment& segment) {
+      return provenEmpty(segment) ? nullptr : createScorerImpl(targetPool, segment);
+    }
+    virtual Query::Scorer* createScorerImpl(MemPool& targetPool, IndexReader::Segment& segment) = 0;
 
     /// Advisory flag for callers that can optimize domain filtering. Return
     /// true only when every emitted doc is already within this SegmentSource's
@@ -1159,6 +1444,11 @@ public:
   // owns logical/key memos, validation tracking, and request cache Uses, but
   // deliberately does not initialize per-segment field readers.
   class PlanningContext {
+    friend class Query;
+
+    // A validation visit detects preparation by comparing this counter across its subtree.
+    uint64_t preparationVisits = 0;
+    RequestMemTracker standaloneMemoryTracker{0};
     struct CachedFilterIdentity {
       FilterKeyScope scope;
       std::optional<FilterKey> key;
@@ -1188,47 +1478,135 @@ public:
     }
 
   public:
-    struct Limits {
-      int32_t fuzzyMaxExpansions = 10000;
+    enum class Stage : uint8_t { INACTIVE, LOGICAL, LEXICAL_READS, MATERIALIZING, MATERIALIZED };
 
-      constexpr Limits(int32_t fuzzyMaxExpansions = 10000)
-        : fuzzyMaxExpansions(fuzzyMaxExpansions) {}
+    struct Limits {
+      // Request-wide multi-term work allowance, shared by every planning
+      // context of one request. Null gives the context its own unlimited one.
+      MultiTermBudget* multiTermBudget = nullptr;
+
+      constexpr Limits(MultiTermBudget* multiTermBudget = nullptr)
+        : multiTermBudget(multiTermBudget) {}
     };
 
+  private:
+    std::unique_ptr<MultiTermBudget> ownedMultiTermBudget;
+    std::unique_ptr<MultiTermBudget> multiTermReplay;
+    bool ownsFilterUses = false;
+    int uncaught = std::uncaught_exceptions();
+
+  public:
+    RequestMemTracker& memoryTracker;
     MemPool& pool;
     IndexReader& topReader;
     std::shared_ptr<FilterCache::UseRegistry> filterUses;
     FilterKeyContext filterKeyContext;
     Limits limits;
     std::vector<api::Warning>* warnings = nullptr;
+    bool commonGrams = true;
+    bool quiet = false;  // see QuietScope
+    std::shared_ptr<QueryPruning> pruning;
+    std::shared_ptr<TermHeadsSearch> ownTermHeads;  // for planning without a request
+    std::shared_ptr<TermHeadsSearch>* requestTermHeads = nullptr;
+    std::shared_ptr<WordRowsSearch> ownWordRows;
+    std::shared_ptr<WordRowsSearch>* requestWordRows = nullptr;
+    std::shared_ptr<ColumnCodesSearch> ownColumnCodes;
+    std::shared_ptr<ColumnCodesSearch>* requestColumnCodes = nullptr;
+    std::string_view opName;
+    std::vector<std::string>* proofNotes = nullptr;
+    ExecutionProfileSink* profiles = nullptr;
+    // The pinned view's cache slot, engaged by a declaration or a Context.
+    std::optional<TermFactsCache>* sharedTermFacts = nullptr;
+    TermReadResolver::Checkpoint termReadCheckpoint;
+    TermReadBatch* termReadBatch = nullptr;
+
+    TermFactsCache& useSharedTermFacts() {
+      assert(sharedTermFacts && inTermPlanningPhase());
+      if (!*sharedTermFacts) sharedTermFacts->emplace(pool, topReader, true, &memoryTracker,
+                                                     termReadCheckpoint, termReadBatch);
+      return **sharedTermFacts;
+    }
+
+#ifndef NDEBUG
+    // The debug phase check covers contexts built from request planning state.
+    // A maker violates the lifecycle by constructing a private standalone
+    // Context during parsing, which this check cannot detect.
+    const Stage* requestStage = nullptr;
+
+    bool inLogicalPhase() const noexcept {
+      return requestStage != nullptr && *requestStage == Stage::LOGICAL;
+    }
+
+    bool inTermPlanningPhase() const noexcept {
+      return requestStage == nullptr || *requestStage == Stage::MATERIALIZING
+          || *requestStage == Stage::LEXICAL_READS
+          || *requestStage == Stage::INACTIVE;
+    }
+#endif
 
     PlanningContext(
         MemPool& pool, IndexReader& topReader, Limits limits = {},
         std::vector<api::Warning>* warnings = nullptr,
         FilterKeyContext filterKeyContext = {},
-        std::shared_ptr<FilterCache::UseRegistry> filterUses = nullptr)
-      : pool(pool), topReader(topReader), filterUses(std::move(filterUses)),
+        std::shared_ptr<FilterCache::UseRegistry> filterUses = nullptr,
+        RequestMemTracker* memoryTracker = nullptr, ExecutionProfileSink* profiles = nullptr)
+      : memoryTracker(memoryTracker ? *memoryTracker : standaloneMemoryTracker),
+        pool(pool), topReader(topReader), filterUses(std::move(filterUses)),
         filterKeyContext(filterKeyContext), limits(limits),
-        warnings(warnings) {
+        warnings(warnings), profiles(profiles) {
       this->filterKeyContext.coreGen = topReader.coreGen();
-      this->filterKeyContext.fuzzyMaxExpansions = limits.fuzzyMaxExpansions;
+      this->filterKeyContext.path = topReader.path();
+      if (this->limits.multiTermBudget == nullptr) {
+        ownedMultiTermBudget = std::make_unique<MultiTermBudget>();
+        this->limits.multiTermBudget = ownedMultiTermBudget.get();
+      }
       auto* filterCache = topReader.filterCache();
       if (this->filterUses == nullptr) {
+        ownsFilterUses = true;
         this->filterUses = std::make_shared<FilterCache::UseRegistry>(
             filterCache, topReader);
       }
     }
 
+    // The searches for similar terms of the request.
+    TermHeadsSearch& termHeads();
+    WordRowsSearch& wordRows();
+    ColumnCodesSearch& columnCodes();
+
+    ~PlanningContext() {
+      if (ownsFilterUses) filterUses->settle(std::uncaught_exceptions() == uncaught);
+    }
+
+    MultiTermBudget& admittedMultiTermReplay() {
+      assert(inTermPlanningPhase());
+      if (!multiTermReplay) multiTermReplay = std::make_unique<MultiTermBudget>();
+      return *multiTermReplay;
+    }
+
+    // Report on every validation visit of a query that introduces a prepare
+    // pass, even if the validator memoizes other work. The subtree result is
+    // computed from the visits made during that validateLogical call.
+    void requirePreparation() noexcept { ++preparationVisits; }
+
     // Serial request-build memo. A query may create several Weights for
     // ranking, count, domain, and routing products; logical normalization is
     // query-shaped and belongs here once, not in every Weight constructor.
     // Each Query address owns at most one concrete Plan type.
+    template <typename Plan>
+    const Plan* findLogicalPlan(const Query& query) const {
+      auto found = logicalPlans.find(&query);
+      return found == logicalPlans.end() ? nullptr : static_cast<const Plan*>(found->second);
+    }
+
     template <typename Plan, typename Create>
     Plan& getOrCreateLogicalPlan(const Query& query, Create&& create) {
       auto found = logicalPlans.find(&query);
       if (found != logicalPlans.end()) return *(Plan*) found->second;
 
-      Plan* plan = std::forward<Create>(create)();
+      Plan* plan = [&] {
+        QuietScope scope(*this, query.quiet);
+        return std::forward<Create>(create)();
+      }();
       auto [inserted, created] = logicalPlans.emplace(&query, plan);
       assert(created);
       return *(Plan*) inserted->second;
@@ -1260,10 +1638,10 @@ public:
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
     }
 
-    FilterKey structuralFilterKey(const Query& query) const {
-      FilterKeyBuilder builder;
-      FilterKeyScope scope = query.appendFilterKey(builder, filterKeyContext);
-      return std::move(builder).finishStructural(scope, filterKeyContext);
+    FilterKeyScope filterScope(const Query& query) { return filterIdentity(query).scope; }
+
+    const std::optional<FilterKey>& filterKey(const Query& query) {
+      return filterIdentity(query).key;
     }
 
     // Shape-specific consumers can require a cache lifetime without letting a
@@ -1279,8 +1657,15 @@ public:
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
     }
 
+    // Facts that belong to no query have a tag of their own.
+    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane,
+                                 FilterKeyScope scope = FilterKeyScope::READER_STABLE) {
+      if (filterUses == nullptr) return nullptr;
+      return filterUses->get(std::move(key).finishStructural(scope, filterKeyContext), scope, lane);
+    }
+
     std::optional<FilterCache::ExistingCandidate> lookupExistingFilterUse(
-        const Query& query, bool allowReaderStable = false) {
+        const Query& query, bool allowReaderStable = false, bool countsOnly = false) {
       if (filterUses == nullptr) return std::nullopt;
       const auto& identity = filterIdentity(query);
       if (!usesSharedFilterCache(identity.scope)
@@ -1289,14 +1674,15 @@ public:
         return std::nullopt;
       }
       if (!identity.key) return std::nullopt;
-      return filterUses->lookupExisting(*identity.key, identity.scope);
+      return filterUses->lookupExisting(*identity.key, identity.scope, countsOnly);
     }
 
     FilterCache::Use* acceptExistingFilterUse(
         FilterCache::ExistingCandidate&& candidate,
-        FilterCache::AdmissionLane lane) {
+        FilterCache::AdmissionLane lane,
+        FilterCache::Work work = FilterCache::Work::assumed()) {
       return filterUses == nullptr ? nullptr
-          : filterUses->acceptExisting(std::move(candidate), lane);
+          : filterUses->acceptExisting(std::move(candidate), lane, work);
     }
 
     // Accept a complete set of separable resident sources as one planning
@@ -1356,8 +1742,28 @@ public:
       return result;
     }
 
+    // No warning reaches the request in here, if a query says so.
+    class QuietScope {
+      PlanningContext& context;
+      bool outer;
+      std::vector<api::Warning>* warnings;
+
+    public:
+      QuietScope(PlanningContext& context, bool quiet)
+          : context(context), outer(context.quiet), warnings(context.warnings) {
+        if (!quiet) return;
+        context.quiet = true;
+        context.warnings = nullptr;
+      }
+      QuietScope(const QuietScope&) = delete;
+      ~QuietScope() {
+        context.quiet = outer;
+        context.warnings = warnings;
+      }
+    };
+
     // code must have static storage duration. Repeats are dropped.
-    void warn(std::string_view code, std::string_view message) {
+    void warnOnce(std::string_view code, std::string_view message) {
       if (warnings != nullptr) addWarning(*warnings, pool, code, message);
     }
 
@@ -1367,13 +1773,47 @@ public:
   /// borrowing the serial planning state that already validated and keyed the
   /// query tree. A Context is not generally thread-safe.
   class Context {
-    std::optional<PlanningContext> ownedPlanning;
+    struct PrivatePlanning {
+      PlanningContext planning;
+      TermFactsCache termFacts;
+
+      PrivatePlanning(MemPool& pool, IndexReader& reader, PlanningContext::Limits limits,
+                      std::vector<api::Warning>* warnings, FilterKeyContext filterKeyContext,
+                      std::shared_ptr<FilterCache::UseRegistry> filterUses)
+          : planning(pool, reader, limits, warnings, filterKeyContext, std::move(filterUses)),
+            termFacts(pool, reader) {}
+    };
+
+    struct StackState : PrivatePlanning {
+      using PrivatePlanning::PrivatePlanning;
+      google::protobuf::Arena arena;
+    };
+
     PlanningContext& planning;
-    std::unique_ptr<google::protobuf::Arena> standaloneArena;
-    google::protobuf::Arena* allocationArena;
+    google::protobuf::Arena& allocationArena;
+    // Bound once to the request view or to private standalone storage.
+    TermFactsCache& termFacts;
+    SegmentSet consumerSegments; // Membership at weight entry.
+    const SegmentMask* cachedMembership = nullptr; // Original catalog boundary for a cached root.
+    const SegmentUse* cachedRootUse = nullptr; // Shared source for a settled restricted root.
+    TermReadUse* useReads = nullptr; // Serial cached weight construction only.
+    const Query* deferredOwner = nullptr; // Construction scope may forward its use to its children.
+
+    static TermFactsCache& bindTermFacts(google::protobuf::Arena& arena, PlanningContext& planning) {
+      if (planning.sharedTermFacts) return planning.useSharedTermFacts();
+      return *luxir::arenaCreate<TermFactsCache>(arena, planning.pool, planning.topReader);
+    }
+
+    void assertTermPlanning() const {
+#ifndef NDEBUG
+      termFacts.assertOwner();
+      assert(planning.inTermPlanningPhase());
+#endif
+    }
+
+    explicit Context(StackState& state) : Context(state.arena, state.planning, state.termFacts) {}
 
   public:
-    using FieldInfoMap = boost::unordered_node_map<std::string_view, CachedFieldInfo, PackedTermHash, PackedTermEqual, MemPool::allocator<std::pair<const std::string_view, CachedFieldInfo>>>;
     using Limits = PlanningContext::Limits;
 
     MemPool& pool;
@@ -1381,71 +1821,127 @@ public:
     std::shared_ptr<FilterCache::UseRegistry>& filterUses;
     FilterKeyContext& filterKeyContext;
     Limits& limits;
-    FieldInfoMap fieldInfoMap;
+    // Pool-owned norm tables shared by the request's CombinedFieldQuery
+    // weights, one per field weight vector; defined in CombinedFieldQuery.h.
+    CombinedNormTables* combinedNormTables = nullptr;
 
-    Context(google::protobuf::Arena& arena, PlanningContext& planning,
-            FieldInfoMap&& fieldInfoMap)
-      : planning(planning), allocationArena(&arena),
+    Context(google::protobuf::Arena& arena, PlanningContext& planning, TermFactsCache& termFacts)
+      : planning(planning), allocationArena(arena), termFacts(termFacts),
         pool(planning.pool), topReader(planning.topReader),
         filterUses(planning.filterUses),
-        filterKeyContext(planning.filterKeyContext), limits(planning.limits),
-        fieldInfoMap(std::move(fieldInfoMap)) {}
+        filterKeyContext(planning.filterKeyContext), limits(planning.limits) {
+      assert(!planning.inLogicalPhase());
+    }
 
-    // Arena-owned form used by standalone embedders that do not already have
-    // serial planning state.
-    Context(google::protobuf::Arena& arena, MemPool& pool,
-            IndexReader& topReader,
-            FieldInfoMap&& fieldInfoMap,
-            Limits limits = {}, std::vector<api::Warning>* warnings = nullptr,
-            FilterKeyContext filterKeyContext = {},
-            std::shared_ptr<FilterCache::UseRegistry> filterUses = nullptr)
-      : ownedPlanning(std::in_place, pool, topReader, limits, warnings,
-                      filterKeyContext, std::move(filterUses)),
-        planning(*ownedPlanning), allocationArena(&arena),
-        pool(planning.pool), topReader(planning.topReader),
-        filterUses(planning.filterUses),
-        filterKeyContext(planning.filterKeyContext), limits(planning.limits),
-        fieldInfoMap(std::move(fieldInfoMap)) {}
-
-    // Convenience ctor for stack-allocated Contexts (tests, non-arena code).
+    // Convenience ctor for stack-allocated Contexts (tests, non-arena code). The
+    // pool owns the arena and planning state: what is made in the pool after them
+    // is destroyed first, and may still give its memory back to the tracker.
     Context(MemPool& pool, IndexReader& topReader, Limits limits = {},
             std::vector<api::Warning>* warnings = nullptr,
             FilterKeyContext filterKeyContext = {},
             std::shared_ptr<FilterCache::UseRegistry> filterUses = nullptr)
-      : ownedPlanning(std::in_place, pool, topReader, limits, warnings,
-                      filterKeyContext, std::move(filterUses)),
-        planning(*ownedPlanning),
-        standaloneArena(std::make_unique<google::protobuf::Arena>()),
-        allocationArena(standaloneArena.get()),
-        pool(planning.pool), topReader(planning.topReader),
-        filterUses(planning.filterUses),
-        filterKeyContext(planning.filterKeyContext), limits(planning.limits),
-        fieldInfoMap(4, pool.getAllocator()) {
-    }
+      : Context(*pool.make_scoped<StackState>(
+            pool, topReader, limits, warnings, filterKeyContext, std::move(filterUses))) {}
+
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
 
     static Context* create(google::protobuf::Arena* arena,
                            PlanningContext& planning) {
-      FieldInfoMap map(4, planning.pool.getAllocator());
-      return luxir::arenaCreate<Context>(
-          *arena, *arena, planning, std::move(map));
+      auto& termFacts = bindTermFacts(*arena, planning);
+      return luxir::arenaCreate<Context>(*arena, *arena, planning, termFacts);
     }
 
+    // Standalone embedders can keep private planning and the cache in an arena.
     static Context* create(
         google::protobuf::Arena* arena, MemPool& pool,
         IndexReader& topReader, Limits limits = {},
         std::vector<api::Warning>* warnings = nullptr,
         FilterKeyContext filterKeyContext = {},
         std::shared_ptr<FilterCache::UseRegistry> filterUses = nullptr) {
-      FieldInfoMap map(4, pool.getAllocator());
-      return luxir::arenaCreate<Context>(
-          *arena, *arena, pool, topReader, std::move(map),
-          limits, warnings, filterKeyContext, std::move(filterUses));
+      auto* state = luxir::arenaCreate<PrivatePlanning>(
+          *arena, pool, topReader, limits, warnings, filterKeyContext, std::move(filterUses));
+      return luxir::arenaCreate<Context>(*arena, *arena, state->planning, state->termFacts);
     }
 
+    Weight* createRootWeight(Query& query, int32_t flags, float multiplier = 1.0f);
+    Weight* createRootWeight(Query& query, int32_t flags, [[maybe_unused]] ReadEdge edge) {
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) return buildCheckedRootWeight(query, flags, edge);
+#endif
+      return createRootWeight(query, flags);
+    }
+
+    Weight* buildPreparationFilter(Query& query, int32_t flags, ReadEdge edge);
+    Weight* buildIndependentChild(Context& target, Query& query, int32_t flags, ReadEdge edge = ReadEdge());
+    void noteRelatedChildProof(const Query& child, const PlanningContext& source);
+
+    // Only opted-in constructors and their explicitly forwarded children may defer.
+    bool waitsForTermReads(const Query& owner) const noexcept {
+      return deferredOwner == &owner && useReads && useReads->defer;
+    }
+    // Exclusion routing consumes bound child streams, so a waiting root runs it after binding.
+    void routeAfterTermReads(ExclusionRouting& routing) noexcept {
+      auto& binding = *useReads->bindingOwner;
+      *binding.routeTail = &routing;
+      binding.routeTail = &routing.next;
+    }
+    Weight* buildChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier = 1.0f,
+                             ReadEdge edge = ReadEdge()) {
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) return buildCheckedChildWeight(owner, child, flags, multiplier, edge);
+#endif
+      if (deferredOwner != &owner) return child.buildWeight(*this, flags, multiplier);
+      return buildCachedChild(child, flags, multiplier, edge.inheritsProof());
+    }
+
+    Weight* buildForwardedChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier = 1.0f) {
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests)
+        return buildCheckedChildWeight(owner, child, flags, multiplier, {ReadEdge::Role::FORWARD});
+#endif
+      if (deferredOwner != &owner) return child.buildWeight(*this, flags, multiplier);
+      return buildCachedForward(child, flags, multiplier);
+    }
+
+  private:
+    Weight* buildCheckedRootWeight(Query& query, int32_t flags, ReadEdge edge);
+    Weight* buildCheckedChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier, ReadEdge edge);
+  public:
     PlanningContext& planningContext() const noexcept { return planning; }
+    bool hasCatalogRestriction() const noexcept {
+      return cachedMembership ? cachedMembership->catalogRestricted() : !consumerSegments.all();
+    }
+    // A filter may narrow which segments will score. How frequent words are,
+    // and which spellings that chooses, still describes the whole reader.
+    Context& wholeReader() { return hasCatalogRestriction() ? *create(&arena(), planningContext()) : *this; }
+    bool consumesSegment(const IndexReader::Segment& segment) const noexcept {
+      return useReads && !useReads->independent ? useReads->use.test((size_t)segment.ord)
+                                                 : consumerSegments.test((size_t)segment.ord);
+    }
+
+    // The segments a weight built here may be asked about after construction:
+    // its entry membership, narrowed by the proof its cached root settles.
+    struct ConsumerSegments {
+      SegmentSet entry;
+      const SegmentUse* use = nullptr;
+
+      bool settled() const noexcept { return !use || use->settled(); }
+      bool includes(size_t ord) const noexcept { return entry.test(ord) && (!use || use->test(ord)); }
+    };
+    ConsumerSegments consumers() const {
+      return {consumerSegments, useReads && !useReads->independent ? useReads->retain(pool) : nullptr};
+    }
+
+    MultiTermBudget& multiTermBudget() const noexcept {
+      return *limits.multiTermBudget;
+    }
+
+    TermHeadsSearch& termHeads() { return planning.termHeads(); }
+    ColumnCodesSearch& columnCodes() { return planning.columnCodes(); }
 
     google::protobuf::Arena& arena() const noexcept {
-      return *allocationArena;
+      return allocationArena;
     }
 
     template <typename Plan, typename Create>
@@ -1478,7 +1974,7 @@ public:
     }
 
     void warn(std::string_view code, std::string_view message) {
-      planning.warn(code, message);
+      planning.warnOnce(code, message);
     }
 
     // return number of segments
@@ -1486,95 +1982,157 @@ public:
       return topReader.segments().size();
     }
 
-    /// Returns nullptr if the field is not found in any segment.
     CachedFieldInfo* getCachedFieldInfo(std::string_view field) {
-      auto [iter, inserted] = fieldInfoMap.try_emplace(field, pool, 4);
-      CachedFieldInfo& result = iter->second;
-      if (inserted) {
-        result.segInfos = topReader.field(field);
-        if (result.segInfos.exists()) {
-          result.fieldStats = result.segInfos.stats();
-          result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
-        }
-      }
-      return result.segInfos.exists() ? &result : nullptr;
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field, std::nullopt);
+#endif
+      return termFacts.getCachedFieldInfo(field);
     }
 
-  private:
-    // The cached dictionary outlives temporary pool rewinds. Call only before
-    // taking a savepoint that may be rewound, or outside any rewind scope.
-    TermsEnum* getTermsEnum(CachedFieldInfo& field, size_t segnum) {
-      auto*& terms = field.termsEnums[segnum];
-      if (!terms) {
-        if (auto* info = field.segInfos.at(segnum)) {
-          terms = pool.make<TermsEnum>(pool, topReader.segments()[segnum].postingsReader(), *info);
-        }
-      }
-      return terms;
+    // The node and its bound streams live through execution in the request's read view.
+    const CachedTermInfo* boundTerm(std::string_view field, std::string_view term) const {
+      return termFacts.findTerm(field, term);
     }
 
-  public:
-    CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term) {
-      auto [iter, inserted] = cachedFieldInfo.termInfos.try_emplace(term);
-      CachedTermInfo& result = iter->second;
-      if (!inserted) {
-        return &result;
-      }
-
-      auto numSegs = numSegments();
-      // TermsEnums survive missing-term lookups; allocate them before the
-      // temporary postings states that can be rewound below.
-      for (size_t i = 0; i < numSegs; i++) getTermsEnum(cachedFieldInfo, i);
-      auto savepoint = pool.getSavePoint();
-      int foundInSegCount = 0;
-      result.postingsStates = {
-          pool.make_arr<const TermsEnum::PostingsState*>(numSegs), numSegs};
-      for (int i = 0; i < numSegs; ++i) {
-        auto* termsEnum = cachedFieldInfo.termsEnums[i];
-        if (!termsEnum || !termsEnum->seek(term)) {
-          result.postingsStates[i] = nullptr;
-          continue;
-        }
-        foundInSegCount++;
-        auto* state = pool.make<TermsEnum::PostingsState>(termsEnum->postingsState());
-        result.postingsStates[i] = state;
-        result.termStats.docFreq += state->docFreq;
-        result.termStats.totalTermFreq += state->totalTermFreq;
-      }
-
-      if (foundInSegCount == 0) {
-        pool.rewind(savepoint);
-        cachedFieldInfo.termInfos.erase(iter);
-        return nullptr;
-      }
-
-      return &result;
+    // Whether the catalogs or membership overlays prove `term` absent from
+    // every segment. False without a membership overlay. Reads no segment data.
+    bool termAbsentEverywhere(CachedFieldInfo& field, std::string_view term) {
+      assertTermPlanning();
+      return termFacts.termAbsentEverywhere(field, term);
     }
 
-    bool lookupTermStats(CachedFieldInfo& cachedFieldInfo, std::string_view term, Similarity::TermStats& result) {
-      result = {};
-      bool found = false;
-      for (int i = 0; i < (int)numSegments(); ++i) {
-        auto* termsEnum = getTermsEnum(cachedFieldInfo, (size_t)i);
-        if (!termsEnum || !termsEnum->seek(term)) {
-          continue;
-        }
-        found = true;
-        result.docFreq += termsEnum->docFreq();
-        result.totalTermFreq += termsEnum->totalTermFreq();
-      }
-      return found;
+    // These binds may retain allocations for sibling weights. A caller must
+    // not rewind the request pool across a staged term, stats or norms bind.
+    CachedTermInfo* getCachedTerminfo(CachedFieldInfo& field, std::string_view term, uint8_t products) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, products);
+#endif
+      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, useReads);
+    }
+
+    CachedTermInfo* getDeferredTermInfo(const Query& owner, CachedFieldInfo& field,
+                                        std::string_view term, uint8_t products) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      auto* verified = verifyReadDeclarationsForTests ? checkRead(field.segInfos.name(), term, products) : nullptr;
+#endif
+      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, useReads, deferredOwner == &owner
+#ifndef NDEBUG
+                                         , verified
+#endif
+                                         );
+    }
+
+    CachedFieldInfo* commonGramFacts(const CachedFieldInfo& parent, bool residentOnly = false) {
+      assertTermPlanning();
+      return termFacts.commonGramFacts(parent, residentOnly);
+    }
+
+    SegmentSet commonGramSegments(const CachedFieldInfo& field, std::span<const int32_t> upper = {}) {
+      return SegmentSet::select(retainedReadMemory(), numSegments(), [&](size_t i) {
+        if (!(i % 256)) planning.termReadCheckpoint();
+        if (!consumerSegments.test(i) || (!upper.empty() && upper[i] == 0)) return false;
+        const auto* record = field.segInfos.at(i);
+        return record && record->commonGrams();
+      });
+    }
+
+    TermFactsCache::RetainedWords retainedReadMemory() { return {termFacts}; }
+    bool hasTermStats(std::string_view field, std::string_view term) const {
+      auto* facts = termFacts.findTerm(field, term);
+      return facts && !facts->unresolved;
+    }
+
+    CommonGramLookup prepareCommonGram(CachedFieldInfo& field,
+        std::string_view first, const CachedTermInfo& firstFacts,
+        std::string_view second, const CachedTermInfo& secondFacts, SegmentSet segments, bool residentOnly = false) {
+      assertTermPlanning();
+      auto pair = termFacts.lookupCommonGramPair(field, first, firstFacts, second, secondFacts, segments, residentOnly);
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests && pair.field && pair.field->staged())
+        checkRead(field.segInfos.name(), pair.key, TERM_STATS);
+#endif
+      return pair;
+    }
+
+    void readCommonGramStats(std::span<const StreamUse> products) {
+      assertTermPlanning();
+      termFacts.bindReadBatch(products);
+    }
+
+    void bindSelectedStreams(const Query& owner, std::span<StreamUse> products);
+
+    bool lookupTermStats(CachedFieldInfo& field, std::string_view term, Similarity::TermStats& result) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, TERM_STATS);
+#endif
+      return termFacts.lookupTermStats(field, term, result);
+    }
+
+    // The matches of an unscored term conjunction whose segment was read by group windows.
+    DocSet* windowedDocs(const Query& owner, size_t segment) const {
+      return termFacts.hasWindows() ? termFacts.windowedDocs(owner, segment) : nullptr;
     }
 
     bool lookupTermStats(std::string_view field, std::string_view term, Similarity::TermStats& result) {
-      CachedFieldInfo* cachedFieldInfo = getCachedFieldInfo(field);
-      if (cachedFieldInfo == nullptr) {
-        result = {};
-        return false;
-      }
-      return lookupTermStats(*cachedFieldInfo, term, result);
+      assertTermPlanning();
+      auto* cached = getCachedFieldInfo(field);
+      if (cached != nullptr) return lookupTermStats(*cached, term, result);
+      result = {};
+      return false;
     }
 
+    void bindFieldNorms(CachedFieldInfo& field) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), std::nullopt, FIELD_NORMS);
+#endif
+      termFacts.bindFieldNorms(field, consumerSegments);
+    }
+
+    bool hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                        TermsEnum& terms, int32_t deletes) {
+      return termFacts.hasLivePosting(segment, field, terms, deletes);
+    }
+
+    // A query that scans the field's dictionary holds it first, in one
+    // round across segments with the request's other declared reads.
+    void bindDictionaries(CachedFieldInfo& field) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), std::nullopt, TERM_DICTIONARY);
+#endif
+      termFacts.bindDictionaries(field, consumerSegments);
+    }
+
+    void bindDeferredFieldNorms(const Query& owner, CachedFieldInfo& field) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      auto* verified = verifyReadDeclarationsForTests ? checkRead(field.segInfos.name(), std::nullopt, FIELD_NORMS) : nullptr;
+#endif
+      if (field.staged()) bindStagedFieldNorms(owner, field
+#ifndef NDEBUG
+                                               , verified
+#endif
+                                               );
+    }
+
+  private:
+    Weight* buildDeferredWeight(Query& query, int32_t flags, float multiplier);
+    Weight* buildCachedChild(Query& query, int32_t flags, float multiplier, bool inheritsProof);
+    Weight* buildCachedForward(Query& query, int32_t flags, float multiplier);
+    Weight* buildCachedUse(Query& query, int32_t flags, float multiplier, SegmentMask* mask,
+                           const SegmentUse* inherited = nullptr, TermReadUse* bindingOwner = nullptr,
+                           size_t requiredTermFacts = 0);
+    void bindStagedFieldNorms(const Query& owner, CachedFieldInfo& field
+#ifndef NDEBUG
+                             , const VerifiedRead* verified
+#endif
+                             );
+    const VerifiedRead* checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0);
   };
 
   // A weight is created by a query for execution over a specific index
@@ -1589,6 +2147,10 @@ public:
     // Execution traits computed at construction. Default 0 is conservative:
     // no prepare pass and no constant-scoring fast path.
     int32_t traits = 0;
+#ifndef NDEBUG
+    const Query& owner;
+    void assertLogicalDomainConsumption() const;
+#endif
   public:
     enum class SparseFilteredTopKFamily {
       CONJUNCTION,
@@ -1596,8 +2158,13 @@ public:
     };
 
     Weight(Query::Context& context, const Query& query, int32_t inputFlags)
-      : context(context), inputFlags(inputFlags) {
+      : context(context), inputFlags(inputFlags)
 #ifndef NDEBUG
+      , owner(query)
+#endif
+    {
+#ifndef NDEBUG
+      assert(!context.planningContext().inLogicalPhase());
       context.assertLogicalValidation(query);
 #else
       unused(query);
@@ -1606,37 +2173,40 @@ public:
 
     /// Per-segment domains available during prepare(). An empty domain span
     /// means unrestricted aside from whatever the caller applies later.
+    /// Canonical predicate preparation may use RAW_MEMBERSHIP: its domains
+    /// contain only predicates from the query tree, and the destination owns
+    /// liveness. Domain-consuming queries require ordinary live eligibility.
     ///
+    /// The following live-domain contract applies to ORDINARY preparation.
     /// Domain contract: a segment's domain, when present, is LIVE-FILTERED -
     /// it is liveDocs intersected with any enclosing filter clauses, and is
     /// the complete eligibility predicate (consumers must not re-check
-    /// liveDocs).  A null domain means the segment has no deletes and no
-    /// enclosing filters; all docs in the segment are eligible.  RootOp
-    /// establishes this, and every domain-deriving path preserves it.
+    /// liveDocs). When the domain covers every live row, its canonical form
+    /// is null without deletes and the segment's live docset with deletes.
     ///
-    /// parallel is true when the request runs under a TBB task group; a
-    /// prepare() implementation may then spawn internal worker tasks, provided
-    /// they are joined before prepare() returns.  false means the request is
-    /// serial and prepare() must not spawn tasks.
+    /// fanout permits internal worker tasks, joined before prepare() returns.
+    /// A null scope requires synchronous execution on the calling thread.
     struct PrepareContext {
       IndexReader& reader;
       std::span<DocSet* const> domainPerSeg;
-      bool parallel;
+      FanoutScope* fanout;
       ExecutionWarnings* warnings;
+      SupplierExecutionMode executionMode;
+      // A result list's own query and filters: named kNN clauses keep what
+      // they select (KnnSelection). Children inherit it.
+      bool keepSelections = false;
 
       PrepareContext(IndexReader& reader, std::span<DocSet* const> domainPerSeg,
-                     bool parallel, ExecutionWarnings* warnings) noexcept
-        : reader(reader), domainPerSeg(domainPerSeg), parallel(parallel), warnings(warnings) {}
+                     FanoutScope* fanout, ExecutionWarnings* warnings,
+                     SupplierExecutionMode executionMode = SupplierExecutionMode::ORDINARY) noexcept
+        : reader(reader), domainPerSeg(domainPerSeg), fanout(fanout), warnings(warnings),
+          executionMode(executionMode) {}
     };
 
     /// Immutable result of prepare() for segment-scorer creation after
     /// whole-index work has completed.
     class PreparedWeight : public Query::SegmentSource {
     public:
-      /// Create a scorer from prepared state. Follows the same threading and
-      /// allocation rules as Weight::createScorer().
-      virtual Query::Scorer* createScorer(MemPool& target, IndexReader::Segment& segment) = 0;
-
       /// Advisory flag for callers that can optimize domain filtering. Return
       /// true only when every emitted doc is already within this
       /// PreparedWeight's PrepareContext construction domain; false is always
@@ -1660,6 +2230,11 @@ public:
     /// bit-space from createWeight() input flags: input flags say what the
     /// parent requested, traits say what is true of the built weight.
     static constexpr int32_t NEEDS_PREPARE = 1 << 0;        // needs a whole-index prepare() pass
+    // Selects matches inside the prepare domain, directly or through any
+    // descendant prepared in it (kNN top-k). Unlike ordinary predicates,
+    // exclusions applied after it can change that selection.
+    static constexpr int32_t CONSUMES_DOMAIN = 1 << 5;
+    static constexpr int32_t OBSERVED_FILTER_CACHE = 1 << 6;
     static constexpr int32_t IS_CONSTANT_SCORING = 1 << 1;  // every matching doc scores the same
     static constexpr int32_t PREFER_PULL_FOR_SPARSE_ARRAY_DOMAIN = 1 << 2;
     static constexpr int32_t MATCHES_ALL_DOCS = 1 << 3;     // matches every doc in the segment
@@ -1675,14 +2250,31 @@ public:
     /// True if this Weight needs prepare() before segment scorer creation.
     bool needsPrepare() const noexcept { return (traits & NEEDS_PREPARE) != 0; }
 
+    bool consumesDomain() const noexcept {
+      bool consumes = (traits & CONSUMES_DOMAIN) != 0;
+#ifndef NDEBUG
+      if (consumes) assertLogicalDomainConsumption();
+#endif
+      return consumes;
+    }
+
     /// True if every matching doc receives the same score. Leaf terms/phrases
     /// set this when built without NEED_SCORES; wrappers and compounds set it
     /// from their scoring semantics. Advisory: false is always safe.
+    bool observesFilterCache() const noexcept { return (traits & OBSERVED_FILTER_CACHE) != 0; }
     bool isConstantScoring() const noexcept { return (traits & IS_CONSTANT_SCORING) != 0; }
+
+    /// The exact per-match contribution, when known without execution.
+    virtual std::optional<float> constantContribution() const {
+      return needsScores() ? std::nullopt : std::optional<float>(0.0f);
+    }
 
     bool prefersPullForSparseArrayDomain() const noexcept {
       return (traits & PREFER_PULL_FOR_SPARSE_ARRAY_DOMAIN) != 0;
     }
+
+    // Metadata can rule out native exact ranking; a supplier must still certify it.
+    virtual bool mayRankScoresExactly(IndexReader::Segment& segment) { return true; }
 
     bool canComposeExactCountTopK() const noexcept {
       return (traits & CAN_COMPOSE_EXACT_COUNT_TOPK) != 0;
@@ -1704,16 +2296,37 @@ public:
     /// they release.
     virtual bool hasReleasableSegmentState() const noexcept { return false; }
 
+    /// True when further suppliers for a segment cost about a term lookup: no
+    /// dictionary expansion, set materialization or filter cache traffic is
+    /// repeated. Several threads may then each score a part of the segment
+    /// with a supplier of their own.
+    virtual bool reopensCheaply() const noexcept { return false; }
+
     /// True when the request permits scorer-level competitive pruning.
     bool allowsPruning() const noexcept { return (inputFlags & ALLOW_PRUNING) != 0; }
     bool needsScores() const noexcept { return (inputFlags & NEED_SCORES) != 0; }
+    /// Whether scored windows count the matches that they pass over, so that a count
+    /// or a domain costs no exhaustive ranking: see BulkScorer::attachTally().
+    virtual bool tallies() const noexcept { return false; }
+    /// Whether a floor saves little but the prices of matches, since most of them are read
+    /// whatever it is. Large segments may then be ranked at the same time. Not so where a
+    /// floor also skips ranges, as by the zones of a factor's column.
+    virtual bool floorSavesLittle() const noexcept { return tallies(); }
 
     /// Metadata-only: no supplier, index walks, locks or cardinality counts.
-    /// METADATA is exact; SUPPLIER resolves at supplier construction;
-    /// INDEX_WALK may decode crossing index leaves; ITERATE is a bound.
+    /// Levels name the work a count still needs; within a request a level only
+    /// gets cheaper. METADATA is exact from header totals or facts the request
+    /// already computed; SUPPLIER resolves at supplier construction;
+    /// INDEX_WALK walks index structure (crossing leaves, term dictionaries),
+    /// so probes stop before it; ITERATE is a bound.
     /// Resolvable non-metadata shortcuts name the leaf that resolves them.
     /// Execution may resolve more than this metadata proves.
-    virtual CountShortcut countShortcut(IndexReader::Segment& segment,
+    CountShortcut countShortcut(IndexReader::Segment& segment, DocSet* domain) {
+      if (provenEmpty(segment)) return {0, CountHow::METADATA};
+      return countShortcutImpl(segment, domain);
+    }
+
+    virtual CountShortcut countShortcutImpl(IndexReader::Segment& segment,
                                          DocSet* domain) {
       return countBound(segment, domain, segment.maxDoc());
     }
@@ -1726,9 +2339,13 @@ public:
 
     /// A-priori cost of the folded filter clause for a scored query that may
     /// profitably abandon top-k pruning, or -1 when this weight's shape is not
-    /// eligible. Implementations must inspect suppliers only: this planner hook
-    /// runs before request execution and must not populate filter caches.
-    virtual int64_t sparseFilteredTopKCost(
+    /// eligible. Supplier construction can materialize filters, so this probe
+    /// must honor membership just like scorerSupplier and countShortcut.
+    int64_t sparseFilteredTopKCost(MemPool& target, IndexReader::Segment& segment) {
+      return provenEmpty(segment) ? 0 : sparseFilteredTopKCostImpl(target, segment);
+    }
+
+    virtual int64_t sparseFilteredTopKCostImpl(
         MemPool& target, IndexReader::Segment& segment) {
       unused(target, segment);
       return -1;
@@ -1750,19 +2367,26 @@ public:
     /// The returned PreparedWeight may later be asked to create per-segment
     /// scorers from segment tasks, so createScorer() should treat its stored
     /// prepared state as read-only.
-    virtual std::unique_ptr<PreparedWeight> prepare(PrepareContext& ctx) {
+    std::unique_ptr<PreparedWeight> prepare(PrepareContext& ctx) {
+      auto prepared = prepareImpl(ctx);
+      if (prepared) {
+        prepared->membership = membership;
+#ifndef NDEBUG
+        prepared->intrinsicMembership = intrinsicMembership;
+#endif
+      }
+      return prepared;
+    }
+
+    virtual std::unique_ptr<PreparedWeight> prepareImpl(PrepareContext& ctx) {
       unused(ctx);
       return nullptr;
     }
 
-    /// Create a scorer for a specific segment in the specific MemPool. Can
-    /// return null if no docs match. This may run concurrently on worker tasks:
-    /// allocate scorer state from target, and do not allocate from context.pool
-    /// or populate/mutate Query::Context caches.
-    virtual Query::Scorer* createScorer(MemPool& target, IndexReader::Segment& segment) = 0;
-
     // NOTE: no virtual destructor, so subclasses should be made trivially destructible
   };
+
+  static inline bool disableCandidateLeapfrogForTests = false;
 
   // NOTE: no virtual destructor, so subclasses of Scorer should be made trivially destructible
   class Scorer {
@@ -1845,6 +2469,20 @@ public:
     virtual std::optional<float> constantContribution() const {
       return std::nullopt;
     }
+    /// The first candidate at or after index that a scorer on doc current can
+    /// still match.
+    static int32_t leapfrogCandidate(
+        const int32_t* docs, int32_t size, int32_t index, int32_t current) {
+      if (disableCandidateLeapfrogForTests || current <= docs[index]) {
+        return index;
+      }
+      if (current == PostingsReader::END) {
+        return size;
+      }
+      const int32_t* found = screaming::gallopLowerBound(
+          docs + index, docs + size, current);
+      return (int32_t) (found - docs);
+    }
     /// Sweep this single-phase scorer over a sorted candidate buffer.
     ///
     /// For every candidate doc that this scorer matches, add score() into the
@@ -1861,31 +2499,28 @@ public:
                                       int32_t size, bool required) {
       assert(size >= 0);
       int32_t write = 0;
+      int32_t current = docId();
       for (int32_t i = 0; i < size; i++) {
+        i = leapfrogCandidate(docs, size, i, current);
+        if (i == size) break;
         int32_t target = docs[i];
-        if (docId() < target) {
-          advance(target);
+        if (current < target) current = advance(target);
+        if (current != target) continue;
+        scores[i] += score();
+        if (required && write != i) {
+          docs[write] = target;
+          scores[write] = scores[i];
         }
-        bool matched = docId() == target;
-        if (matched) {
-          scores[i] += score();
-        }
-        if (!required) {
-          continue;
-        }
-        if (matched) {
-          if (write != i) {
-            docs[write] = docs[i];
-            scores[write] = scores[i];
-          }
-          write++;
-        }
+        write++;
       }
       return required ? write : size;
     }
-    /// Fill docs/scores from the current positioned doc while docid < upTo.
-    /// The scorer is advanced after each emitted doc, so repeated calls continue
-    /// at the first unfilled doc.
+    /// Fill up to count unvisited matches below upTo, including a current
+    /// posting that has not already been consumed by a fill. The next fill
+    /// continues at the first unvisited posting. docId() may hold the last
+    /// consumed posting or an unvisited lookahead, so callers own their resume
+    /// bound (e.g. last emitted doc + 1 for a full window). next() still moves
+    /// strictly past docId(); use another fill to continue either cursor form.
     virtual int32_t fillScoreBlock(int32_t* docs, float* scores, int32_t count, int32_t upTo) {
       assert(count >= 0);
       int32_t filled = 0;
@@ -1901,6 +2536,36 @@ public:
       }
       return filled;
     }
+    /// fillScoreBlock emitting only the docs the probe accepts, up to count of
+    /// them, with the same consumption and resume contract. This default
+    /// scores every match, then compacts; override it where a match can be
+    /// tested before it is scored.
+    virtual int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count,
+                                           int32_t upTo, DocSetProbe& accepted) {
+      int32_t filled = 0;
+      int32_t n;
+      while (filled < count
+             && (n = fillScoreBlock(docs + filled, scores + filled, count - filled, upTo)) > 0) {
+        int32_t write = filled;
+        for (int32_t i = filled; i < filled + n; i++) {
+          if (accepted.get(docs[i])) {
+            docs[write] = docs[i];
+            scores[write] = scores[i];
+            write++;
+          }
+        }
+        filled = write;
+      }
+      return filled;
+    }
+    /// OR this scorer's matches in [windowStart, windowEnd) into windowBits,
+    /// bit i for doc windowStart + i; no bit at or past windowEnd - windowStart
+    /// is set. Windows arrive forward only but need not be contiguous: a
+    /// consumer may skip windows, and the next fill resumes at its own start.
+    /// A first window may begin before docId(); docs before it are decided,
+    /// and their bits may be missing.
+    /// Afterwards docId() is not past the next match at or behind windowEnd,
+    /// and never further back than before.
     virtual void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
                                 int32_t windowEnd) {
       skipCount(SkipStats::countBulkFillCalls);
@@ -1913,8 +2578,19 @@ public:
         target = doc + 1;
       }
     }
+    /// A floor on this scorer's own output score. It may be ignored; honoring
+    /// it must preserve competitive documents. Profitability belongs to plans.
+    /// A match whose score is below it can have any lower one instead, but not a
+    /// higher one: a lower limit, such as min_score, still has to leave it out.
+    /// It has to be finite, because parents go on to compute with it.
     virtual void setMinCompetitiveScore(float minScore) {
       unused(minScore);
+    }
+    /// Floors of single documents, in units of this scorer's own output score,
+    /// before anything is read. As with the floor above, it may leave out the
+    /// matches below them, or ignore them.
+    virtual void attachScoreFloors(ScoreFloorProvider* provider) {
+      unused(provider);
     }
     virtual float getMaxScore(int32_t upTo) {
       unused(upTo);
@@ -1949,6 +2625,8 @@ public:
     // Keep only matching candidates in a window-relative mask. Membership
     // verification is bounded to the set bits; gaps must not be scanned.
     // Set bits must name valid, monotonically visited docids (padding zero).
+    // Candidates before docId() are decided. The last candidate may be asked
+    // about again, and docs behind it are still open, also inside the mask.
     // Like advanceWindow, this can leave an unconfirmed approximation cursor;
     // continue through bounded membership, not docId()/score() or next().
     virtual void intersectCandidateBits(std::span<uint64_t> words, int32_t min) {
@@ -1998,15 +2676,29 @@ public:
     // or a resume point >= max. Verification must not inspect docs outside
     // that span. Navigation may leave an unverified approximation at/after
     // max, so consumers must call this again even when docId() >= min.
+    // Consumers also ask from before the last answer: a union goes on behind
+    // its own doc, whatever its members returned. Docs before the last answer
+    // are decided. The answer is then that doc again or a later one, never an
+    // earlier one: an exclusion around the scorer has moved past those.
+    // They also ask again about a doc: for a candidate, then to confirm it,
+    // and once more after a partner caught up. So a scorer verifies a doc at
+    // most once, and asking again about the last doc it decided costs nothing;
+    // otherwise the repeats multiply with every level of nesting. The default
+    // below calls matches() again, so one that does more than read the doc's
+    // values has to remember its answer.
     // This protocol composes with fillWindowBits. After prepareMembership it
     // can drain an exhaustive scored prefix; scoring resumes only after reset. A
     // composite retains ownership of externally driven aliases while draining.
-    // Verification-bearing scorers and composites override
-    // this single-phase default; ordinary next()/advance() remain unchanged.
+    // The default walks the private approximation and verifies only inside the
+    // span, which for a single-phase scorer is exact advance(). Composites
+    // with their own verification order override it; ordinary next()/advance()
+    // remain unchanged.
     virtual int32_t advanceWindow(int32_t min, int32_t max) {
       if (min >= max) return max;
-      int32_t doc = docId();
-      return doc < min ? advance(min) : doc;
+      int32_t doc = approximationDocId();
+      if (doc < min) doc = approximationAdvance(min);
+      while (doc < max && !matches()) doc = approximationNext();
+      return doc;
     }
 
     // Bounded private approximation for membership conjunctions. An exact
@@ -2015,6 +2707,14 @@ public:
     // via advanceWindow(doc, doc + 1), not competitive matches() state.
     virtual int32_t advanceApproximationWindow(int32_t min, int32_t max) {
       return advanceWindow(min, max);
+    }
+
+    // Apply a required clause with an inclusive floor for its own score
+    // at each candidate. Scorers without early pricing bounds may ignore
+    // the floors. The caller still checks its combined score.
+    virtual int32_t applyToCandidatesWithFloors(int32_t* docs, float* scores,
+                                               std::span<const float> floors) {
+      return applyToCandidates(docs, scores, (int32_t)floors.size(), true);
     }
 
     // NOTE: no virtual destructor, so subclasses should be made trivially destructible
@@ -2090,6 +2790,9 @@ public:
   /// most once and before the segment pool is rewound.
   // NOTE: no virtual destructor; plans are pool-owned and never deleted
   // through this type.
+  // A parent can offer floors for this scorer at construction. The factory
+  // may inspect the unwrapped scorer's bounds and decline the offer.
+  using ScoreFloorFactory = std::function_ref<ScoreFloorProvider*(Scorer&)>;
   class ScorerPlan {
     PlanContext planContext;
     ScorerShape recordedShape;
@@ -2112,6 +2815,9 @@ public:
     }
 
     virtual Scorer* buildScorer(MemPool& targetPool) = 0;
+    virtual Scorer* buildScorer(MemPool& targetPool, ScoreFloorFactory*) {
+      return buildScorer(targetPool);
+    }
     virtual Scorer* buildIndependentScorer(MemPool& targetPool) {
       unused(targetPool);
       return nullptr;
@@ -2146,6 +2852,10 @@ public:
     // graph alive while consulting the plan, including after consumption.
     [[gnu::cold]] virtual bool supportsReset() const noexcept { return false; }
 
+    // Exact membership retained by the resolved plan, possibly only after
+    // build(). A consumer may borrow it for independent candidate probes.
+    virtual DocSet* exactDocSet() const { return nullptr; }
+
     // An optional independent resource. Only consumers that schedule from
     // proofs build it; constructing a scorer does not change its protocols.
     virtual MembershipProof* buildMembershipProof(MemPool& targetPool) {
@@ -2156,6 +2866,11 @@ public:
     Scorer* build(MemPool& targetPool) {
       consume();
       return buildScorer(targetPool);
+    }
+
+    Scorer* build(MemPool& targetPool, ScoreFloorFactory factory) {
+      consume();
+      return buildScorer(targetPool, &factory);
     }
 
     Scorer* buildIndependent(MemPool& targetPool) {
@@ -2214,11 +2929,71 @@ public:
   };
 };
 
+// The floor a clause must reach for a doc to make `theta` when the rest of
+// the doc's score is at most `othersMax`, out of `clauses` summed scores; -inf
+// when no floor is proven. A float sum of n terms can exceed the exact sum by
+// about n float ulps of the total, so theta is lowered by that much, as the
+// compound scorers' scoreBoundFactor does, and by a margin on top. A positive
+// floor implies othersMax < theta, so a doc missing the clause cannot compete
+// and dropping the clause's low-scoring matches only drops docs below theta.
+inline float clauseFloor(float theta, double othersMax, size_t clauses) {
+  if (!(theta > 0.0f) || !std::isfinite(othersMax) || !std::isfinite(theta)) {
+    return -std::numeric_limits<float>::infinity();
+  }
+  othersMax = std::max(0.0, othersMax);
+  double factor = 1.0 + (double)(clauses + 1) * 0x1p-24;
+  double floor = (double)theta / factor - othersMax
+      - ((double)std::abs(theta) + std::abs(othersMax)) * 1e-6;
+  return floor > 0.0 ? (float)floor : -std::numeric_limits<float>::infinity();
+}
+
+// A setup-time choice of a clause and the fixed bound on all other scores.
+struct ClauseFloorTarget {
+  Query::Scorer* scorer;
+  double othersMax;
+};
+
+inline std::span<ClauseFloorTarget> makeClauseFloorTargets(
+    MemPool& pool, std::span<Query::Scorer* const> clauses,
+    std::span<const float> clauseMax, std::span<const uint8_t> floorPays,
+    double extraMax = 0.0) {
+  if (floorPays.empty()) return {};
+  assert(clauses.size() == clauseMax.size());
+  assert(clauses.size() == floorPays.size());
+  size_t count = std::count_if(floorPays.begin(), floorPays.end(),
+                               [](uint8_t pays) { return pays != 0; });
+  if (count == 0) return {};
+  auto targets = pool.make_span<ClauseFloorTarget>(count);
+  size_t at = 0;
+  for (size_t i = 0; i < clauses.size(); i++) {
+    if (!floorPays[i]) continue;
+    // Clamp the extra contribution before summing to avoid cancellation.
+    double others = extraMax < 0.0 ? 0.0 : extraMax;
+    for (size_t j = 0; j < clauseMax.size(); j++) {
+      if (j != i) others += (double)clauseMax[j];
+    }
+    if (std::isfinite(others)) targets[at++] = {clauses[i], others};
+  }
+  return targets.first(at);
+}
+
+inline void forwardClauseFloors(std::span<const ClauseFloorTarget> targets,
+                                float theta, size_t clauses) {
+  for (const auto& target : targets) {
+    float floor = clauseFloor(theta, target.othersMax, clauses);
+    if (floor > 0.0f) target.scorer->setMinCompetitiveScore(floor);
+  }
+}
+
 const Query* peelBoost(const Query* query, float& boost);
 Query* peelBoost(Query* query, float& boost);
 bool sameScoringClause(const Query* a, const Query* b);
 uint64_t scoringClauseHash(const Query* query);
 Query::ScoreProfile scoreProfile(const Query& query);
+size_t scoresAdded(const Query& query);
+bool scoresUniformly(Query& query);
+enum class DomainConsumer { ANY, POSITIVE_KNN };
+bool logicalConsumesDomain(const Query& query, DomainConsumer match = DomainConsumer::ANY);
 bool canOmitWeightForCacheFirstMembership(const Query& query);
 bool exactDomainIdentity(const Query& query);
 bool directCountAvailable(const Query& query, IndexReader& reader);
@@ -2226,10 +3001,15 @@ Query::VerificationWork membershipVerificationWork(const Query& query);
 
 inline void Query::validateLogical(
     PlanningContext& context, float multiplier) const {
+  quiet |= context.quiet;
+  PlanningContext::QuietScope scope(context, quiet);
+  uint64_t before = context.preparationVisits;
   validateLogicalImpl(context, multiplier);
 #ifndef NDEBUG
   context.recordLogicalValidation(*this);
 #endif
+  preparation = context.preparationVisits == before
+      ? Preparation::UNNEEDED : Preparation::REQUIRED;
 }
 
 // Reusable word intersection of scorer memberships over one L1-sized window.
@@ -2276,6 +3056,9 @@ private:
     assert(start >= 0);
     assert(end >= start);
     assert(end - start <= kWindowSize);
+    // Local, as the stores of the loops could change the members.
+    std::span<uint64_t> current = currentBits;
+    std::span<uint64_t> scratch = scratchBits;
 
     auto fill = [&](Query::Scorer* scorer, std::span<uint64_t> words) {
       if constexpr (!scored) {
@@ -2284,18 +3067,28 @@ private:
         scorer->fillScoredWindowBits(words, start, end);
       }
     };
-    std::fill(currentBits.begin(), currentBits.end(), 0);
-    fill(scorers[0], currentBits);
+    std::fill(current.begin(), current.end(), 0);
+    fill(scorers[0], current);
     for (size_t i = 1; i < scorers.size(); i++) {
-      std::fill(scratchBits.begin(), scratchBits.end(), 0);
-      fill(scorers[i], scratchBits);
-      for (size_t word = 0; word < currentBits.size(); word++) {
-        currentBits[word] &= scratchBits[word];
+      // A membership intersection stops at its first empty result; the
+      // skipped filters resume at a later window, and only the window's
+      // words hold bits (fillWindowBits). OR them without branching, so
+      // where the first set word lands steers no branch.
+      if constexpr (!scored) {
+        uint64_t live = 0;
+        size_t words = (size_t) (end - start + 63) >> 6;
+        for (size_t word = 0; word < words; word++) live |= current[word];
+        if (live == 0) return 0;
+      }
+      std::fill(scratch.begin(), scratch.end(), 0);
+      fill(scorers[i], scratch);
+      for (size_t word = 0; word < current.size(); word++) {
+        current[word] &= scratch[word];
       }
     }
 
     int32_t card = 0;
-    for (uint64_t bits : currentBits) {
+    for (uint64_t bits : current) {
       card += (int32_t) std::popcount(bits);
     }
     return card;
@@ -2304,12 +3097,6 @@ private:
 public:
   std::span<const uint64_t> bits() const {
     return currentBits;
-  }
-
-  bool accepts(int32_t index) const {
-    assert(index >= 0 && index < kWindowSize);
-    return (currentBits[(size_t) (index >> 6)]
-            & (1ULL << (index & 63))) != 0;
   }
 
   void intersect(std::span<uint64_t> bits) const {
@@ -2328,6 +3115,10 @@ class WindowFilter {
   std::span<Query::Scorer*> scorers;
   std::span<DocsFreqEnum*> probeEnums;
   WindowBitIntersection bitIntersection;
+  DocSet* exact = nullptr;
+  DomainWindow exactWindow;
+  std::span<uint64_t> exactScratch;
+  DomainWindow::Mask accepted;  // of the prepared window, or a whole probed set
   int32_t windowStart = 0;
   int32_t windowEnd = 0;
   bool probeMode;
@@ -2344,7 +3135,24 @@ public:
   [[gnu::cold]] void reset() {
     for (Query::Scorer* scorer : scorers) scorer->reset();
     windowStart = windowEnd = 0;
+    exactWindow = {};
+    if (!probeMode) accepted = {};
   }
+
+  // A finished set. Only a bitmap can be probed.
+  WindowFilter(MemPool& pool, DocSet& exact, bool probeMode = false)
+      : exact(&exact),
+        exactScratch(asArray(&exact) == nullptr ? std::span<uint64_t>{}
+                     : pool.make_span<uint64_t>(kWindowSize / 64)),
+        probeMode(probeMode), filterCost(exact.card()) {
+    assert(!probeMode || exact.type == DocSet::BITSET);
+    if (probeMode) {
+      const auto& bits = ((const BitDocSet&) exact).bits();
+      accepted = {{bits.words, FixedBitSet::sizeInWords(bits.size())}, 0};
+    }
+  }
+
+  DocSet* exactDocSet() const { return exact; }
 
   WindowFilter(MemPool& pool, std::span<Query::Scorer*> scorers,
                bool probeMode = false, int64_t filterCost = 0)
@@ -2362,25 +3170,54 @@ public:
     return probeMode;
   }
 
+  bool requiresBoundedWindow() const {
+    return !probeMode && (exact == nullptr || exact->type == DocSet::ARRAY);
+  }
+
   int64_t cost() const {
     return filterCost;
   }
 
-  int32_t prepare(int32_t start, int32_t end) {
+  // False if the window has no accepted doc.
+  bool prepare(int32_t start, int32_t end) {
     assert(start >= 0);
     assert(end >= start);
-    assert(end - start <= kWindowSize);
+    assert(!requiresBoundedWindow() || end - start <= kWindowSize);
     windowStart = start;
     windowEnd = end;
 
-    return probeMode ? (int32_t)(end > start)
-                     : bitIntersection.prepare(scorers, start, end);
+    if (probeMode) return end > start;
+    if (exact != nullptr) {
+      auto mask = exactWindow.prepareMask(exact, exactScratch, start, end);
+      if (!mask) {
+        windowEnd = start;  // nothing to ask about
+        return false;
+      }
+      accepted = *mask;
+      return true;
+    }
+    int32_t card = bitIntersection.prepare(scorers, start, end);
+    accepted = {bitIntersection.bits(), start};
+    return card != 0;
+  }
+
+  // The first member of a finished set in [min, max), or max. Its cursor stands
+  // there already after a window without members. Other filters answer min.
+  int32_t nextMember(int32_t min, int32_t max) {
+    return exact == nullptr ? min : exactWindow.nextMember(*exact, min, max);
+  }
+
+  // A borrowed bitmap has words even in probe mode. Other filters expose
+  // words only after a successful fill.
+  DomainWindow::Mask mask() const {
+    assert(exact != nullptr || !probeMode);
+    return accepted;
   }
 
   bool accepts(int32_t doc) const {
     assert(!probeMode);
     assert(doc >= windowStart && doc < windowEnd);
-    return bitIntersection.accepts(doc - windowStart);
+    return accepted.get(doc);
   }
 
   // Candidates must arrive in ascending order. Each filter scorer advances
@@ -2389,6 +3226,7 @@ public:
   // postings enum for the docs-only fast path; other scorers verify only
   // the candidate, through the same bounded protocol as window fill.
   bool acceptsProbe(int32_t doc) {
+    if (exact != nullptr) return accepted.get(doc);
     assert(probeEnums.size() == scorers.size());
     for (size_t i = 0; i < scorers.size(); i++) {
       DocsFreqEnum* docsEnum = probeEnums[i];
@@ -2411,7 +3249,13 @@ public:
   void intersect(std::span<uint64_t> bits, int32_t base) {
     if (!probeMode) {
       assert(base == windowStart);
-      bitIntersection.intersect(bits);
+      if (exact == nullptr) bitIntersection.intersect(bits);
+      else accepted.intersect(bits, base, windowEnd);
+      return;
+    }
+    if (exact != nullptr) {
+      int32_t maxDoc = ((const BitDocSet*) exact)->bits().size();
+      accepted.intersect(bits, base, base + std::min((int32_t) bits.size() * 64, maxDoc - base));
       return;
     }
     for (size_t i = 0; i < scorers.size(); i++) {

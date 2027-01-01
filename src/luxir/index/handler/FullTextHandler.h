@@ -3,11 +3,17 @@
 
 #pragma once
 
+#include <limits>
+
 #include "luxir/util/ApiError.h"
 
+#include "luxir/analysis/PositionCheckpoints.h"
+#include "luxir/analysis/TextTokenWalk.h"
+#include "luxir/index/CommonGramsBuilder.h"
 #include "luxir/index/DocStream.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/NormsWriter.h"
+#include "luxir/index/handler/NumberColumnFlush.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/search/Similarity.h"
 
@@ -15,20 +21,37 @@
 using namespace luxir;
 namespace luxir::handler {
 
-// Indexes text field with frequencies and positions.
-class FullTextHandler : public Inverter::IndexHandler {
+struct NoTextValueEndStreams {
+  explicit NoTextValueEndStreams(MemPool&) {}
+};
+
+// Indexes a text field. TermPostings is DocFreqPosStream when the field
+// records positions and DocFreqPositionStream otherwise, so positionless fields never
+// buffer positions.
+template <class TermPostings, bool RecordEnds = false>
+class FullTextHandlerT : public Inverter::IndexHandler {
   friend Inverter;
 
-  TermValHash<DocFreqPosStream> termsHash; // the set of terms contained in this field
+  TermValHash<TermPostings> termsHash; // the set of terms contained in this field
   std::unique_ptr<TokenChain> tokenChain;
   Stream normBytes;
-  DocStream normDocsWithField;
-  int32_t numDocsWithField = 0;
+  DocStream docs;
+  int32_t docsWithField = 0;
+  // Position checkpoints of the current document, when the field's value is
+  // stored (see PositionCheckpoints.h).
+  int32_t checkpointDoc = -1;
+  CheckpointRecorder checkpoints;
+  std::string checkpointBytes;
+  std::string checkpointName;
+  bool hasNorms;
+  [[no_unique_address]] std::conditional_t<RecordEnds, NumberColumnRows, NoTextValueEndStreams> valueEnds;
 public:
-  FullTextHandler(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType)
-    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType),
+  FullTextHandlerT(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
+    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType, space),
       termsHash(inverter.pool, 4),
-      normDocsWithField(inverter.pool) {
+      docs(inverter.pool),
+      hasNorms(fieldType->hasNorms()),
+      valueEnds(inverter.pool) {
 
     // Future optimization: cache the analyzer for the type if it isn't field-specific
     // This can help with memory consumption when the same analyzer can be used for many fields.
@@ -38,12 +61,17 @@ public:
     tokenChain = textFieldType->createAnalyzer(fieldName);
   }
 
-  ~FullTextHandler() override = default;
+  ~FullTextHandlerT() override = default;
 
-  // Positions jump by this between values of a multi-valued text field. The
-  // gap discourages ordinary phrase matches but does not isolate values:
-  // slop >= 100 can cross the boundary (adjacent raw positions differ by 101).
-  static constexpr int POSITION_INCREMENT_GAP = 100;
+  void recordCheckpoints() override {
+    if (std::is_same_v<TermPostings, DocFreqPosStream> && tokenChain->tokenLocal &&
+        static_cast<const TextFieldType&>(*fieldType).offsets)
+      checkpointName = PositionCheckpoints::storedName(std::string_view(fieldName));
+  }
+
+  void storeCheckpoints(Inverter& inverter, StoredFieldsWriter& writer) override {
+    if (checkpointDoc == inverter.getDoc()) writer.addValue(checkpointDoc, checkpointName, checkpointBytes);
+  }
 
   void index(Inverter& inverter, const IndexVal& val) override {
     // expected kinds first, coercions last
@@ -97,66 +125,127 @@ public:
       throw DocumentError(fmt::format("Field '{}' is single-valued but received multiple values",
                                            std::string_view(fieldName)));
     }
+    checkpointDoc = -1;
     if (vals.empty()) return;
 
-    TokenChain& tc = *tokenChain;
-    Token& tok = tc.getToken();
-    TokenStream& tail = *tc.tail;
-    int docid = inverter.getDoc();
-
-    int numTokens = 0;
-    int pos = -1;
-    bool first = true;
-    PackedTerm::TermBuffer scratch;
-    for (std::string_view val : vals) {
-      if (!first) {
-        pos += POSITION_INCREMENT_GAP;
+    if constexpr (RecordEnds) {
+      if (vals.size() > 1) {
+        indexMultiValueRow(inverter, vals);
+        return;
       }
-      first = false;
-      tc.setValue(val);
-      tc.reset();
-      for (;;) {
-        bool hasNext = tail.incrementToken();
-        if (!hasNext) break;
-        // The token bytes are transient (the chain may reuse the buffer on the
-        // next pull); try_emplace copies them into the MemPool below.
-        auto term = PackedTerm::fitTerm(fieldType->longTerms, tok.text, scratch);
-        if (!term) {
-          // Rollback marks the doc deleted but retains earlier postings. They
-          // still need a norm at flush, and their table memory must be charged.
-          finishValues(inverter, numTokens);
-          throw DocumentError(fmt::format("Field '{}': text token is {} bytes after analysis; maximum is {}",
-                                          std::string_view(fieldName), tok.text.size(), PackedTerm::MAX_LEN));
-        }
-        ++numTokens;
-        pos += tok.positionIncrement;
-        auto [entry, inserted] = termsHash.try_emplace(*term, termsHash.getMemPool(), docid, pos);
-        if (!inserted) {
-          entry->val().addDoc(termsHash.getMemPool(), docid, pos);
-        }
-      }
-      pos += tc.end();
+      int64_t end;
+      indexRow(inverter, vals, &end);
+    } else {
+      indexRow(inverter, vals, nullptr);
     }
+  }
 
+private:
+  void indexMultiValueRow(Inverter& inverter, std::span<const std::string_view> vals) LUXIR_NOINLINE {
+    boost::container::small_vector<int64_t, 10> ends;
+    ends.resize(vals.size(), boost::container::default_init);
+    int64_t bytes = ends.capacity() > ends.internal_capacity() ? (int64_t)ends.capacity() * sizeof(int64_t) : 0;
+    inverter.addExtraRam(bytes);
+    auto refund = scope_guard([&] { inverter.addExtraRam(-bytes); });
+    indexRow(inverter, vals, ends.data());
+  }
+
+  void indexRow(Inverter& inverter, std::span<const std::string_view> vals, int64_t* ends) {
+    int docid = inverter.getDoc();
+    int numTokens = 0;
+    int64_t* nextEnd = ends;
+    TextTokenWalk walk(!checkpointName.empty() && checkpoints.start(vals) ? &checkpoints : nullptr);
+    try {
+      for (std::string_view value : vals) {
+        auto span = walk.value<RecordEnds>(*tokenChain, value, fieldType->longTerms, std::string_view(fieldName),
+                   [&](std::string_view term, int32_t pos) {
+          ++numTokens;
+          auto [entry, inserted] = termsHash.try_emplace(term, termsHash.getMemPool(), docid, pos);
+          if (!inserted) entry->val().addDoc(termsHash.getMemPool(), docid, pos);
+        });
+        if constexpr (RecordEnds) *nextEnd++ = span.end;
+      }
+      if (walk.recordedCheckpoints()) {
+        checkpoints.encode(checkpointBytes);
+        checkpointDoc = docid;
+      }
+    } catch (const FileIOException&) {
+      throw;
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (...) {
+      // Document recovery leaves partial postings on a deleted row. Keep the
+      // presence, norm and column intervals consistent even for plugin errors.
+      if constexpr (RecordEnds) {
+        if (nextEnd == ends) *nextEnd++ = 0;
+      }
+      if constexpr (RecordEnds) finishValues(inverter, numTokens, std::span<const int64_t>(ends, nextEnd));
+      else finishValues(inverter, numTokens);
+      throw;
+    }
+    if constexpr (RecordEnds) finishValues(inverter, numTokens, std::span<const int64_t>(ends, nextEnd));
+    else finishValues(inverter, numTokens);
+  }
+
+public:
+  // Pre-analyzed tokens (a plugin field type's output): one value, at the
+  // positions given, which the caller keeps non-decreasing.
+  void indexTokens(Inverter& inverter, std::span<const std::string_view> terms,
+                   std::span<const int32_t> positions) override {
+    if constexpr (RecordEnds) throw std::logic_error("value ends require ordinary text analysis");
+    assert(terms.size() == positions.size());
+    if (terms.empty()) return;
+    int docid = inverter.getDoc();
+    int numTokens = 0;
+    PackedTerm::TermBuffer scratch;
+    for (size_t i = 0; i < terms.size(); i++) {
+      auto term = PackedTerm::fitTerm(fieldType->longTerms, terms[i], scratch);
+      if (!term) {
+        finishValues(inverter, numTokens);
+        throw DocumentError(fmt::format("Field '{}': token is {} bytes; maximum is {}",
+                                        std::string_view(fieldName), terms[i].size(), PackedTerm::MAX_LEN));
+      }
+      ++numTokens;
+      auto [entry, inserted] = termsHash.try_emplace(*term, termsHash.getMemPool(), docid, positions[i]);
+      if (!inserted) entry->val().addDoc(termsHash.getMemPool(), docid, positions[i]);
+    }
     finishValues(inverter, numTokens);
   }
 
 private:
-  void finishValues(Inverter& inverter, int numTokens) {
-    // We index the length even if all tokens were removed somehow, because we still want
-    // to record that there was a doc for this field.
+  void finishValues(Inverter& inverter, int numTokens, std::span<const int64_t> ends = {}) {
+    if constexpr (RecordEnds) {
+      try {
+        valueEnds.append(inverter.pool, ends, fieldType->multiValued());
+        finishTextRow(inverter, numTokens);
+      } catch (...) {
+        // The append can now only fail inside the engine, possibly after
+        // changing a stream. Recovery must discard this inverter.
+        inverter.fail(std::current_exception());
+        throw;
+      }
+    } else {
+      finishTextRow(inverter, numTokens);
+    }
+  }
+
+  void finishTextRow(Inverter& inverter, int numTokens) {
+    // We record the doc even if all tokens were removed somehow, because we still want
+    // to record that there was a doc for this field.  Fields without norms keep only that.
     // Store the SmallFloat-encoded norm byte, not the raw token count: the scorers index
     // invNorm[(uint8_t)encodedNorm], so the column must already hold the encoded byte
     // (identity for lengths 0..40, quantized above). Storing raw numTokens silently
     // mis-scores docs over 40 tokens and wraps mod 256 above 255.
-    uint8_t encodedNorm = SmallFloat::intToByte4(numTokens);
-    normBytes.writeByte(inverter.pool, encodedNorm);
-    normDocsWithField.addDoc(inverter.pool, inverter.getDoc());
-    numDocsWithField++;
+    if (hasNorms) {
+      normBytes.writeByte(inverter.pool, SmallFloat::intToByte4(numTokens));
+    }
+    docs.addDoc(inverter.pool, inverter.getDoc());
+    docsWithField++;
 
     // termsHash values (posting streams) live in inverter.pool; only its heap table
     // is outside-pool. Account the table growth (usually a no-op: it rehashes rarely).
-    accountExtraRam(inverter, termsHash.memSize());
+    accountExtraRam(inverter, termsHash.memSize() + checkpointBytes.capacity()
+                    + checkpoints.ramBytes());
   }
 
 public:
@@ -166,39 +255,72 @@ public:
 
   void flushPositions(Inverter& inverter) {
     auto sz = termsHash.size();
-    if (numDocsWithField == 0) return;
+    if (docsWithField == 0) return;
 
     // Sorting terms per field could run in parallel across fields.
     auto terms = sortForFlush(inverter, termsHash);
 
-    PostingsWriter::IndexFieldInfo& fieldInfo = inverter.getPostingsWriter().addField(fieldName);
-    fieldInfo.type = fieldType->type();
-    fieldInfo.flags = fieldType->segmentFlags();
-    fieldInfo.typeFlags = fieldType->segmentTypeFlags();
+    PostingsWriter::IndexFieldInfo& fieldInfo = inverter.getPostingsWriter().addField(space, fieldName);
+    fieldInfo.header.type = fieldType->type();
+    fieldInfo.header.flags = fieldType->segmentFlags();
+    fieldInfo.header.typeParameters = fieldType->segmentTypeParameters();
+    fieldInfo.header.analysisFingerprint = static_cast<const TextFieldType&>(*fieldType).analysisFingerprint();
 
     auto preparedNorms = NormsWriter::prepare(inverter.pool, inverter.getPostingsWriter(),
-                                              fieldInfo, normBytes, normDocsWithField,
-                                              numDocsWithField);
-    {
+                                              space, normBytes, docs,
+                                              docsWithField, hasNorms);
+    auto writeWords = [&](auto candidates) {
       // Either reduce the resource for these, or share across different fields (in the same thread)
       TextWriter textWriter(inverter.getPostingsWriter());
-      textWriter.startField(&fieldInfo);
+      textWriter.startField(space, fieldInfo);
+      if constexpr (RecordEnds) textWriter.collectFrequentTerms(docsWithField);
       textWriter.setNorms(preparedNorms.textView());
       for (size_t tnum = 0; tnum < sz; tnum++) {
         auto term = terms[tnum];
         textWriter.startTerm(term);
         // push all the docs / positions for this term
         term.val().pushDocs(inverter.pool, textWriter);
-        textWriter.endTerm(term);
+        if constexpr (std::is_same_v<decltype(candidates), CommonGramCandidates*>) {
+          auto [frequency, total] = textWriter.endTerm<true>(term);
+          if (frequency) candidates->add((uint32_t)tnum, (std::string_view)term, frequency, total);
+        } else {
+          textWriter.endTerm(term);
+        }
       }
-      textWriter.endField();
-    }
+      fieldInfo.setPostings(textWriter.endField());
+    };
+    [&] {
+      if constexpr (std::is_same_v<TermPostings, DocFreqPosStream>) {
+        if (auto divisor = static_cast<const TextFieldType&>(*fieldType).commonGrams) {
+          CommonGramCandidates candidates(inverter, divisor);
+          writeWords(&candidates);
+          fieldInfo.setPresence(preparedNorms.presence);
+          flushCommonGrams(inverter, fieldInfo, preparedNorms.textView(), std::span(terms, sz), candidates);
+          return;
+        }
+      }
+      writeWords(nullptr);
+    }();
     termsHash.free();  // free up memory early.
 
-    NormsWriter::writeValues(inverter.pool, inverter.getPostingsWriter(), fieldInfo,
-                             preparedNorms, normDocsWithField);
+    if constexpr (RecordEnds) {
+      bool ranked = valueEnds.needsRanks(docsWithField, fieldInfo.header.type);
+      auto column = writeNumberColumn(inverter, valueEnds.values, fieldInfo, valueEnds.numValues, ranked);
+      auto ranks = ranked ? writeEndValueRanks(inverter, valueEnds.lengths, docsWithField) : field_parts::Slice{};
+      fieldInfo.setValueEnds(column, preparedNorms.presence, ranks);
+    } else {
+      fieldInfo.setPresence(preparedNorms.presence);
+    }
+    if (auto norms = NormsWriter::writeValues(inverter.pool, inverter.getPostingsWriter(),
+                                              preparedNorms, docs)) {
+      fieldInfo.setNorms(*norms);
+    }
   }
 
 };
+
+using FullTextHandler = FullTextHandlerT<DocFreqPosStream>;
+using MarkedTextHandler = FullTextHandlerT<DocFreqPosStream, true>;
+using PositionlessTextHandler = FullTextHandlerT<DocFreqPositionStream>;
 
 }

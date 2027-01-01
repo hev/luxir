@@ -47,6 +47,18 @@ public:
     : CollectionResolutionError(ErrorKind::UNAVAILABLE, "collection_unavailable", message) {}
 };
 
+class CollectionServedByError : public CollectionUnavailableError {
+public:
+  explicit CollectionServedByError(std::string_view node)
+    : CollectionUnavailableError("served by " + std::string(node.empty() ? "(unassigned)" : node)) {}
+};
+
+class NodeSupersededError : public CollectionUnavailableError {
+public:
+  explicit NodeSupersededError(std::string_view node)
+    : CollectionUnavailableError("process for node '" + std::string(node) + "' was superseded") {}
+};
+
 class CollectionExistsError : public ApiError {
 public:
   explicit CollectionExistsError(const std::string& message)
@@ -58,6 +70,8 @@ class Shard {
   std::shared_ptr<Directory> dir;  // does this need to be shared_ptr?  Perhaps not if we have a shared ptr to a parent object (Shard or Collection?)
   std::unique_ptr<CommitSnapshotRegistry> snapshots;
   std::shared_ptr<IndexWriter> iw; // absent on read-only collections
+  // Set by Collections::demote: the writer is closed, the collection serves reads only.
+  std::atomic<bool> readOnly{false};
 
 public:
   explicit Shard(Collection& collection) : collection(collection) {
@@ -79,9 +93,12 @@ public:
   ReaderManager& getReaderManager() const { return snapshots->readers; }
   CommitSnapshotRegistry& getSnapshots() const { return *snapshots; }
   std::shared_ptr<IndexWriter> requireIndexWriter() {
-    if (!iw) throw ReadOnlyError("collection has no index writer");
+    if (!iw || readOnly.load(std::memory_order_acquire)) throw ReadOnlyError("collection has no index writer");
     return iw;
   }
+  // A demoted writer (Collections::demote): its writer is committed and
+  // closed, searches go on, updates are refused as read-only.
+  bool isReadOnly() const { return !iw || readOnly.load(std::memory_order_acquire); }
 
   std::shared_ptr<Directory> getDirectory() {
     return dir;
@@ -102,6 +119,7 @@ namespace api::SchemaRequest_ { enum class Mode; }
 // consist of multiple shards.
 class Collection {
   CollectionId id;
+  mutable std::mutex idMutex;
   std::shared_ptr<Shard> shard;
   std::vector<std::shared_ptr<Shard>> shards;
   // Set once, by placeholder() or fail(): resolution then rejects the
@@ -112,15 +130,18 @@ class Collection {
   // Shared with the writer, whose work can outlive this object.
   std::shared_ptr<CollectionMetrics> metrics = std::make_shared<CollectionMetrics>();
 public:
-  const CollectionId& getId() const { return id; }
+  CollectionId getId() const { std::lock_guard lock(idMutex); return id; }
+  void setId(CollectionId next) { std::lock_guard lock(idMutex); id = std::move(next); }
   CollectionMetrics& getMetrics() const { return *metrics; }
   const std::shared_ptr<CollectionMetrics>& sharedMetrics() const { return metrics; }
   std::string getUnavailableReason() const;
   // The one way a collection becomes unavailable while registered: a
   // placeholder's reason, or a failure found while serving (a scrub mismatch).
-  // The first reason sticks. On a writer the IndexWriter fails too, so nothing
-  // more is read from or published over its files.
-  void fail(const std::string& reason);
+  // A placeholder can update its reason after a failed open. On a writer the
+  // first reason sticks and the IndexWriter fails too, so nothing
+  // more is read from or published over its files. `superseded`: the writer
+  // failed because another took over (IndexWriter::wasSuperseded).
+  void fail(const std::string& reason, bool superseded = false);
   bool isFailed() const { return failed.load(std::memory_order_acquire); }
   // An unavailable entry: a failed load, delete or create, or a deletion in
   // progress. Resolution rejects it with `reason`.
@@ -139,10 +160,9 @@ public:
 
   // The schema mutation transaction: applies `def` to the current schema
   // (SET) or replaces it (REPLACE_ALL), persists, swaps, and returns the
-  // published snapshot. All external schema mutation (gRPC, HTTP) goes through
-  // here; concurrent calls serialize per collection.
-  std::shared_ptr<const CommitSnapshot> updateSchema(const luxir::api::SchemaDef& def,
-                                       luxir::api::SchemaRequest_::Mode mode);
+  // published snapshot. Concurrent calls serialize per collection.
+  std::shared_ptr<const CommitSnapshot> updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+                                                     std::optional<uint64_t> expectedGeneration = {});
 
   // Publishes a copy of this schema over the last committed physical snapshot.
   void setSchema(std::shared_ptr<Schema> newSchema);

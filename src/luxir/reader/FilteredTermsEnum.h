@@ -3,10 +3,13 @@
 
 #pragma once
 
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
 
+#include "ScanAllowance.h"
 #include "TermsEnum.h"
 #include "luxir/util/screaming.h"
 
@@ -24,14 +27,49 @@ protected:
   TermsEnum& te;
   bool started = false;
   bool exhausted = false;
+  // Set when the scan exhausted its allowance instead of at the end of its
+  // candidates, so the accepted terms so far are not the whole set.
+  bool stoppedAtLimit = false;
+  // Dictionary terms classified so far, accepted or not.
+  int64_t visitedTerms = 0;
+  int64_t reported = 0;
+  int64_t sliceEnd = std::numeric_limits<int64_t>::max();
+  ScanAllowance* allowance = nullptr;
+
+  bool extendSlice() {
+    int64_t next = allowance->charge(visitedTerms - reported);
+    reported = visitedTerms;
+    sliceEnd = visitedTerms + next;
+    if (next == 0) allowance = nullptr;
+    return next != 0;
+  }
 
   bool finish() {
+    if (allowance != nullptr) {
+      auto* source = allowance;
+      allowance = nullptr;
+      if (source->charge(visitedTerms - reported) == 0) stoppedAtLimit = true;
+      reported = visitedTerms;
+    }
     exhausted = true;
     return false;
   }
 
+  bool finishAtLimit() {
+    stoppedAtLimit = true;
+    return finish();
+  }
+
 public:
   explicit FilteredTermsEnum(TermsEnum& te) : te(te) {}
+
+  // Install before the first next(); a null source leaves the scan unlimited.
+  void setAllowance(ScanAllowance* source) {
+    allowance = source;
+    sliceEnd = source ? 0 : std::numeric_limits<int64_t>::max();
+  }
+  bool stoppedAtVisitLimit() const { return stoppedAtLimit; }
+  int64_t termsVisited() const { return visitedTerms; }
 
   // Underlying enum at the current accepted term.
   TermsEnum& terms() { return te; }
@@ -49,6 +87,16 @@ public:
   // scan gave up, so advancing again would reason from a term that is no longer
   // there.
   virtual bool next() = 0;
+
+  // After next(): how many terms, the current one first, are known to be
+  // accepted without looking at them. More than one means all that are left in
+  // the term block; the caller handles them through the ord-indexed accessors
+  // of terms() and leaves it on the last of them.
+  virtual int32_t acceptedRun() { return 1; }
+
+  // After next(): whether about `terms` more are all that can be accepted.
+  // False when that is not known without scanning.
+  virtual bool endsWithin(int32_t) const { return false; }
 };
 
 // Drives a scan that classifies every term the dictionary hands it, one
@@ -64,9 +112,6 @@ protected:
   // Classify the term `te` is currently positioned on.
   virtual Status accept() = 0;
 
-  // Move the underlying enum to the next candidate term.
-  virtual bool advance() { return te.nextTerm(); }
-
 public:
   using FilteredTermsEnum::FilteredTermsEnum;
 
@@ -76,21 +121,49 @@ public:
       started = true;
       if (!seekStart()) return finish();
     } else {
-      if (!advance()) return finish();
+      if (!te.nextTermInScan()) return finish();
     }
     for (;;) {
+      if (visitedTerms >= sliceEnd) [[unlikely]] {
+        if (!extendSlice()) return finishAtLimit();
+      }
+      visitedTerms++;
       switch (accept()) {
         case Status::ACCEPT: return true;
         case Status::END:    return finish();
         case Status::REJECT: break;
       }
-      if (!advance()) return finish();
+      if (!te.nextTermInScan()) return finish();
     }
   }
 };
 
+// A scan of one interval: from its first term on, every term is accepted up to
+// the first one past its end.
+class IntervalTermsEnum : public ScanTermsEnum {
+protected:
+  // Whether this term, not before the current one, is still in the interval.
+  virtual bool acceptsUpTo(std::string_view later) const = 0;
+
+public:
+  using ScanTermsEnum::ScanTermsEnum;
+
+  int32_t acceptedRun() final {
+    int32_t left = te.termsLeftInBlock();
+    if (left == 1 || visitedTerms + left - 1 > sliceEnd
+        || !te.laterBlockStarts(1, [&](std::string_view term) { return acceptsUpTo(term); })) return 1;
+    visitedTerms += left - 1;
+    return left;
+  }
+
+  bool endsWithin(int32_t terms) const final {
+    return !te.laterBlockStarts(terms / Postings::TERMS_BLOCK_SIZE + 1,
+                                [&](std::string_view term) { return acceptsUpTo(term); });
+  }
+};
+
 // Accepts every term that begins with `prefix`.
-class PrefixTermsEnum final : public ScanTermsEnum {
+class PrefixTermsEnum final : public IntervalTermsEnum {
   std::string_view prefix;
 
 protected:
@@ -100,15 +173,17 @@ protected:
     return termView().starts_with(prefix) ? Status::ACCEPT : Status::END;
   }
 
+  bool acceptsUpTo(std::string_view later) const override { return later.starts_with(prefix); }
+
 public:
   PrefixTermsEnum(TermsEnum& te, std::string_view prefix)
-    : ScanTermsEnum(te), prefix(prefix) {}
+    : IntervalTermsEnum(te), prefix(prefix) {}
 };
 
 // Accepts terms in [lower, upper] under byte order; either end may be open
 // (nullopt) or exclusive.  Terms are sorted, so the scan seeks to the lower
 // endpoint and stops at the first term past the upper one.
-class RangeTermsEnum final : public ScanTermsEnum {
+class RangeTermsEnum final : public IntervalTermsEnum {
   std::optional<std::string_view> lower;
   std::optional<std::string_view> upper;
   bool includeLower;
@@ -122,17 +197,18 @@ protected:
     return true;
   }
 
-  Status accept() override {
-    if (!upper.has_value()) return Status::ACCEPT;
-    int cmp = termView().compare(*upper);
-    if (cmp < 0 || (cmp == 0 && includeUpper)) return Status::ACCEPT;
-    return Status::END;
+  bool acceptsUpTo(std::string_view later) const override {
+    if (!upper.has_value()) return true;
+    int cmp = later.compare(*upper);
+    return cmp < 0 || (cmp == 0 && includeUpper);
   }
+
+  Status accept() override { return acceptsUpTo(termView()) ? Status::ACCEPT : Status::END; }
 
 public:
   RangeTermsEnum(TermsEnum& te, std::optional<std::string_view> lower, bool includeLower,
                  std::optional<std::string_view> upper, bool includeUpper)
-    : ScanTermsEnum(te), lower(lower), upper(upper),
+    : IntervalTermsEnum(te), lower(lower), upper(upper),
       includeLower(includeLower), includeUpper(includeUpper) {}
 };
 
@@ -159,6 +235,10 @@ public:
     }
 
     while (candidate != end) {
+      if (visitedTerms >= sliceEnd) [[unlikely]] {
+        if (!extendSlice()) return finishAtLimit();
+      }
+      visitedTerms++;
       std::string_view indexed = termView();
       if (indexed == *candidate) return true;
       if (*candidate < indexed) {
@@ -169,6 +249,8 @@ public:
     }
     return finish();
   }
+
+  bool endsWithin(int32_t terms) const override { return end - candidate <= terms; }
 };
 
 } // namespace luxir

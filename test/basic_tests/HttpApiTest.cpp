@@ -1,7 +1,9 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/StorageTestUtils.h"
 #include "luxir/store/Manifest.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -11,6 +13,7 @@
 #include <future>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -19,15 +22,21 @@
 
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
+#include "test/DurableIndexInfo.h"
 #include "test/LocalReq.h"
+#include "test/TaskSpawnCounter.h"
 #include "test/HttpReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "luxir/api/build.h"
+#include "luxir/reader/IntColReader.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/server/ReplicationSource.h"
 #include "luxir/util/ProcessAllocator.h"
+#include "luxir/BuildInfo.h"
+#include "luxir/KernelInfo.h"
 #include "luxir/util/Signal.h"
 
 namespace luxir::test {
@@ -56,12 +65,31 @@ protected:
     return "{\"commit\":\"" + token + "\"," + body.substr(1);
   }
 
+  // Only the response envelope's timing varies; nested user data is unchanged.
+  static void expectResponse(std::string_view expected, std::string_view actual) {
+    glz::generic_sorted_u64 a, b;
+    ASSERT_FALSE(glz::read_json(a, expected)) << expected;
+    ASSERT_FALSE(glz::read_json(b, actual)) << actual;
+    ASSERT_TRUE(a.is_object());
+    ASSERT_TRUE(b.is_object());
+    a.get_object().erase("took_us");
+    b.get_object().erase("took_us");
+    EXPECT_EQ(glz::write_json(a).value(), glz::write_json(b).value());
+  }
+
   static std::string explicitQuery(const std::string& body) {
-    auto split = body.find(',', body.find("\"commit\":"));
-    EXPECT_NE(std::string::npos, split);
-    if (split == std::string::npos) return {};
-    return body.substr(0, split + 1) + "\"ops\":{\"q\":{" +
-        body.substr(split + 1, body.size() - split - 2) + "}}\n";
+    glz::generic_sorted_u64 query;
+    auto error = glz::read_json(query, body);
+    EXPECT_FALSE(error) << body;
+    if (error) return {};
+    glz::generic_sorted_u64 response = glz::generic_sorted_u64::object_t{};
+    for (const char* key : {"request_id", "commit", "took_us", "error", "warnings", "profile", "more"}) {
+      if (!query.contains(key)) continue;
+      response[key] = std::move(query[key]);
+      query.get_object().erase(key);
+    }
+    response["ops"]["q"] = std::move(query);
+    return glz::write_json(response).value();
   }
 
   static bool waitForShardThreads(HttpServer& server, int expected,
@@ -138,16 +166,17 @@ protected:
     return out;
   }
 
-  static void expectResponsesDifferOnlyByIncarnation(std::string_view first, std::string_view second) {
+  static void expectResponsesMatchApartFromIncarnation(std::string_view first, std::string_view second) {
     std::pmr::monotonic_buffer_resource arena;
     api::UpdateResponse a, b;
     ASSERT_TRUE(api::read_json(a, first, arena));
     ASSERT_TRUE(api::read_json(b, second, arena));
     ASSERT_FALSE(a.commit.empty());
     ASSERT_FALSE(b.commit.empty());
-    EXPECT_NE(CommitId::parse(a.commit).incarnation, CommitId::parse(b.commit).incarnation);
     EXPECT_EQ(CommitId::parse(a.commit).index_gen, CommitId::parse(b.commit).index_gen);
     a.commit = b.commit = {};
+    a.writer_epoch = b.writer_epoch = 0;
+    a.took_us = b.took_us = 0;
     std::string normalizedA, normalizedB;
     ASSERT_TRUE(api::write_json(a, normalizedA));
     ASSERT_TRUE(api::write_json(b, normalizedB));
@@ -232,6 +261,20 @@ TEST_F(HttpApiTest, health) {
   EXPECT_NE(res.body().find(R"("status")"), std::string::npos);
 }
 
+// A stopping node leaves rotation while it drains; liveness is unchanged.
+TEST_F(HttpApiTest, readyFailsWhileTheNodeDrains) {
+  LuxirNode node{LuxirConfig{}};
+  HttpServer localServer(node, 1, 0);
+  localServer.start();
+  EXPECT_EQ(200, httpRequest(localServer.getPort(), http::verb::get, "/ready").result_int());
+  node.beginDrain();
+  auto ready = httpRequest(localServer.getPort(), http::verb::get, "/ready");
+  EXPECT_EQ(503, ready.result_int());
+  EXPECT_NE(std::string::npos, ready.body().find("shutting down")) << ready.body();
+  EXPECT_EQ(200, httpRequest(localServer.getPort(), http::verb::get, "/health").result_int());
+  localServer.shutdown();
+}
+
 TEST_F(HttpApiTest, prettySearch) {
   helper.index(flatdoc("id", "pretty"), UpdateMessage::COMMIT);
   for (const char* query : {"?pretty", "?pretty=true", "?pretty=false&pretty"}) {
@@ -275,6 +318,40 @@ TEST_F(HttpApiTest, prettySearchMultipleBatches) {
     }
     EXPECT_EQ((std::map<std::string, std::size_t>{{"a", 3}, {"b", 3}}), docsByOp);
   }
+}
+
+TEST_F(HttpApiTest, buildInfo) {
+  for (const auto* target : {"/", "/?pretty=false"}) {
+    auto res = httpRequest(port(), http::verb::get, target);
+    ASSERT_EQ(200, res.result_int()) << res.body();
+    EXPECT_EQ("application/json", res[http::field::content_type]);
+    expectJsonObject(res.body(), std::string_view(target) == "/");
+    glz::generic_i64 root;
+    ASSERT_FALSE(glz::read_json(root, res.body()));
+    EXPECT_EQ(buildInfo().version, root["version"].get_string());
+    EXPECT_EQ(buildInfo().sourceCommit, root["source_commit"].get_string());
+    EXPECT_EQ(buildInfo().cpuTarget, root["cpu_target"].get_string());
+    EXPECT_EQ(kernelInfo().faissSimd, root["faiss_simd"].get_string());
+    EXPECT_EQ(kernelInfo().blasCore, root["blas_core"].get_string());
+  }
+  // OpenBLAS reports "Unknown" when read before its load-time core selection.
+  EXPECT_FALSE(kernelInfo().faissSimd.empty());
+  EXPECT_NE("Unknown", kernelInfo().blasCore);
+  auto res = httpRequest(port(), http::verb::post, "/");
+  EXPECT_EQ(405, res.result_int());
+  EXPECT_EQ("GET", res[http::field::allow]);
+
+  // _stats (shared with gRPC) and Prometheus report the same commit and kernels.
+  auto stats = httpRequest(port(), http::verb::get, "/_stats");
+  glz::generic_i64 statsJson;
+  ASSERT_FALSE(glz::read_json(statsJson, stats.body())) << stats.body();
+  EXPECT_EQ(buildInfo().sourceCommit, statsJson["service"]["source_commit"].get_string());
+  EXPECT_EQ(kernelInfo().faissSimd, statsJson["service"]["faiss_simd"].get_string());
+  EXPECT_EQ(kernelInfo().blasCore, statsJson["service"]["blas_core"].get_string());
+  auto metrics = httpRequest(port(), http::verb::get, "/metrics");
+  EXPECT_NE(std::string::npos, metrics.body().find("source_commit=\"" + std::string(buildInfo().sourceCommit) + "\""));
+  EXPECT_NE(std::string::npos, metrics.body().find("faiss_simd=\"" + kernelInfo().faissSimd + "\""));
+  EXPECT_NE(std::string::npos, metrics.body().find("blas_core=\"" + kernelInfo().blasCore + "\""));
 }
 
 TEST_F(HttpApiTest, prettyIgnoredForDocsFormat) {
@@ -341,6 +418,26 @@ TEST_F(HttpApiTest, prettySearchError) {
   EXPECT_EQ("application/json", res[http::field::content_type]);
   expectJsonObject(res.body(), true);
   EXPECT_NE(std::string::npos, res.body().find("\"error\":"));
+}
+
+TEST_F(HttpApiTest, matchAnalyzer) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "a1", "title_un", "Pony"), UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view analyzer) {
+    return httpRequest(port(), http::verb::post, "/collections/main/_search",
+        std::string(R"({"query":{"match":{"title_un":"PONIES","analyzer":")") +
+            std::string(analyzer) + R"("}}})");
+  };
+  auto res = search("english");
+  ASSERT_EQ(200, res.result_int()) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("\"a1\"")) << res.body();
+  res = search("standard");
+  ASSERT_EQ(200, res.result_int()) << res.body();
+  EXPECT_EQ(std::string::npos, res.body().find("\"a1\"")) << res.body();
+  res = search("title_un");
+  ASSERT_EQ(400, res.result_int()) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("unknown_analyzer")) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("unknown analyzer 'title_un'")) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("valid analyzers: ")) << res.body();
 }
 
 TEST_F(HttpApiTest, prettyNdjsonIngest) {
@@ -446,7 +543,7 @@ TEST_F(HttpApiTest, connectionsStayPinnedToIoShards) {
     request.set(http::field::content_type, "application/json");
     request.keep_alive(true);
     request.body() =
-        R"({"profile":true,"max_parallel":0,"ops":{"affinity":{"field_facet":{"field":"affinity_s","limit":-1}}}})";
+        R"({"profile":true,"max_parallel":-2,"ops":{"affinity":{"field_facet":{"field":"affinity_s","limit":-1}}}})";
     request.prepare_payload();
     http::write(connection.stream, request);
 
@@ -632,7 +729,9 @@ TEST_F(HttpApiTest, statsNodeWideAndPerCollection) {
   ASSERT_TRUE(metadataHelper.index(flatdoc("id", "one", "n_i", 7), UpdateMessage::COMMIT).success);
   auto metadataReader = metadataHelper.getIndexWriter()->snapshots.readers.getReader();
   auto metadataField = metadataReader->field("n_i");
-  ASSERT_NE(nullptr, metadataField.at(0));
+  const auto* record = metadataField.at(0);
+  ASSERT_NE(nullptr, record);
+  ASSERT_NE(nullptr, metadataReader->segments()[0].postingsReader().openNumericLeafMeta(*record));
 
   // The jemalloc block is present only on jemalloc.
   auto memoryStats = httpRequest(port(), http::verb::get, "/_stats");
@@ -650,10 +749,15 @@ TEST_F(HttpApiTest, statsNodeWideAndPerCollection) {
   const auto& metadata = memoryJson["memory"]["field_metadata"];
   EXPECT_GT(metadata["entries"].get<int64_t>(), 0);
   EXPECT_GT(metadata["pages"].get<int64_t>(), 0);
+  EXPECT_GT(metadata["opened_entries"].get<int64_t>(), 0);
+  EXPECT_GT(metadata["opened_pages"].get<int64_t>(), 0);
   EXPECT_GE(metadata["names"].get<int64_t>(), 1);
+  int64_t liveViewBytes = metadata.contains("live_view_bytes") ? metadata["live_view_bytes"].get<int64_t>() : 0;
   EXPECT_EQ(metadata["bytes"].get<int64_t>(),
             metadata["directory_bytes"].get<int64_t>() + metadata["page_bytes"].get<int64_t>()
-                + metadata["entry_bytes"].get<int64_t>() + metadata["name_bytes"].get<int64_t>());
+                + metadata["entry_bytes"].get<int64_t>() + metadata["name_bytes"].get<int64_t>()
+                + metadata["opened_page_bytes"].get<int64_t>() + metadata["opened_entry_bytes"].get<int64_t>()
+                + liveViewBytes);
   for (int i = 0; i < 100; i++) {
     EXPECT_FALSE(metadataReader->field(std::format("absent_{}_i", i)).exists());
   }
@@ -692,6 +796,48 @@ TEST_F(HttpApiTest, statsNodeWideAndPerCollection) {
   ASSERT_NE(nullptr, shards);
   ASSERT_EQ(1, shards->size());
   EXPECT_FALSE((*shards)[0]["index"].contains("segments"));
+}
+
+TEST_F(HttpApiTest, loadClassificationsAreOptInAndFanoutMetricsAreAlwaysPresent) {
+  bool saved = LoadRegistry::enabled.exchange(false);
+  auto restore = scope_guard([&] { LoadRegistry::enabled.store(saved); });
+  auto disabled = httpRequest(port(), http::verb::get, "/metrics");
+  ASSERT_EQ(200, disabled.result_int());
+  EXPECT_EQ(std::string::npos, disabled.body().find("luxir_debug_load_"));
+  for (const char* name : {"luxir_search_fanout_parallel_searches_total ",
+                          "luxir_search_fanout_decisions_total{outcome=\"capped\"} ",
+                          "luxir_search_fanout_shares_total ",
+                          "luxir_debug_fanout_share_start_delay_ns_sum ",
+                          "luxir_debug_fanout_share_start_delay_count ",
+                          "luxir_debug_fanout_share_start_delay_ns_max ",
+                          "luxir_debug_fanout_share_run_ns_sum ",
+                          "luxir_debug_fanout_share_estimated_ns_sum ",
+                          "luxir_debug_fanout_share_publisher_runs_total ",
+                          "luxir_debug_fanout_share_credit_ns_sum ",
+                          "luxir_debug_fanout_share_decisions_total{shares=\"2\"} ",
+                          "luxir_debug_fanout_share_decisions_total{shares=\"3\"} ",
+                          "luxir_debug_fanout_share_decisions_total{shares=\"4\"} ",
+                          "luxir_debug_fanout_share_decisions_total{shares=\"5+\"} ",
+                          "luxir_debug_fanout_share_kept_estimated_ns_sum ",
+                          "luxir_debug_fanout_share_largest_published_estimated_ns_sum ",
+                          "luxir_debug_fanout_share_wait_ns_sum ",
+                          "luxir_debug_fanout_share_wait_count "}) {
+    EXPECT_NE(std::string::npos, disabled.body().find(name)) << name;
+  }
+
+  LoadRegistry::enabled.store(true);
+  for (const char* target : {"/metrics", "/_stats?format=prometheus"}) {
+    auto metrics = httpRequest(port(), http::verb::get, target);
+    ASSERT_EQ(200, metrics.result_int()) << target;
+    for (const char* name : {"luxir_debug_load_samples_total{", "luxir_debug_load_hot_threads_sum{",
+                            "luxir_debug_load_cpus{", "luxir_debug_load_slots_exhausted_total ",
+                            "luxir_debug_fanout_share_decisions_total{", "luxir_search_fanout_decisions_total{"}) {
+      EXPECT_NE(std::string::npos, metrics.body().find(name)) << name;
+    }
+  }
+  auto json = httpRequest(port(), http::verb::get, "/_stats");
+  ASSERT_EQ(200, json.result_int());
+  EXPECT_EQ(std::string::npos, json.body().find("luxir_debug_"));
 }
 
 TEST_F(HttpApiTest, statsSegmentsAfterCommit) {
@@ -736,8 +882,153 @@ TEST_F(HttpApiTest, statsSegmentsAfterCommit) {
   ASSERT_NE(nullptr, seg);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(1u, reader->segments().size());
-  EXPECT_EQ(Postings::getIndexFileNamePrefix(reader->segments()[0].segInfo.seg_id), *seg);
+  auto info = readDurableIndexInfo(helper.getIndexWriter()->dir);
+  const auto& segment = info->segments[0];
+  EXPECT_EQ("s" + Postings::segmentKey(segment.seg_id, segment.creator_epoch), *seg);
   EXPECT_FALSE((*segments)[0].contains("live_gen"));
+}
+
+// ?columns=true adds per-segment zone statistics for INT and DATE columns,
+// which tell time-ordered from shuffled timestamps, and count the block
+// kinds: status codes in runs of 600 take RUNS, random ones DICT.
+TEST_F(HttpApiTest, statsColumnZones) {
+  constexpr int64_t CODES[] = {200, 301, 404, 503};
+  auto columns = [&](const char* name, bool shuffle) {
+    CollectionHelper zones(name);
+    std::vector<int64_t> times;
+    for (int64_t i = 0; i < 4 * (int64_t)IntColReader::BLOCK_SIZE; i++) {
+      times.push_back(1700000000000 + i * 1000);
+    }
+    std::mt19937_64 rng(7);
+    if (shuffle) std::shuffle(times.begin(), times.end(), rng);
+    std::vector<Doc> docs;
+    for (size_t i = 0; i < times.size(); i++) {
+      docs.push_back(flatdoc("id", std::to_string(i), "ts_dt", times[i],
+                             "run_i", CODES[i / 600 % 4], "code_i", CODES[rng() % 4]));
+    }
+    EXPECT_TRUE(zones.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto response = httpRequest(port(), http::verb::get,
+                                std::format("/collections/{}/_stats?columns=true", name));
+    EXPECT_EQ(200, response.result_int()) << response.body();
+    glz::generic_i64 root;
+    EXPECT_FALSE(glz::read_json(root, response.body())) << response.body();
+    auto& segments = root["collections"][0]["shards"][0]["index"]["segments"];
+    EXPECT_EQ(1u, segments.get<glz::generic_i64::array_t>().size()) << response.body();
+    std::map<std::string, glz::generic_i64> byField;
+    for (auto& column : segments[0]["columns"].get<glz::generic_i64::array_t>()) {
+      byField[column["field"].get<std::string>()] = column;
+    }
+    for (const char* field : {"ts_dt", "run_i", "code_i"}) {
+      EXPECT_TRUE(byField.contains(field)) << field << ": " << response.body();
+      auto& column = byField[field];
+      EXPECT_EQ((int64_t)times.size(), column["values"].get<int64_t>()) << field;
+      EXPECT_EQ(4, column["blocks"].get<int64_t>()) << field;
+    }
+    EXPECT_EQ(1700000000000, byField["ts_dt"]["min"].get<int64_t>());
+    return byField;
+  };
+  auto sorted = columns("zones_sorted", false);
+  EXPECT_NEAR(1.0, sorted["ts_dt"]["zone_overlap"].get<double>(), 0.01);
+  EXPECT_EQ(4, sorted["ts_dt"]["linear_blocks"].get<int64_t>());
+  EXPECT_EQ(4, sorted["run_i"]["runs_blocks"].get<int64_t>());
+  EXPECT_LT(sorted["run_i"]["bits_per_value"].get<double>(), 1);
+  EXPECT_EQ(4, sorted["code_i"]["dict_blocks"].get<int64_t>());
+  EXPECT_LT(sorted["code_i"]["bits_per_value"].get<double>(), 3);
+  EXPECT_GT(columns("zones_shuffled", true)["ts_dt"]["zone_overlap"].get<double>(), 3.9);
+}
+
+TEST_F(HttpApiTest, statsFieldBytes) {
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  auto old = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"fb-2","title_w":"beta"}],"commit":{}})");
+  ASSERT_EQ(200, old.result_int()) << old.body();
+  SchemaBuilder schema;
+  auto& field = schema.field("title_w");
+  field.parent = "_w";
+  field.common_grams = 1500;
+  schema.set(helper.collection());
+  auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"fb-1","title_w":"alpha beta gamma","year_i":2001},)"
+      R"({"id":"fb-3","title_w":"gamma delta"},{"id":"fb-4","year_i":2003}],"commit":{}})");
+  ASSERT_EQ(200, update.result_int()) << update.body();
+
+  auto indexOf = [](glz::generic_i64& root) -> glz::generic_i64* {
+    auto* collections = root["collections"].get_if<glz::generic_i64::array_t>();
+    if (collections == nullptr || collections->size() != 1) return nullptr;
+    auto* shards = (*collections)[0]["shards"].get_if<glz::generic_i64::array_t>();
+    return shards != nullptr && shards->size() == 1 ? &(*shards)[0]["index"] : nullptr;
+  };
+  auto num = [](glz::generic_i64& obj, const char* key) -> int64_t {
+    if (!obj.contains(key)) return 0;
+    auto* value = obj[key].get_if<int64_t>();
+    return value ? *value : 0;
+  };
+
+  auto response = httpRequest(port(), http::verb::get,
+                              "/collections/main/_stats?field_bytes=true&segments=true");
+  ASSERT_EQ(200, response.result_int()) << response.body();
+  glz::generic_i64 root;
+  ASSERT_FALSE(glz::read_json(root, response.body())) << response.body();
+  auto* index = indexOf(root);
+  ASSERT_NE(nullptr, index) << response.body();
+
+  auto* fields = (*index)["field_bytes"].get_if<glz::generic_i64::array_t>();
+  ASSERT_NE(nullptr, fields) << response.body();
+  int64_t attributed = 0;
+  glz::generic_i64* title = nullptr;
+  glz::generic_i64* pairs = nullptr;
+  glz::generic_i64* year = nullptr;
+  for (auto& field : *fields) {
+    attributed += num(field, "bytes");
+    auto* name = field["field"].get_if<std::string>();
+    auto* type = field["type"].get_if<std::string>();
+    ASSERT_TRUE(name != nullptr && type != nullptr) << response.body();
+    if (*name == "title_w" && *type == "text") title = &field;
+    if (*name == "title_w__cgram_") pairs = &field;
+    if (year == nullptr && name->starts_with("year_i") && num(field, "column_bytes") > 0) year = &field;
+  }
+  ASSERT_NE(nullptr, title) << response.body();
+  ASSERT_NE(nullptr, pairs) << response.body();
+  ASSERT_NE(nullptr, year) << response.body();
+  EXPECT_EQ(3, num(*title, "docs"));
+  EXPECT_EQ(5, num(*title, "terms"));
+  EXPECT_EQ(6, num(*title, "positions"));
+  EXPECT_EQ(2, num(*title, "segments"));
+  EXPECT_EQ(1, num(*pairs, "common_gram_segments"));
+  EXPECT_EQ(3, num(*pairs, "common_gram_pairs"));
+  EXPECT_EQ(4, num(*pairs, "common_gram_words"));
+  for (const char* kind : {"terms_bytes", "postings_bytes", "positions_bytes", "norms_bytes"}) {
+    EXPECT_GT(num(*title, kind), 0) << kind;
+  }
+  auto titleBytes = num(*title, "terms_bytes") + num(*title, "term_index_bytes") + num(*title, "postings_bytes")
+      + num(*title, "positions_bytes") + num(*title, "norms_bytes") + num(*title, "docs_with_field_bytes");
+  EXPECT_EQ(titleBytes, num(*title, "bytes"));
+  EXPECT_GT(num(*title, "docs_with_field_bytes"), 0);
+  EXPECT_EQ(0, num(*pairs, "docs_with_field_bytes"));
+  EXPECT_EQ(0, num(*pairs, "norms_bytes"));
+  EXPECT_EQ(num(*pairs, "bytes"), num(*pairs, "terms_bytes") + num(*pairs, "term_index_bytes")
+      + num(*pairs, "postings_bytes") + num(*pairs, "positions_bytes"));
+  EXPECT_EQ(2, num(*year, "docs"));
+  EXPECT_GT(num(*year, "docs_with_field_bytes"), 0);
+
+  // Field and unattributed bytes partition the segment files (no deletes or
+  // overlays here).
+  int64_t segmentBytes = 0;
+  auto* segments = (*index)["segments"].get_if<glz::generic_i64::array_t>();
+  ASSERT_NE(nullptr, segments);
+  for (auto& segment : *segments) segmentBytes += num(segment, "bytes");
+  EXPECT_GT(num(*index, "unattributed_bytes"), 0);
+  EXPECT_EQ(segmentBytes, attributed + num(*index, "unattributed_bytes"));
+
+  // Segment records are gathered for overlays but only returned on request.
+  auto plain = httpRequest(port(), http::verb::get, "/collections/main/_stats?field_bytes=true");
+  ASSERT_EQ(200, plain.result_int()) << plain.body();
+  glz::generic_i64 plainRoot;
+  ASSERT_FALSE(glz::read_json(plainRoot, plain.body())) << plain.body();
+  auto* plainIndex = indexOf(plainRoot);
+  ASSERT_NE(nullptr, plainIndex);
+  EXPECT_TRUE(plainIndex->contains("field_bytes"));
+  EXPECT_FALSE(plainIndex->contains("segments"));
 }
 
 TEST_F(HttpApiTest, statsRoutingErrors) {
@@ -789,6 +1080,30 @@ TEST_F(HttpApiTest, searchMinScore) {
   EXPECT_NE(search(match, "1000.0").find(R"("found":0)"), std::string::npos);
 }
 
+// Elasticsearch-style "_name" on query clauses: each hit lists the named
+// clauses it matches, or maps them to their scores.
+TEST_F(HttpApiTest, searchNamedQueries) {
+  auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"nq1","title_w":"named red"},)"
+      R"({"id":"nq2","title_w":"named blue"}],"commit":{}})");
+  ASSERT_EQ(200, update.result_int()) << update.body();
+  auto search = [&](const std::string& extra) {
+    auto res = httpRequest(port(), http::verb::post, "/collections/main/_search",
+        R"({"max_parallel":1,"query":{"boolean":{"required":[{"match":{"title_w":"named"},"_name":"base"}],)"
+        R"("optional":[{"match":{"title_w":"red"},"_name":"r\u0065d","boost":2}]}},)"
+        R"("sort":"id asc","fields":["id"],"matched_queries":)" + extra + "}");
+    EXPECT_EQ(200, res.result_int()) << res.body();
+    return res.body();
+  };
+  auto names = search("{}");
+  EXPECT_NE(names.find(R"("id":"nq1","_matched_queries_":["base","red"])"), std::string::npos)
+      << names;
+  EXPECT_NE(names.find(R"("id":"nq2","_matched_queries_":["base"])"), std::string::npos) << names;
+  auto scores = search(R"({"scores":true})");
+  EXPECT_NE(scores.find(R"("_matched_queries_":{"base":)"), std::string::npos) << scores;
+  EXPECT_NE(scores.find(R"(,"red":)"), std::string::npos) << scores;
+}
+
 // No "fields" in the request: every retrievable field of each hit comes back
 // (engine fields such as _version_ only when named).
 TEST_F(HttpApiTest, searchWithoutFieldsReturnsEveryRetrievableField) {
@@ -812,6 +1127,7 @@ TEST_F(HttpApiTest, updateIndexesAndQueryRoundTrip) {
       R"({"docs":[{"id":"u1","title_w":"hello world","title_s":"Hello"}],"commit":{}})");
   ASSERT_EQ(200, update.result_int()) << update.body();
   EXPECT_NE(update.body().find(R"("update_version")"), std::string::npos) << update.body();
+  EXPECT_NE(update.body().find(R"("writer_epoch")"), std::string::npos) << update.body();
 
   HttpReq hreq(port());
   hreq.collection("main").matchQuery("title_w", "hello").fields({"id"}).execute();
@@ -828,7 +1144,7 @@ TEST_F(HttpApiTest, facetResponseUsesBucketRows) {
   auto response = httpRequest(port(), http::verb::post, "/collections/main/_search",
       R"({"ops":{"cats":{"field_facet":{"field":"http_facet_s","limit":-1,"missing":true}}}})");
   ASSERT_EQ(200, response.result_int()) << response.body();
-  EXPECT_EQ(withCommit(
+  expectResponse(withCommit(
       R"({"ops":{"cats":{"buckets":[{"val":"x","count":2},{"val":"y","count":1}],"missing":1}}})" "\n"),
       response.body());
 }
@@ -844,7 +1160,7 @@ TEST_F(HttpApiTest, facetBucketsCarryTopDocs) {
       R"("ops":{"hits":{"top_docs":{"limit":1,"count_limit":-1,"fields":["id"],)"
       R"("sort":[{"field":"price_i","dir":"desc"}]}}}}}}})");
   ASSERT_EQ(200, response.result_int()) << response.body();
-  EXPECT_EQ(withCommit(
+  expectResponse(withCommit(
       R"({"ops":{"cats":{"buckets":[)"
       R"({"val":"x","count":2,"hits":{"found":2,"docs":[{"id":"pb2"}]}},)"
       R"({"val":"y","count":1,"hits":{"found":1,"docs":[{"id":"pb3"}]}}]}}})" "\n"),
@@ -875,16 +1191,16 @@ TEST_F(HttpApiTest, maxParallelModesAllAnswer) {
       R"({"docs":[{"id":"mp1","http_mp_s":"x"},{"id":"mp2","http_mp_s":"x"},{"id":"mp3","http_mp_s":"y"}],"commit":{}})");
   ASSERT_EQ(200, update.result_int()) << update.body();
 
-  // 0 = inline on the shard, 1 = serial on the arena, -1 = parallel on the
-  // arena; same answer from every lane.
-  for (std::string mp : {"-1", "0", "1"}) {
+  // All four modes return the same answer.
+  for (std::string mp : {"-2", "-1", "0", "1"}) {
     auto response = httpRequest(port(), http::verb::post, "/collections/main/_search",
         R"({"max_parallel":)" + mp +
         R"(,"ops":{"cats":{"field_facet":{"field":"http_mp_s","limit":-1}}}})");
     ASSERT_EQ(200, response.result_int()) << response.body();
-    EXPECT_EQ(withCommit(
+    SCOPED_TRACE(mp);
+    expectResponse(withCommit(
         R"({"ops":{"cats":{"buckets":[{"val":"x","count":2},{"val":"y","count":1}]}}})" "\n"),
-        response.body()) << "max_parallel=" << mp;
+        response.body());
   }
 }
 
@@ -1019,7 +1335,7 @@ TEST_F(HttpApiTest, unsafeCollectionNamesAreRejectedBeforeCreate) {
 
   localServer.shutdown();
 
-  EXPECT_FALSE(std::filesystem::exists(base / "t" / "t0" / "unsafe"));
+  EXPECT_TRUE(test::catalogIncarnations(base, "unsafe").empty());
   EXPECT_FALSE(std::filesystem::exists(absolute));
   std::filesystem::remove_all(base);
 }
@@ -1046,9 +1362,8 @@ TEST_F(HttpApiTest, corruptCollectionTombstonedAtStartup) {
     localServer.shutdown();
   }
 
-  FSDirectory container(base / "t" / "t0" / "bad");
-  auto incarnation = *CollectionStorage::current(container);
-  for (const auto& file : std::filesystem::directory_iterator(base / "t" / "t0" / "bad" / incarnation)) {
+  auto incarnation = test::selectedIncarnation(base, "bad");
+  for (const auto& file : std::filesystem::directory_iterator(base / "t" / "t0" / "i" / incarnation)) {
     if (!Manifest::generationOf(file.path().filename().string())) continue;
     std::ofstream out(file.path(), std::ios::binary | std::ios::trunc);
     out << "\xff\xff\xff\xff\xff\xff\xff\xff";
@@ -1124,6 +1439,22 @@ TEST_F(HttpApiTest, geoDistanceQueryOverJson) {
   EXPECT_EQ(result.body().find(R"("la")"), std::string::npos) << result.body();
 }
 
+TEST_F(HttpApiTest, numericCoerceOverJson) {
+  auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"fields": {"strict": {"type":"int", "coerce":false}}})");
+  ASSERT_EQ(200, schema.result_int()) << schema.body();
+  auto authored = httpRequest(port(), http::verb::get, "/collections/main/_schema");
+  EXPECT_NE(authored.body().find(R"("coerce": false)"), std::string::npos) << authored.body();
+  auto resolved = httpRequest(port(), http::verb::get, "/collections/main/_schema?view=resolved");
+  EXPECT_NE(resolved.body().find(R"("coerce": false)"), std::string::npos) << resolved.body();
+  auto relaxed = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"fields": {"strict": {"type":"int", "coerce":true}}})");
+  ASSERT_EQ(200, relaxed.result_int()) << relaxed.body();
+  resolved = httpRequest(port(), http::verb::get, "/collections/main/_schema?view=resolved");
+  EXPECT_EQ(resolved.body().find(R"("coerce": false)"), std::string::npos) << resolved.body();
+  EXPECT_NE(resolved.body().find(R"("coerce": true)"), std::string::npos) << resolved.body();
+}
+
 TEST_F(HttpApiTest, geoPointFormatsAndOptionsOverJson) {
   auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema", R"({
     "fields": {
@@ -1197,6 +1528,34 @@ TEST_F(HttpApiTest, vectorDocumentsRoundTripOverJson) {
   EXPECT_NE(partial.body().find("embedding"), std::string::npos) << partial.body();
 }
 
+// An sq8 field scores against its quantized column and returns the stored
+// values decoded; the schema echoes the setting.  These vectors quantize
+// exactly: a range of 255 is a scale of 1, and a constant vector is its offset.
+TEST_F(HttpApiTest, encodedVectorFieldOverJson) {
+  auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema", R"({
+    "fields": {"embedding": {"type":"vector", "metric":"l2", "encoding":"sq8"}}
+  })");
+  ASSERT_EQ(200, schema.result_int()) << schema.body();
+  auto get = httpRequest(port(), http::verb::get, "/collections/main/_schema", "");
+  EXPECT_NE(get.body().find(R"("encoding": "sq8")"), std::string::npos) << get.body();
+
+  auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"a","embedding":[1,256,52]},{"id":"b","embedding":[300,300,300]}],"commit":{}})");
+  ASSERT_EQ(200, update.result_int()) << update.body();
+
+  auto search = httpRequest(port(), http::verb::post, "/collections/main/_search",
+      R"({"query":{"knn":{"field":"embedding","query":[0,255,50],"k":1,"exact":true}},)"
+      R"("fields":["id","embedding"]})");
+  ASSERT_EQ(200, search.result_int()) << search.body();
+  EXPECT_NE(search.body().find(R"("id":"a")"), std::string::npos) << search.body();
+  EXPECT_NE(search.body().find(R"("embedding":[1,256,52])"), std::string::npos)
+      << search.body();
+
+  auto bad = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"fields":{"title_s2":{"type":"string","encoding":"f16"}}})");
+  EXPECT_EQ(400, bad.result_int()) << bad.body();
+}
+
 TEST_F(HttpApiTest, updateDeleteIds) {
   auto index = httpRequest(port(), http::verb::post, "/collections/main/_update",
       R"({"docs":[{"id":"u1","title_w":"delete token"},{"id":"u2","title_w":"delete token"}],"commit":{}})");
@@ -1219,6 +1578,61 @@ TEST_F(HttpApiTest, malformedUpdateJsonIs400) {
   EXPECT_NE(res.body().find(R"("error")"), std::string::npos) << res.body();
 }
 
+TEST_F(HttpApiTest, responsesReportTook) {
+  auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"t1"},{"id":"t2"}],"commit":{}})");
+  ASSERT_EQ(200, update.result_int()) << update.body();
+  EXPECT_NE(update.body().find(R"("took_us":)"), std::string::npos) << update.body();
+
+  // An operation named took_us survives both transport and comparison helpers.
+  auto named = httpRequest(port(), http::verb::post, "/collections/main/_search",
+      R"({"ops":{"took_us":{"top_docs":{"query":"id:t1","fields":["id"]}}}})");
+  ASSERT_EQ(200, named.result_int()) << named.body();
+  expectResponse(withCommit(R"({"ops":{"took_us":{"docs":[{"id":"t1"}]}}})"), named.body());
+
+  auto stream = httpRequest(port(), http::verb::post, "/collections/main/_update?commit=true",
+      "{\"id\":\"t3\"}\n{\"_end_\":{}}\n{\"id\":\"t4\"}\n{\"_end_\":{}}\n", "application/x-ndjson");
+  ASSERT_EQ(200, stream.result_int()) << stream.body();
+  auto acks = splitLines(stream.body());
+  ASSERT_EQ(3u, acks.size()) << stream.body();
+  for (const auto& ack : acks) {
+    glz::generic_i64 root;
+    ASSERT_FALSE(glz::read_json(root, ack)) << ack;
+    EXPECT_FALSE(root.contains("took_us")) << ack;
+  }
+
+  // Only the final line of a batched search carries took_us.
+  auto search = httpRequest(port(), http::verb::post, "/collections/main/_search",
+      R"({"query":{"all":true},"limit":-1,"batch_size":1,"fields":["id"]})");
+  ASSERT_EQ(200, search.result_int()) << search.body();
+  auto lines = splitLines(search.body());
+  ASSERT_GT(lines.size(), 1u) << search.body();
+  for (size_t i = 0; i < lines.size(); i++) {
+    EXPECT_EQ(i + 1 == lines.size(), lines[i].find(R"("took_us":)") != std::string::npos) << lines[i];
+  }
+}
+
+TEST_F(HttpApiTest, searchErrorsReportTook) {
+  helper.index(flatdoc("id", "floor"), UpdateMessage::COMMIT);
+  auto future = helper.getIndexWriter()->snapshots.snapshot()->id;
+  future.index_gen++;
+  for (const char* format : {"", "&format=docs"}) for (bool pretty : {false, true}) {
+    auto target = "/collections/main/_search?min_commit=" + future.token() +
+        "&min_commit_timeout_ms=10" + format + (pretty ? "&pretty" : "");
+    auto response = httpRequest(port(), http::verb::post, target,
+        R"({"request_id":"timed-error","query":"*:*"})");
+    ASSERT_EQ(503, response.result_int()) << response.body();
+    EXPECT_EQ("application/json", response[http::field::content_type]);
+    expectJsonObject(response.body(), pretty && std::string_view(format).empty());
+    glz::generic_i64 root;
+    ASSERT_FALSE(glz::read_json(root, response.body())) << response.body();
+    EXPECT_EQ("timed-error", root["request_id"].get_string());
+    EXPECT_EQ("stale_replica", root["error"]["code"].get_string());
+    ASSERT_TRUE(root.contains("took_us")) << response.body();
+    EXPECT_GE(root["took_us"].get<int64_t>(), 10000);
+  }
+}
+
 TEST_F(HttpApiTest, updateResponseUsesSnakeCase) {
   auto res = httpRequest(port(), http::verb::post, "/collections/main/_update",
       R"({"request_id":"req-1","docs":[{"id":"shape1","title_w":"shape"}],"commit":{}})");
@@ -1228,7 +1642,7 @@ TEST_F(HttpApiTest, updateResponseUsesSnakeCase) {
 }
 
 TEST_F(HttpApiTest, bufferedMaxSegmentsCommitDurablyPublishesMergedLayout) {
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   for (int i = 0; i < 3; i++) {
     helper.index(flatdoc("id", "http-buffered-merge-" + std::to_string(i)), UpdateMessage::COMMIT);
   }
@@ -1241,7 +1655,7 @@ TEST_F(HttpApiTest, bufferedMaxSegmentsCommitDurablyPublishesMergedLayout) {
 }
 
 TEST_F(HttpApiTest, ndjsonEndMaxSegmentsCommitDurablyPublishesMergedLayout) {
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   for (int i = 0; i < 3; i++) {
     helper.index(flatdoc("id", "http-ndjson-merge-" + std::to_string(i)), UpdateMessage::COMMIT);
   }
@@ -1440,7 +1854,7 @@ TEST_F(HttpApiTest, countLimit) {
     EXPECT_EQ(200, res.result_int()) << res.body();
     return res.body();
   };
-  for (auto limit : {"-1", "5", "100"}) {
+  for (auto limit : {"-1", "-2", "5", "100"}) {
     auto exact = search(limit);
     EXPECT_NE(std::string::npos, exact.find(R"("found":30,"docs")")) << exact;
     EXPECT_EQ(std::string::npos, exact.find("found_gte")) << exact;
@@ -1452,7 +1866,7 @@ TEST_F(HttpApiTest, countLimit) {
       R"({"query":"*:*","fields":["id"],"filter":["title_w:counttoken AND title_w:keep"]})");
   ASSERT_EQ(200, bounded.result_int()) << bounded.body();
   EXPECT_NE(std::string::npos, bounded.body().find(R"("found":5,"found_gte":true)")) << bounded.body();
-  auto invalid = httpRequest(port(), http::verb::get, "/collections/main/_search?count_limit=-2");
+  auto invalid = httpRequest(port(), http::verb::get, "/collections/main/_search?count_limit=-3");
   EXPECT_EQ(400, invalid.result_int()) << invalid.body();
 }
 
@@ -1483,6 +1897,36 @@ TEST_F(HttpApiTest, ndjsonStreamFlushesMultipleBatches) {
   ASSERT_EQ(200, hreq.status()) << hreq.rawResponse();
   EXPECT_EQ((int64_t)kDocCount, hreq.found());
   EXPECT_EQ((std::size_t)kDocCount, hreq.ids().size()) << hreq.rawResponse();
+}
+
+TEST_F(HttpApiTest, ndjsonRecordBatchesSkipIntraRequestSplitting) {
+  LuxirConfig config;
+  config.server.workers = 4;
+  config.ingest.stream_batch_docs = 4;
+  config.index.parallel_update_chunk_docs = 1;
+  config.index.parallel_update_max_chunks = 2;
+  LuxirNode node(config);
+  auto writer = node.getCollection("main")->getShard()->getIndexWriter();
+  writer->setMergeFactor(100);
+  HttpServer localServer(node, 2, 0);
+  localServer.start();
+
+  // Each commit flushes one segment per inverter used by this request.
+  auto check = [&](std::string body, size_t segments, int liveDocs) {
+    auto update = httpRequest(localServer.getPort(), http::verb::post, "/collections/main/_update",
+                              std::move(body), "application/x-ndjson");
+    ASSERT_EQ(200, update.result_int()) << update.body();
+    auto reader = writer->snapshots.readers.getReader();
+    EXPECT_EQ(segments, reader->segments().size());
+    EXPECT_EQ(liveDocs, reader->liveDocs());
+  };
+
+  check(R"({"id":"a"})" "\n" R"({"id":"b"})" "\n"
+        R"({"id":"c"})" "\n" R"({"id":"d"})" "\n"
+        R"({"_end_":{"commit":{}}})" "\n", 1, 4);
+  check(R"({"id":"e"})" "\n" R"({"id":"f"})" "\n"
+        R"({"_end_":{"commit":{}}})" "\n", 2, 6);
+  check(R"({"_update_":{"docs":[{"id":"g"},{"id":"h"}],"commit":{}}})" "\n", 4, 8);
 }
 
 // A single group spanning multiple internal batches retains exactly kMaxRetainedIds
@@ -1557,7 +2001,7 @@ TEST_F(HttpApiTest, ndjsonPipelinedMatchesSerialIncludingOverwrites) {
 
     static constexpr int kIds = 12;
     static constexpr int kRounds = 20;
-    std::string overwriteBody = R"({"_update_":{"allow_dups":false}})" "\n";
+    std::string overwriteBody = R"({"_update_":{}})" "\n";
     for (int round = 0; round < kRounds; round++) {
       for (int id = 0; id < kIds; id++) {
         overwriteBody += R"({"id":"overwrite-)" + std::to_string(id) +
@@ -1594,8 +2038,8 @@ TEST_F(HttpApiTest, ndjsonPipelinedMatchesSerialIncludingOverwrites) {
 
   EXPECT_EQ((int64_t)128, serial.plainCount);
   EXPECT_EQ(serial.plainCount, pipelined.plainCount);
-  expectResponsesDifferOnlyByIncarnation(serial.plainResponse, pipelined.plainResponse);
-  expectResponsesDifferOnlyByIncarnation(serial.overwriteResponse, pipelined.overwriteResponse);
+  expectResponsesMatchApartFromIncarnation(serial.plainResponse, pipelined.plainResponse);
+  expectResponsesMatchApartFromIncarnation(serial.overwriteResponse, pipelined.overwriteResponse);
   EXPECT_EQ(serial.overwriteDocs, pipelined.overwriteDocs);
   ASSERT_EQ((std::size_t)12, pipelined.overwriteDocs.size());
   for (int id = 0; id < 12; id++) {
@@ -1641,7 +2085,50 @@ TEST_F(HttpApiTest, ndjsonPipelinedInputFailureDrainsSubmittedPrefix) {
   localServer.shutdown();
 }
 
-// Batches complete in stream order, but a batch frees its admission slot once
+TEST_F(HttpApiTest, ndjsonMalformedBatchReportsLaterBatchesThatFinishedFirst) {
+  LuxirConfig config;
+  config.server.workers = 4;
+  config.ingest.stream_batch_docs = 1;
+  config.ingest.max_inflight_batches = 2;
+  LuxirNode node(config);
+  CollectionHelper docs(node);
+  HttpServer localServer(node, 2, 0);
+  localServer.start();
+
+  // Keep the body open. EOF would install a barrier that already drains all results.
+  net::io_context ioc;
+  beast::tcp_stream stream(ioc);
+  stream.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)localServer.getPort()));
+  std::string header =
+      "POST /collections/main/_update HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\n"
+      "Content-Type: application/x-ndjson\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n";
+  net::write(stream, net::buffer(header));
+
+  SignalGate first("httpBatchIndexing", 1);
+  writeRawHttpChunk(stream, R"({"id":"bad","title_w":})" "\n");
+  ASSERT_TRUE(first.wait());
+  // The shard releases the second batch's body when it receives its completion.
+  SignalGate second("httpBatchBodyDestroyed");
+  writeRawHttpChunk(stream, R"({"id":"good"})" "\n");
+  ASSERT_TRUE(second.wait());
+  first.open();
+
+  beast::flat_buffer buffer;
+  http::response<http::string_body> response;
+  beast::error_code readError;
+  stream.expires_after(std::chrono::seconds(10));
+  http::async_read(stream, buffer, response, [&](beast::error_code ec, std::size_t) { readError = ec; });
+  ioc.run();
+  ASSERT_FALSE(readError) << readError.message();
+  ASSERT_EQ(400, response.result_int()) << response.body();
+  EXPECT_NE(std::string::npos, response.body().find("docs_indexed_so_far=1")) << response.body();
+  docs.commit();
+  EXPECT_EQ(1, docs.getIndexWriter()->snapshots.readers.getReader()->liveDocs());
+}
+
+// Results are folded in stream order, but a batch frees its admission slot once
 // it is indexed: a stalled batch must not hold back the batches behind it.
 TEST_F(HttpApiTest, ndjsonStalledBatchDoesNotHoldBackLaterBatches) {
   LuxirConfig config;
@@ -1862,7 +2349,7 @@ TEST_F(HttpApiTest, ndjsonHeaderNoopPreservesSingleBatchAndPipelineParity) {
   ASSERT_TRUE(serial.updateVersion.has_value()) << serial.response;
   EXPECT_EQ((int64_t)1, *serial.updateVersion) << serial.response;
   EXPECT_EQ((int64_t)2, serial.found);
-  expectResponsesDifferOnlyByIncarnation(serial.response, pipelined.response);
+  expectResponsesMatchApartFromIncarnation(serial.response, pipelined.response);
   EXPECT_EQ(serial.updateVersion, pipelined.updateVersion);
   EXPECT_EQ(serial.found, pipelined.found);
 }
@@ -1955,14 +2442,17 @@ TEST_F(HttpApiTest, expectContinueReleasesTheBody) {
   LuxirNode node(config);
   HttpServer localServer(node, 2, 0);
   localServer.start();
+  HttpServer searchServer(node, 1, 0);
+  searchServer.listen("127.0.0.1", ListenerRole::SEARCH);
+  searchServer.start();
 
   // The status of each response, sending the body only after a 100; 0 for a
   // response that does not arrive.
-  auto exchange = [&](const char* contentType, std::string body) {
+  auto exchange = [&](const char* contentType, std::string body, HttpServer& server) {
     net::io_context cioc;
     beast::tcp_stream stream(cioc);
     tcp::resolver resolver(cioc);
-    stream.connect(resolver.resolve("127.0.0.1", std::to_string(localServer.getPort())));
+    stream.connect(resolver.resolve("127.0.0.1", std::to_string(server.getPort())));
     http::request<http::string_body> request{http::verb::post, "/collections/expect/_update", 11};
     request.set(http::field::host, "127.0.0.1");
     request.set(http::field::content_type, contentType);
@@ -1991,11 +2481,12 @@ TEST_F(HttpApiTest, expectContinueReleasesTheBody) {
   };
 
   EXPECT_EQ(std::vector<unsigned>({100, 200}),
-            exchange("application/json", R"({"docs":[{"id":"e1","title_w":"expectcontinue"}],"commit":{}})"));
+            exchange("application/json", R"({"docs":[{"id":"e1","title_w":"expectcontinue"}],"commit":{}})", localServer));
   EXPECT_EQ(std::vector<unsigned>({100, 200}),
             exchange("application/x-ndjson", R"({"id":"e2","title_w":"expectcontinue"})" "\n"
-                                             R"({"_end_":{"commit":{}}})" "\n"));
-  EXPECT_EQ(std::vector<unsigned>({413}), exchange("application/json", std::string(8192, ' ')));
+                                             R"({"_end_":{"commit":{}}})" "\n", localServer));
+  EXPECT_EQ(std::vector<unsigned>({413}), exchange("application/json", std::string(8192, ' '), localServer));
+  EXPECT_EQ(std::vector<unsigned>({404}), exchange("application/x-ndjson", R"({"id":"e3"})" "\n", searchServer));
 
   HttpReq query(localServer.getPort());
   query.collection("expect").matchQuery("title_w", "expectcontinue").fields({"id"}).limit(10).withStats().execute();
@@ -2111,6 +2602,7 @@ TEST_F(HttpApiTest, ndjsonNoGroupReturnsOneLine) {
   auto lines = splitLines(update.body());
   ASSERT_EQ(1u, lines.size()) << update.body();
   EXPECT_NE(lines[0].find(R"("update_version")"), std::string::npos) << update.body();
+  EXPECT_NE(lines[0].find(R"("writer_epoch")"), std::string::npos) << update.body();
 }
 
 TEST_F(HttpApiTest, ndjsonCheckpointMarkerEmitsLineMidStream) {
@@ -2278,7 +2770,7 @@ TEST_F(HttpApiTest, ndjsonUpdateControlDecodesFullRequestAndInlineDeletes) {
   ASSERT_EQ(200, seed.result_int()) << seed.body();
 
   std::string body =
-      R"({"_update_":{"allow_dups":true,"return_ids":true}})" "\n"
+      R"({"_update_":{"return_ids":true}})" "\n"
       R"({"id":"dup-full","title_w":"fulldecode one"})" "\n"
       R"({"id":"dup-full","title_w":"fulldecode two"})" "\n"
       R"({"_update_":{"delete_ids":["del-mid"],"commit":{}}})" "\n";
@@ -2295,7 +2787,7 @@ TEST_F(HttpApiTest, ndjsonUpdateControlDecodesFullRequestAndInlineDeletes) {
   dupReq.collection("main").matchQuery("title_w", "fulldecode").fields({"id"})
       .limit(10).withStats().execute();
   ASSERT_EQ(200, dupReq.status()) << dupReq.rawResponse();
-  // Local id collisions keep the later document, including with allow_dups.
+  // Local id collisions keep the later document.
   EXPECT_EQ((int64_t)1, dupReq.found()) << dupReq.rawResponse();
 
   HttpReq delReq(port());
@@ -2454,7 +2946,7 @@ TEST_F(HttpApiTest, jsonUrlCommitOverridesDeferredBodyCommit) {
 }
 
 TEST_F(HttpApiTest, jsonUrlCommitKeepsBodyCommitOptions) {
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   for (int i = 0; i < 3; i++) {
     helper.index(flatdoc("id", "http-url-commit-merge-" + std::to_string(i)), UpdateMessage::COMMIT);
   }
@@ -2647,8 +3139,7 @@ TEST_F(HttpApiTest, rootShorthand) {
   HttpReq full(port());
   full.matchQuery("status_s", "active").fields({"id"}).execute();
   ASSERT_EQ(200, full.status());
-  EXPECT_EQ(explicitQuery(res.body()),
-            full.rawResponse());
+  expectResponse(explicitQuery(res.body()), full.rawResponse());
   EXPECT_EQ(2u, idsOf(full.getDocs()).size());
 
   // an unknown root key is rejected with a client-facing error
@@ -2723,7 +3214,7 @@ TEST_F(HttpApiTest, urlOverlaysPreserveExplicitResponseShape) {
   for (const char* body : {"{}", R"({"time_zone":"UTC"})", R"({"query":"id:1"})"}) {
     auto res = httpRequest(port(), http::verb::post, target, body);
     ASSERT_EQ(200, res.result_int()) << res.body();
-    EXPECT_EQ(withCommit("{\"docs\":[{\"id\":\"1\"}]}\n"), res.body());
+    expectResponse(withCommit("{\"docs\":[{\"id\":\"1\"}]}\n"), res.body());
   }
   for (const char* body : {R"({"ops":{"q":{"top_docs":{}}}})",
                            R"json({"ops":{"q":{"top_docs":{}},"metric":"sum(1)"}})json"}) {
@@ -2799,8 +3290,7 @@ TEST_F(HttpApiTest, explainRequestEcho) {
   auto direct = httpRequest(port(), http::verb::post, "/collections/main/_search", body);
   auto viaEcho = httpRequest(port(), http::verb::post, "/collections/main/_search", canonical);
   ASSERT_EQ(200, viaEcho.result_int()) << viaEcho.body();
-  EXPECT_EQ(explicitQuery(direct.body()),
-            viaEcho.body());
+  expectResponse(explicitQuery(direct.body()), viaEcho.body());
 
   // Fixpoint: echoing the echo is byte-identical.
   auto echo2 = httpRequest(port(), http::verb::post,
@@ -2878,7 +3368,7 @@ TEST_F(HttpApiTest, searchPostUrlOverlayWins) {
       R"({"query":"title_w:foundation","limit":0,"fields":["id"]})");
   auto urlOnly = httpRequest(port(), http::verb::get, target);
   ASSERT_EQ(200, overlaid.result_int()) << overlaid.body();
-  EXPECT_EQ(urlOnly.body(), overlaid.body());
+  expectResponse(urlOnly.body(), overlaid.body());
 }
 
 TEST_F(HttpApiTest, searchUrlOverlayPreservesSiblingOps) {
@@ -2915,8 +3405,7 @@ TEST_F(HttpApiTest, searchUrlOverlayEchoPostbackEquivalent) {
   ASSERT_EQ(200, echo.result_int()) << echo.body();
   auto postback = httpRequest(port(), http::verb::post, "/collections/main/_search", echo.body());
   ASSERT_EQ(200, postback.result_int()) << postback.body();
-  EXPECT_EQ(explicitQuery(direct.body()),
-            postback.body());
+  expectResponse(explicitQuery(direct.body()), postback.body());
 
   auto echo2 = httpRequest(port(), http::verb::post,
       "/collections/main/_search?explain=request", echo.body());
@@ -3055,14 +3544,14 @@ TEST_F(HttpApiTest, searchUrlSemanticValidationMatchesBody) {
   auto bodyZone = httpRequest(port(), http::verb::post, "/collections/main/_search",
       R"({"time_zone":"Not/A/Zone","limit":0})");
   EXPECT_EQ(bodyZone.result_int(), urlZone.result_int());
-  EXPECT_EQ(bodyZone.body(), urlZone.body());
+  expectResponse(bodyZone.body(), urlZone.body());
 
   auto urlParallel = httpRequest(port(), http::verb::get,
       "/collections/main/_search?max_parallel=2&limit=0");
   auto bodyParallel = httpRequest(port(), http::verb::post, "/collections/main/_search",
       R"({"max_parallel":2,"limit":0})");
   EXPECT_EQ(bodyParallel.result_int(), urlParallel.result_int());
-  EXPECT_EQ(bodyParallel.body(), urlParallel.body());
+  expectResponse(bodyParallel.body(), urlParallel.body());
 }
 
 TEST_F(HttpApiTest, searchUrlTopDocsQMaterializationRule) {
@@ -3313,6 +3802,39 @@ TEST_F(HttpApiTest, schemaSetGetRoundTrip) {
   ASSERT_EQ(200, replaceBack.result_int()) << replaceBack.body();
   ASSERT_FALSE(glz::read_json(written, replaceBack.body()));
   EXPECT_EQ(glz::write_json(written["schema"]).value(), glz::write_json(fetched).value());
+}
+
+TEST_F(HttpApiTest, schemaSynonymViewsAndExpectedGeneration) {
+  auto resolved = [&] {
+    return httpRequest(port(), http::verb::get, "/collections/main/_schema?view=resolved");
+  };
+  auto before = resolved();
+  ASSERT_EQ(200, before.result_int()) << before.body();
+  glz::generic_sorted_u64 view;
+  ASSERT_FALSE(glz::read_json(view, before.body()));
+  auto path = std::format("/collections/main/_schema?expected_generation={}", view["generation"].get<uint64_t>());
+  auto response = httpRequest(port(), http::verb::post, path,
+      R"({"synonyms":{"products":[["couch","sofa"],{"from":"hp","to":["hewlett packard"],"weight":0.5}],"empty":[]}})");
+  ASSERT_EQ(200, response.result_int()) << response.body();
+  auto stale = httpRequest(port(), http::verb::post, path, R"({"synonyms":{"products":[]}})");
+  EXPECT_EQ(409, stale.result_int()) << stale.body();
+  EXPECT_NE(std::string::npos, stale.body().find("schema_generation_conflict"));
+  auto malformed = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"synonyms":{"products":[["couch","sofa"],{"from":42,"to":"sofa"}]}})");
+  EXPECT_EQ(400, malformed.result_int()) << malformed.body();
+  auto get = httpRequest(port(), http::verb::get, "/collections/main/_schema");
+  ASSERT_EQ(200, get.result_int()) << get.body();
+  auto effective = resolved();
+  ASSERT_EQ(200, effective.result_int()) << effective.body();
+  glz::generic_sorted_u64 authored, written;
+  ASSERT_FALSE(glz::read_json(authored, get.body()));
+  ASSERT_FALSE(glz::read_json(written, response.body()));
+  ASSERT_FALSE(glz::read_json(view, effective.body()));
+  EXPECT_FALSE(authored.contains("generation"));
+  EXPECT_EQ(view["generation"].get<uint64_t>(), written["generation"].get<uint64_t>());
+  EXPECT_EQ(glz::write_json(authored["synonyms"]).value(), glz::write_json(view["synonyms"]).value());
+  EXPECT_EQ(2u, authored["synonyms"]["products"].get<glz::generic_sorted_u64::array_t>().size());
+  EXPECT_TRUE(authored["synonyms"]["empty"].get<glz::generic_sorted_u64::array_t>().empty());
 }
 
 TEST_F(HttpApiTest, schemaBodiesRetainVariantDefaultsAcrossAsyncDispatch) {
@@ -3878,6 +4400,14 @@ TEST_F(HttpApiTest, docsFormatWarningsForceHeader) {
   EXPECT_NE(std::string::npos, lines[0].find(R"({"_header_":{"warnings":)")) << res.body();
   EXPECT_NE(std::string::npos, lines[0].find("phrase_slop_inapplicable")) << res.body();
   EXPECT_EQ(R"({"id":"w1"})", lines[1]);
+
+  // Each operation has its own on its first header, whichever comes first.
+  res = httpRequest(port(), http::verb::post, "/collections/http_docs_warn/_search?format=docs",
+      R"({"ops":{"a":{"top_docs":{"query":"tag_s:v"}},"b":{"top_docs":{"query":{"simple_query":{"q":"\"v\"~2","fields":["tag_s"]}}}}}})");
+  ASSERT_EQ(200, res.result_int()) << res.body();
+  lines = splitLines(res.body());
+  EXPECT_EQ(1, std::ranges::count(lines, std::string(R"({"_header_":{"op":"a"}})"))) << res.body();
+  EXPECT_EQ(1, std::ranges::count_if(lines, [](const auto& line) { return line.starts_with(R"({"_header_":{"op":"b","warnings":)"); })) << res.body();
 }
 
 // Zero matches: pure mode returns an empty 200 body; with count_limit the body
@@ -3962,63 +4492,102 @@ TEST_F(HttpApiTest, docsFormatRoundTripsIntoIngest) {
 // server-side buffering.  A private server with a tiny stream buffer forces
 // the emitter to pause (observable via streamPauseCount) while the client
 // withholds reads; draining the response resumes it and every doc arrives.
-TEST_F(HttpApiTest, backpressurePausesEmitter) {
-  LuxirTest::clearCollection("http_bp");
-  CollectionHelper ch("http_bp");
+static std::string expectBackpressureDrains(HttpServer& server, const std::string& body,
+                                     size_t expectedDocs) {
+  SCOPED_TRACE(body);
+  net::io_context cioc;
+  tcp::socket sock(cioc);
+  sock.open(tcp::v4());
+  // Small receive buffer (set before connect) so the kernel absorbs little
+  // and the server's write queue backs up quickly.
+  sock.set_option(net::socket_base::receive_buffer_size(8192));
+  sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"),
+                             (unsigned short)server.getPort()));
+
+  int64_t pausesBefore = streamPauseCount.load();
+
+  http::request<http::string_body> req(http::verb::post, "/collections/http_bp/_search", 11);
+  req.set(http::field::host, "127.0.0.1");
+  req.set(http::field::content_type, "application/json");
+  req.body() = body;
+  req.prepare_payload();
+  http::write(sock, req);
+
+  // Withhold reads until the connection backs up and the emitter parks.
+  bool paused = false;
+  for (int i = 0; i < 400 && !paused; i++) {
+    paused = streamPauseCount.load() > pausesBefore;
+    if (!paused) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  EXPECT_TRUE(paused);
+
+  beast::flat_buffer buffer;
+  http::response<http::string_body> res;
+  http::read(sock, buffer, res);
+  EXPECT_EQ(200, res.result_int());
+
+  // Every doc arrived once the client drained the stream.
+  size_t count = 0;
+  std::string_view text = res.body();
+  for (size_t pos = 0; (pos = text.find(R"("id":"bp)", pos)) != std::string_view::npos; pos++) count++;
+  EXPECT_EQ(expectedDocs, count);
+
+  beast::error_code ec;
+  sock.shutdown(tcp::socket::shutdown_both, ec);
+  return res.body();
+}
+
+static std::vector<Doc> backpressureDocs() {
   std::string pad(400, 'x');
   std::vector<Doc> docs;
   for (int i = 0; i < 2000; i++) {
-    docs.push_back(flatdoc("id", "bp" + std::to_string(i), "pad_s", pad));
+    docs.push_back(flatdoc("id", "bp" + std::to_string(i), "pad_s", pad,
+                           "k_s", i % 2 ? "odd" : "even"));
   }
-  ASSERT_TRUE(ch.indexAll(docs, UpdateMessage::COMMIT).success);
+  return docs;
+}
+
+TEST_F(HttpApiTest, backpressurePausesEmitter) {
+  LuxirTest::clearCollection("http_bp");
+  CollectionHelper ch("http_bp");
+  ASSERT_TRUE(ch.indexAll(backpressureDocs(), UpdateMessage::COMMIT).success);
 
   HttpServer bpServer(*LuxirTest::luxirNode, 2, 0, /*streamBufferBytes=*/4096);
   bpServer.start();
 
-  // All three dispatch lanes pause and drain: the default (0) parks and
-  // resumes on the connection shard; 1 and -1 re-enqueue their resumes onto
-  // the arena (HttpSearchRequest::resumeWhenDrained's arena-lane wrapper).
-  for (std::string mp : {"0", "1", "-1"}) {
-    net::io_context cioc;
-    tcp::socket sock(cioc);
-    sock.open(tcp::v4());
-    // Small receive buffer (set before connect) so the kernel absorbs little
-    // and the server's write queue backs up quickly.
-    sock.set_option(net::socket_base::receive_buffer_size(8192));
-    sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"),
-                               (unsigned short)bpServer.getPort()));
+  expectBackpressureDrains(bpServer,
+      R"({"query":{"all":true},"limit":-1,"batch_size":100,"fields":["id","pad_s"]})",
+      2000);
+  bpServer.shutdown();
+}
 
-    int64_t pausesBefore = streamPauseCount.load();
-
-    http::request<http::string_body> req(http::verb::post, "/collections/http_bp/_search", 11);
-    req.set(http::field::host, "127.0.0.1");
-    req.set(http::field::content_type, "application/json");
-    req.body() = R"({"query":{"all":true},"limit":-1,"batch_size":100,"max_parallel":)" +
-        mp + R"(,"fields":["id","pad_s"]})";
-    req.prepare_payload();
-    http::write(sock, req);
-
-    // Withhold reads until the connection backs up and the emitter parks.
-    bool paused = false;
-    for (int i = 0; i < 400 && !paused; i++) {
-      paused = streamPauseCount.load() > pausesBefore;
-      if (!paused) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+TEST_F(HttpApiTest, adaptiveZeroMatchesSerialAfterBackpressure) {
+  LuxirTest::clearCollection("http_bp");
+  FanoutGrainGuard grain(1);
+  CollectionHelper ch("http_bp");
+  ch.getIndexWriter()->setMergeFactor(100);
+  auto docs = backpressureDocs();
+  for (size_t first = 0; first < docs.size(); first += 400) {
+    ASSERT_TRUE(ch.indexAll(std::span<const Doc>(docs).subspan(first, 400),
+                           UpdateMessage::COMMIT).success);
+  }
+  ASSERT_EQ(5u, ch.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+  HttpServer bpServer(*luxirNode, 2, 0, /*streamBufferBytes=*/4096);
+  bpServer.start();
+  std::string serial;
+  for (int parallel : {-2, 0}) {
+    auto body = expectBackpressureDrains(bpServer,
+        R"({"query":"k_s:odd k_s:even","limit":-1,"batch_size":100,"max_parallel":)"
+            + std::to_string(parallel) + R"(,"fields":["id","pad_s"]})", 2000);
+    if (parallel == -2) serial = std::move(body);
+    else {
+      auto expected = splitLines(serial);
+      auto actual = splitLines(body);
+      EXPECT_EQ(expected.size(), actual.size());
+      for (size_t i = 0; i < std::min(expected.size(), actual.size()); i++) {
+        expectResponse(expected[i], actual[i]);
+      }
     }
-    EXPECT_TRUE(paused) << "max_parallel=" << mp;
-
-    beast::flat_buffer buffer;
-    http::response<http::string_body> res;
-    http::read(sock, buffer, res);
-    EXPECT_EQ(200, res.result_int()) << "max_parallel=" << mp;
-
-    // Every doc arrived once the client drained the stream.
-    size_t count = 0;
-    std::string_view body = res.body();
-    for (size_t pos = 0; (pos = body.find(R"("id":"bp)", pos)) != std::string_view::npos; pos++) count++;
-    EXPECT_EQ(2000u, count) << "max_parallel=" << mp;
-
-    beast::error_code ec;
-    sock.shutdown(tcp::socket::shutdown_both, ec);
   }
   bpServer.shutdown();
 }
@@ -4095,6 +4664,44 @@ TEST_F(HttpApiTest, disconnectWhilePausedCancelsEmitter) {
   bpServer->shutdown();  // hangs if the paused request was stranded
   bpServer.reset();
   SUCCEED();
+}
+
+// Nothing reads the connection while a search runs; a client that resets it still stops the search.
+TEST_F(HttpApiTest, clientResetStopsItsSearch) {
+  using Reason = RequestControl::StopReason;
+  helper.index(flatdoc("id", "reset"), UpdateMessage::COMMIT);
+  std::atomic<bool> held{false};
+  std::promise<void> started;
+  std::promise<Reason> stopped;
+  Signal::listen("searchPrepare", [&](void* request, void*, void*) -> void* {
+    if (held.exchange(true)) return nullptr;
+    auto& control = static_cast<SearchRequest*>(request)->control;
+    started.set_value();
+    for (int i = 0; i < 2000 && control.observe() == Reason::NONE; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    stopped.set_value(control.observe());
+    return nullptr;
+  });
+
+  net::io_context cioc;
+  tcp::socket sock(cioc);
+  sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)port()));
+  http::request<http::string_body> req(http::verb::post, "/collections/main/_search", 11);
+  req.set(http::field::host, "127.0.0.1");
+  req.set(http::field::content_type, "application/json");
+  req.body() = R"({"max_parallel":1,"query":{"all":true}})";
+  req.prepare_payload();
+  http::write(sock, req);
+  EXPECT_EQ(std::future_status::ready, started.get_future().wait_for(std::chrono::seconds(10)));
+  beast::error_code ec;
+  sock.set_option(net::socket_base::linger(true, 0), ec);
+  sock.close(ec);
+  auto seen = stopped.get_future();
+  if (held.load()) {
+    EXPECT_EQ(Reason::EXTERNAL_STOP, seen.get());
+  }
+  Signal::unlisten("searchPrepare");
 }
 
 TEST_F(HttpApiTest, ndjsonCachedWriterFailsCleanlyAfterCollectionDelete) {
@@ -4204,7 +4811,7 @@ TEST_F(HttpApiTest, collectionResolutionStatusesAreUniform) {
   // Resolving after submission still uses the same pre-output HTTP status.
   auto search = httpRequest(port(), http::verb::get, "/collections/Bad-Name/_search");
   ASSERT_EQ(400, search.result_int()) << search.body();
-  EXPECT_NE(search.body().find(R"({"error":{"kind":"invalid_request","code":"invalid_collection_name")"),
+  EXPECT_NE(search.body().find(R"("error":{"kind":"invalid_request","code":"invalid_collection_name")"),
             std::string::npos) << search.body();
 
   // A well-formed name nothing answers to is not found.
@@ -4222,7 +4829,7 @@ TEST_F(HttpApiTest, searchFailureBeforeOutputUsesHttpStatus) {
   ASSERT_EQ(400, res.result_int()) << res.body();
   auto lines = splitLines(res.body());
   ASSERT_EQ(1u, lines.size()) << res.body();
-  EXPECT_NE(lines[0].find(R"({"request_id":"s1","error":{"kind":"invalid_request","code":"invalid_request","message":"max_parallel)"),
+  EXPECT_NE(lines[0].find(R"("error":{"kind":"invalid_request","code":"invalid_request","message":"max_parallel)"),
             std::string::npos) << res.body();
   EXPECT_EQ(lines[0].find(R"("docs")"), std::string::npos) << res.body();
 
@@ -4231,8 +4838,22 @@ TEST_F(HttpApiTest, searchFailureBeforeOutputUsesHttpStatus) {
   auto docs = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs",
       R"({"request_id":"s2","max_parallel":5,"ops":{"q":{"top_docs":{"query":"title_w:dune"}}}})");
   EXPECT_EQ(400, docs.result_int()) << docs.body();
-  EXPECT_NE(docs.body().find(R"({"request_id":"s2","error":{"kind":"invalid_request")"),
+  EXPECT_NE(docs.body().find(R"("error":{"kind":"invalid_request")"),
             std::string::npos) << docs.body();
+
+  // A degradation declared while parsing survives a later whole-request error.
+  helper.index(flatdoc("id", "warned", "title_w", "dune"), UpdateMessage::COMMIT);
+  for (const char* format : {"", "?format=docs"}) {
+    auto warned = httpRequest(port(), http::verb::post,
+        std::string("/collections/main/_search") + format,
+        R"({"query":{"simple_query":{"q":"dune~9","fields":["title_w"]}},"offset":-1})");
+    ASSERT_EQ(400, warned.result_int()) << warned.body();
+    glz::generic_i64 root;
+    ASSERT_FALSE(glz::read_json(root, warned.body())) << warned.body();
+    ASSERT_TRUE(root.contains("warnings")) << warned.body();
+    EXPECT_EQ("fuzzy_clamped", root["warnings"][0]["code"].get_string());
+    EXPECT_TRUE(root.contains("took_us")) << warned.body();
+  }
 }
 
 TEST_F(HttpApiTest, envelopeEchoesRequestId) {
@@ -4251,6 +4872,15 @@ TEST_F(HttpApiTest, envelopeEchoesRequestId) {
   auto lines = splitLines(docs.body());
   ASSERT_EQ(2u, lines.size()) << docs.body();
   EXPECT_EQ(R"({"_header_":{"request_id":"q10"}})", lines[0]) << docs.body();
+
+  // With several operations the header names its own as well.
+  auto ops = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs&request_id=q11",
+                         R"({"ops":{"a":{"top_docs":{"query":"title_w:requestid","fields":["id"]}},)"
+                         R"("b":{"top_docs":{"query":"title_w:requestid","fields":["id"]}}}})");
+  ASSERT_EQ(200, ops.result_int()) << ops.body();
+  lines = splitLines(ops.body());
+  ASSERT_EQ(4u, lines.size()) << ops.body();
+  EXPECT_TRUE(lines[0].starts_with(R"({"_header_":{"request_id":"q11","op":")")) << ops.body();
 }
 
 TEST_F(HttpApiTest, updateErrorsAreStructured) {
@@ -4444,12 +5074,71 @@ TEST_F(HttpApiTest, explainResolvedFieldVariantsKeepsRequestAndReportsPhysicalTa
   auto direct = httpRequest(port(), http::verb::post, "/collections/main/_search", body);
   auto replay = httpRequest(port(), http::verb::post, "/collections/main/_search", explainedRequest(echo));
   ASSERT_EQ(200, direct.result_int()) << direct.body();
-  EXPECT_EQ(explicitQuery(direct.body()),
-            replay.body());
+  expectResponse(explicitQuery(direct.body()), replay.body());
   auto again = httpRequest(port(), http::verb::post,
       "/collections/main/_search?explain=resolved", explainedRequest(echo));
   ASSERT_EQ(200, again.result_int()) << again.body();
   EXPECT_EQ(echo.body(), again.body());
+}
+
+TEST_F(HttpApiTest, explainResolvedSynonymsReportsTargetsByField) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_w", "sofa", "body_w", "couch"),
+      flatdoc("id", "2", "title_w", "bed couch")}, UpdateMessage::COMMIT).success);
+  auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"synonyms":{"products":[["couch","sofa"],["lamp","light"]]}})");
+  ASSERT_EQ(200, schema.result_int()) << schema.body();
+  auto echo = httpRequest(port(), http::verb::post, "/collections/main/_search?explain=resolved",
+      R"({"query":{"instant_query":{"q":"couch","fields":["title_w","body_w"],"typos":false,
+      "synonyms":["products",{"from":"couch","to":["couch bed","bed couch","stool"]}]}},"fields":["id"]})");
+  ASSERT_EQ(200, echo.result_int()) << echo.body();
+  glz::generic_i64 envelope;
+  ASSERT_FALSE(glz::read_json(envelope, echo.body()));
+  std::string notes;
+  ASSERT_FALSE(glz::write_json(envelope["resolved_fields"], notes));
+  for (auto line : {"set 'products' entry 1 for 'couch' at [0..1) in 'title_w': 'sofa'",
+                    "in 'body_w': 'sofa' (no live document)",
+                    "in 'title_w': 'couch bed' (no live document)",
+                    "in 'title_w': 'bed couch'\"",
+                    "in 'title_w': 'stool' (no live document)"}) {
+    EXPECT_TRUE(notes.contains(line)) << notes;
+  }
+  EXPECT_FALSE(notes.contains("lamp"));
+}
+
+TEST_F(HttpApiTest, searchListenerRelaxesWithPhraseSynonymsAndPins) {
+  auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"synonyms":{"places":[{"from":"metro","to":"new york"}]}})");
+  ASSERT_EQ(200, schema.result_int()) << schema.body();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "complete", "title_w", "new york map", "scope_s", "inside"),
+      flatdoc("id", "partial", "title_w", "new york", "scope_s", "inside"),
+      flatdoc("id", "pin", "title_w", "new york map", "scope_s", "outside")}, UpdateMessage::COMMIT).success);
+
+  HttpServer searchServer(helper.getNode(), 1, 0);
+  searchServer.listen("127.0.0.1", ListenerRole::SEARCH);
+  searchServer.start();
+  auto reply = httpRequest(searchServer.getPort(), http::verb::post, "/collections/main/_search", R"({
+    "query":{"instant_query":{"q":"metro map","fields":["title_w"],"synonyms":["places"],
+      "prefix":false,"typos":false,"spacing":false,
+      "relax":{"typos_below":0,"missing_below":4,"max_missing":1,"drop":"last"}}},
+    "filter":["scope_s:inside"],"pins":[{"id":"pin","at":2,"ignore":"filters"}],"explain_pins":true,
+    "highlight":{"fields":["title_w"]},"ops":{"scopes":{"field_facet":{"field":"scope_s"}}},
+    "fields":["id"],"document_format":"rows","count_limit":-1,"limit":4})");
+  ASSERT_EQ(200, reply.result_int()) << reply.body();
+  glz::generic_i64 body;
+  ASSERT_FALSE(glz::read_json(body, reply.body())) << reply.body();
+  EXPECT_EQ(3, body["found"].get<int64_t>());
+  EXPECT_EQ(2, body["found_complete"].get<int64_t>());
+  EXPECT_EQ(1, body["found_pinned"].get<int64_t>());
+  const auto& docs = body["docs"].get<glz::generic_i64::array_t>();
+  ASSERT_EQ(3u, docs.size());
+  EXPECT_EQ("complete", docs[0]["id"].get<std::string>());
+  EXPECT_EQ("pin", docs[1]["id"].get<std::string>());
+  EXPECT_EQ("partial", docs[2]["id"].get<std::string>());
+  const auto& snippets = docs[1]["_highlight_"]["title_w"].get<glz::generic_i64::array_t>();
+  ASSERT_EQ(1u, snippets.size());
+  EXPECT_TRUE(snippets[0].get<std::string>().contains("<em>new</em> <em>york</em>"));
+  EXPECT_TRUE(reply.body().contains(R"("pins":[{"id":"pin","at":2}])"));
+  EXPECT_TRUE(reply.body().contains(R"("buckets":[{"val":"inside","count":2},{"val":"outside","count":1}])"));
 }
 
 TEST_F(HttpApiTest, explainResolvedManyVariantTargetsStayInTheBody) {
@@ -4506,11 +5195,11 @@ TEST_F(HttpApiTest, ndjsonEofKeepsAllCommitOutcomesOnFailure) {
   CollectionHelper other(*luxirNode, "eof_failure_other");
   auto cleanup = scope_guard([&] { luxirNode->deleteCollection("eof_failure_other"); });
   auto writer = helper.getIndexWriter();
-  Signal::listen("manifestWritten", [&](void* source, void*, void*) -> void* {
-    if (source == writer.get()) throw FileIOException("commit failed");
+  Signal::listen("publishWritten", [&](void* source, void*, void*) -> void* {
+    if (source == &writer->dir.underlying()) throw FileIOException("commit failed");
     return nullptr;
   });
-  auto unlisten = scope_guard([] { Signal::unlisten("manifestWritten"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishWritten"); });
   for (bool multiple : {false, true}) {
     std::string body = "{\"id\":\"first\"}\n";
     if (multiple) body += "{\"_update_\":{\"collection\":\"eof_failure_other\"}}\n{\"id\":\"second\"}\n";
@@ -4646,7 +5335,7 @@ TEST_F(HttpApiTest, int64StringsApplyToEnvelopeAndDocumentStreams) {
       R"({"query":"*:*","fields":["stamp","when_dt"]})");
   auto explicitDefault = httpRequest(port(), http::verb::post, "/collections/main/_search",
       R"({"flags":[],"query":"*:*","fields":["stamp","when_dt"]})");
-  EXPECT_EQ(ordinary.body(), explicitDefault.body());
+  expectResponse(ordinary.body(), explicitDefault.body());
   EXPECT_NE(std::string::npos, ordinary.body().find(R"("stamp":1700000000123456789)"));
   auto rejected = httpRequest(port(), http::verb::post, "/collections/main/_search",
       R"({"ops":{"q":{"flags":["int64_str"],"top_docs":{}}}})");

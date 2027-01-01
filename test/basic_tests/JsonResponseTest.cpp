@@ -4,8 +4,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
+#include <limits>
 #include <string>
 
+#include "luxir/api/padded_input.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/server/JsonRequest.h"
 #include "test/CollectionHelper.h"
@@ -143,6 +146,27 @@ TEST_F(JsonResponseTest, stringFacetRowsAndOptionalMetadata) {
       renderOperations(req->responses[0]->proto));
 }
 
+TEST_F(JsonResponseTest, typedFacetTextAndSpan) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "cat_s", "Sci-Fi")}, UpdateMessage::COMMIT).success);
+  auto req = localReq(helper.getSearchEngine());
+  auto& list = req->collection("main").topDocs("q");
+  ASSERT_TRUE(api::read_json(list.rawOp(), R"({"top_docs":{"limit":0,"count_limit":0,
+      "query":{"instant_query":{"q":"cat:SC","fields":["title_un"],"prefix":false,
+      "qualifiers":{"cat":{"fields":["cat_s"],"filter":true}}}},
+      "ops":{"menu":{"typed_facet":{}}}}})", list.mr()));
+  req->execute(false);
+  ASSERT_OK(req);
+  auto json = renderOperations(req->responses.back()->proto);
+  EXPECT_TRUE(json.contains(R"("menu":{"buckets":[{"val":"Sci-Fi","count":1,"text":"\"Sci-Fi\""}],"typed":{"start":4,"end":6,"name":"cat"}})"))
+      << json;
+  std::vector<std::byte> wire;
+  ASSERT_TRUE(api::encode(req->responses.back()->proto, wire));
+  api::SearchResponse decoded;
+  ASSERT_TRUE(api::decode(decoded, api::copyToPaddedInput(wire, req->mr), req->mr));
+  EXPECT_EQ(json, renderOperations(decoded));
+}
+
 TEST_F(JsonResponseTest, executionProfileShape) {
   luxir::api::ExecutionProfilePiece piece;
   piece.kind = "segment";
@@ -160,10 +184,18 @@ TEST_F(JsonResponseTest, executionProfileShape) {
   op.name = "cats";
   op.pieces = {&piece, 1};
   luxir::api::SearchResponse resp;
-  resp.profile.emplace().ops = {&op, 1};
+  auto& profile = resp.profile.emplace();
+  profile.ops = {&op, 1};
+  profile.heap_bytes = 11;
+  profile.heap_peak_bytes = 29;
+  profile.pinned_bytes = 65536;
+  profile.pinned_peak_bytes = 131072;
+  profile.read_rounds = 2;
+  profile.read_ranges = 3;
+  profile.read_bytes = 4096;
 
   EXPECT_EQ(
-      R"({"profile":{"ops":[{"name":"cats","pieces":[{"kind":"segment","segment":2,"max_doc":11,"strategy":"hash","cardinality":64,"domain_size":1,"thread_id":123,"elapsed_us":7,"details":["all-docs domain, bulk column scan","want=hash, found=skinny"]}]}]}})",
+      R"({"profile":{"ops":[{"name":"cats","pieces":[{"kind":"segment","segment":2,"max_doc":11,"strategy":"hash","cardinality":64,"domain_size":1,"thread_id":123,"elapsed_us":7,"details":["all-docs domain, bulk column scan","want=hash, found=skinny"]}]}],"heap_bytes":11,"heap_peak_bytes":29,"pinned_bytes":65536,"pinned_peak_bytes":131072,"read_rounds":2,"read_ranges":3,"read_bytes":4096}})",
       renderSearchResponseBody(resp));
 }
 
@@ -184,6 +216,49 @@ TEST_F(JsonResponseTest, integerFacetPreservesZeroBucketId) {
   EXPECT_EQ(
       R"({"ops":{"prices":{"buckets":[{"val":0,"count":2},{"val":7,"count":1}]}}})",
       renderOperations(req->responses[0]->proto));
+}
+
+TEST_F(JsonResponseTest, floatingFacetIdsPreserveSignedZeroAndSelection) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll(std::array{
+    flatdoc("id", "negative", "price_f", -0.0f, "price_d", -0.0),
+    flatdoc("id", "positive", "price_f", 0.0f, "price_d", 0.0),
+    flatdoc("id", "infinite", "price_f", std::numeric_limits<float>::infinity(),
+            "price_d", std::numeric_limits<double>::infinity()),
+  }, UpdateMessage::COMMIT).success);
+
+  for (const char* field : {"price_f", "price_d"}) {
+    SCOPED_TRACE(field);
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").facet("f", field).limit(-1);
+    req->execute(false);
+    ASSERT_OK(req);
+    auto body = renderOperations(req->responses[0]->proto);
+    EXPECT_EQ(
+        R"({"ops":{"f":{"buckets":[{"val":-0.0,"count":1},{"val":0.0,"count":1},{"val":null,"count":1}]}}})",
+        body);
+
+    auto start = body.find("-0.0");
+    ASSERT_NE(std::string::npos, start);
+    auto selected = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::string(R"({"query":"*:*","limit":10,"count_limit":-1,"fields":["id"],"ops":{
+        "f":{"field_facet":{"field":")") + field + R"(","selected":)"
+        + body.substr(start, 4) + "}}}}", selected->rawRequest(), selected->mr);
+    selected->collection("main");
+    selected->execute(false);
+    ASSERT_OK(selected);
+    EXPECT_EQ(1, selected->getMatchCount());
+    EXPECT_CONTAINS_DOC(selected->getDocs(), flatdoc("id", "negative"));
+    const auto& facet = *selected->docList()->ops.at("f")->facetResult();
+    std::visit([](const auto& ids) {
+      using T = std::decay_t<decltype(ids)>;
+      if constexpr (std::is_same_v<T, api::ColFloat> || std::is_same_v<T, api::ColDouble>) {
+        ASSERT_EQ(3u, ids.v.size());
+        EXPECT_TRUE(std::signbit(ids.v[0]));
+        EXPECT_FALSE(std::signbit(ids.v[1]));
+      } else FAIL() << "expected floating bucket IDs";
+    }, facet.bucket_ids->kind);
+  }
 }
 
 TEST_F(JsonResponseTest, rangeFacetRowsUseIntegerBounds) {
@@ -224,7 +299,7 @@ TEST_F(JsonResponseTest, rangeFacetRowsUseFloatingBounds) {
     ASSERT_OK(req);
 
     EXPECT_EQ(
-        R"({"ops":{"prices":{"buckets":[{"val":[-0.5,0],"count":1},{"val":[0,0.5],"count":2},{"val":[0.5,0.75],"count":0}]}}})",
+        R"({"ops":{"prices":{"buckets":[{"val":[-0.5,0.0],"count":1},{"val":[0.0,0.5],"count":2},{"val":[0.5,0.75],"count":0}]}}})",
         renderOperations(req->responses[0]->proto));
   }
 }
@@ -290,7 +365,9 @@ TEST_F(JsonResponseTest, wholeDomainStatsStayUnderOpsWithoutDocs) {
   req->execute(false);
   ASSERT_OK(req);
 
-  EXPECT_EQ(R"({"ops":{"average":20,"empty":null,"empty_sum":null,"total":40}})",
+  // average and total read one column, so they run as one op and are emitted
+  // together.
+  EXPECT_EQ(R"({"ops":{"average":20.0,"total":40,"empty":null,"empty_sum":null}})",
             renderOperations(req->responses[0]->proto));
 }
 
@@ -441,7 +518,7 @@ TEST_F(JsonResponseTest, integerStringOptionCoversDocsHeadersAndScalarCounts) {
   auto& docs = api::build::opsSlot(response.ops, 1, "q", mr)->kind.emplace<api::DocList>();
   docs.found = INT64_MAX;
   docs.found_docs = 1;
-  auto runs = renderDocRuns(response, {.int64Str = true});
+  auto runs = renderDocRuns(response, false, {.int64Str = true});
   ASSERT_EQ(1u, runs.size());
   DocLinesState state;
   std::string marker;
@@ -470,7 +547,7 @@ TEST_F(JsonResponseTest, integerStringOptionCoversFacetBoundsGroupKeysAndRanks) 
                     R"("metric":"9007199254740992")"}) {
     EXPECT_NE(std::string::npos, text.find(part)) << text;
   }
-  auto runs = renderDocRuns(response, {.int64Str = true});
+  auto runs = renderDocRuns(response, false, {.int64Str = true});
   ASSERT_EQ(1u, runs.size());
   EXPECT_NE(std::string::npos, runs[0].body.find(R"("rank":["9007199254740992"])"));
 }

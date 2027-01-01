@@ -10,7 +10,9 @@
 #include <typeindex>
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 
+#include "CatalogSummaryView.h"
 #include "Query.h"
 #include "AllQuery.h"
 #include "BoostQuery.h"
@@ -52,10 +54,11 @@ public:
     R3_REQUIRED_DISJUNCTION_HOIST = 1u << 2,
     R4_SINGLE_CLAUSE_UNWRAP = 1u << 3,
     R5_MATCH_ALL_ELIMINATE = 1u << 4,
+    R6_FILTERS_BELOW = 1u << 5,
   };
 
-  // Snapshot of the query-pointer plan immediately before duplicate removal
-  // and weight creation. It deliberately exposes no child Query pointers.
+  // Snapshot of the normalized query-pointer plan before scoring duplicate
+  // merging and weight creation. It deliberately exposes no child Query pointers.
   struct NormalizeTestView {
     size_t mandatoryCount = 0;
     size_t optionalCount = 0;
@@ -98,6 +101,30 @@ private:
         minShouldMatch(query.minShouldMatch) {}
   };
 
+  static int32_t filterWeightFlags(int32_t flags) {
+    return flags & ~(NEED_SCORES | ALLOW_PRUNING);
+  }
+
+  static int32_t exclusionWeightFlags(int32_t flags) {
+    return filterWeightFlags(flags) | EXCLUSION_WINDOW_FILL;
+  }
+
+  struct MandatoryWeightMode {
+    int32_t flags;
+    bool contributes;
+  };
+
+  static MandatoryWeightMode mandatoryWeightMode(const Query& query, int32_t flags) {
+    bool contributes = (flags & NEED_SCORES) != 0
+        && luxir::scoreProfile(query).kind != ScoreProfile::Kind::AUTO_UNIFORM;
+    return {contributes ? flags : flags & ~NEED_SCORES, contributes};
+  }
+
+  static bool mandatoryCacheEnabled(const IndexReader& reader) {
+    auto* cache = reader.filterCache();
+    return !disableMandatoryCacheForTests && cache && cache->enabled();
+  }
+
   struct CompiledBoolean {
     std::span<Query*> mandatory;
     std::span<Query*> optional;
@@ -107,10 +134,17 @@ private:
     Query* singleChild = nullptr;
     uint32_t ruleMask = 0;
 
+    // A weight may also compile a generated Boolean outside the validated tree.
+    bool validated = false;
+
     bool dropsOptional(bool needsScores) const {
       return !disableUnscoredOptionalDropForTests && !needsScores
           && (!mandatory.empty() || !filter.empty())
           && minShouldMatch < 1;
+    }
+
+    std::span<Query*> optionalForWeight(int32_t flags) const {
+      return dropsOptional((flags & NEED_SCORES) != 0) ? std::span<Query*>{} : optional;
     }
 
     // The one clause that alone determines unscored membership, or null.
@@ -130,6 +164,20 @@ private:
     BooleanQuery* query = nullptr;
     float boost = 1.0f;
   };
+
+  static void deduplicateMembership(ClauseList& clauses) {
+    if (clauses.size() < 2) return;
+    boost::unordered_flat_set<Query*> pointers;
+    boost::unordered_flat_set<FilterKey, FilterKeyHash> keys;
+    auto end = std::remove_if(clauses.begin(), clauses.end(), [&](Query* clause) {
+      if (!pointers.insert(clause).second) return true;
+      FilterKeyBuilder builder;
+      auto scope = clause->appendFilterKey(builder, {});
+      if (scope == FilterKeyScope::UNCACHEABLE) return false;
+      return !keys.insert(std::move(builder).finishStructural(scope, {})).second;
+    });
+    clauses.erase(end, clauses.end());
+  }
 
   static TransparentBoolean transparentBoolean(Query* query,
                                                 bool allowConstantScore) {
@@ -182,6 +230,26 @@ private:
         && query.filter.empty() && query.minShouldMatch <= 1;
   }
 
+  static bool anyLogicalConsumer(std::span<Query* const> clauses, DomainConsumer match = DomainConsumer::ANY) {
+    return std::ranges::any_of(clauses, [match](const Query* clause) {
+      return luxir::logicalConsumesDomain(*clause, match);
+    });
+  }
+
+  static bool changesConsumerPrepareStage(const BooleanQuery& inner,
+                                          const NormalizedBoolean& plan, size_t slot,
+                                          bool parentIsFilter) {
+    // Filter children read the incoming domain. Inlining moves their required
+    // clauses to that stage, but leaves their filters and exclusions there.
+    if (parentIsFilter) return anyLogicalConsumer(inner.mandatory);
+    if (anyLogicalConsumer(inner.filter) || anyLogicalConsumer(inner.prohibited)) return true;
+    // Hoisting a predicate would narrow the input of a required or optional sibling.
+    if (inner.filter.empty() && inner.prohibited.empty()) return false;
+    std::span<Query* const> required = plan.mandatory;
+    return anyLogicalConsumer(required.first(slot))
+        || anyLogicalConsumer(required.subspan(slot + 1)) || anyLogicalConsumer(plan.optional);
+  }
+
   static void normalizeRequiredList(NormalizedBoolean& plan, ClauseList& parents,
                                     bool parentIsFilter, MemPool& pool) {
     size_t i = 0;
@@ -189,7 +257,11 @@ private:
       TransparentBoolean child = transparentBoolean(
         parents[i], /*allowConstantScore=*/parentIsFilter);
       BooleanQuery* inner = child.query;
-      if (inner != nullptr && (isPureNegative(*inner) || isComplementForm(*inner))) {
+      if (!inner || changesConsumerPrepareStage(*inner, plan, i, parentIsFilter)) {
+        i++;
+        continue;
+      }
+      if (isPureNegative(*inner) || isComplementForm(*inner)) {
         // Required complements contribute no score: drop their match-all
         // carrier (if present), strip wrappers, and merge the exclusions.
         // If an exclusion is itself a pure-negative Boolean it stays opaque;
@@ -201,8 +273,7 @@ private:
         // Re-examine the clause shifted into this slot.
         continue;
       }
-      bool hasRequired = inner != nullptr
-        && (!inner->mandatory.empty() || !inner->filter.empty());
+      bool hasRequired = !inner->mandatory.empty() || !inner->filter.empty();
       // A sole required child may lift its rank-only optionals into an outer
       // Boolean that has no optional constraint of its own. This is the same
       // required body and the same optional score decoration, while exposing
@@ -216,14 +287,12 @@ private:
       // planner probes such optionals per candidate, multi-child lifting
       // is a measured regression, so it stays opaque here.
       bool liftRankOnlyOptionals =
-          !parentIsFilter && inner != nullptr
-          && inner->minShouldMatch == 0 && parents.size() == 1
+          !parentIsFilter && inner->minShouldMatch == 0 && parents.size() == 1
           && !plan.filter.empty() && plan.optional.empty()
           && plan.minShouldMatch == 0;
       bool optionalsAllowed = parentIsFilter
-          || (inner != nullptr
-              && (inner->optional.empty() || liftRankOnlyOptionals));
-      if (inner == nullptr || inner->minShouldMatch != 0 || !hasRequired
+          || inner->optional.empty() || liftRankOnlyOptionals;
+      if (inner->minShouldMatch != 0 || !hasRequired
           || !optionalsAllowed) {
         i++;
         continue;
@@ -262,7 +331,7 @@ private:
   // a sole match-all IS the domain (browse-all, complement carrier), and
   // optionals never gate matching once any required clause exists, so
   // removing their match-all domain would change the match set. Wrapped
-  // match-alls (Boost/ConstantScore) are explicit scores and stay.
+  // forms stay so explicit constant scores survive.
   static void eliminateMatchAll(NormalizedBoolean& plan) {
     auto sweep = [&plan](ClauseList& list) {
       size_t i = 0;
@@ -341,13 +410,27 @@ private:
     // Pure negation is an engine-level complement. Seed a required match-all;
     // its AUTO_UNIFORM profile makes it required-but-non-scoring. This covers
     // raw API trees; expr/simple_query already emit the equivalent carrier.
+    // Also retain a required carrier if inlining removed the last one;
+    // otherwise rank-only optionals would become matching requirements.
     // Keep minShouldMatch unchanged so deliberately impossible direct-
     // construction values remain impossible.
-    if (plan.mandatory.empty() && plan.optional.empty() && plan.filter.empty()
-        && !plan.prohibited.empty()) {
+    bool lostRequiredCarrier = plan.minShouldMatch == 0
+        && (!mandatory.empty() || !filter.empty());
+    if (plan.mandatory.empty() && plan.filter.empty() && !plan.prohibited.empty()
+        && (plan.optional.empty() || lostRequiredCarrier)) {
       auto* seed = pool.make<AllQuery>();
       seed->markPlannerGenerated();
       plan.mandatory.push_back(seed);
+    }
+
+    if (plan.minShouldMatch == 0 && plan.mandatory.size() == 1 && plan.optional.empty()
+        && !(plan.filter.empty() && plan.prohibited.empty())) {
+      if (Query* filtered = plan.mandatory[0]->takeFilters(pool, plan.filter, plan.prohibited)) {
+        plan.mandatory[0] = filtered;
+        plan.filter.clear();
+        plan.prohibited.clear();
+        plan.ruleMask |= R6_FILTERS_BELOW;
+      }
     }
 
     if (plan.prohibited.empty() && plan.filter.empty()) {
@@ -364,6 +447,8 @@ private:
         plan.ruleMask |= R4_SINGLE_CLAUSE_UNWRAP;
       }
     }
+    deduplicateMembership(plan.filter);
+    deduplicateMembership(plan.prohibited);
     return plan;
   }
 
@@ -394,10 +479,15 @@ private:
     boost::container::small_vector<int32_t, 16> byClause;
     boost::container::small_vector<DuplicateSlot, 16> slots;
     int32_t duplicateSlots = 0;
+
+    bool kept(size_t i) const {
+      int32_t group = byClause[i];
+      return group < 0 || slots[(size_t) group].representative == i;
+    }
   };
 
-  static DuplicateGroups findDuplicateGroups(
-      MemPool& pool, std::span<Query*> clauses, bool sumBoosts) {
+  static DuplicateGroups findDuplicateScoringGroups(
+      MemPool& pool, std::span<Query* const> clauses) {
     DuplicateGroups result;
     result.byClause.resize(clauses.size(), -1);
     if (clauses.size() < 2) return result;
@@ -432,13 +522,8 @@ private:
       }
       result.byClause[i] = slot;
       duplicate.count++;
-      if (sumBoosts) {
-        duplicate.boost += peeled.boost;
-        if (!std::isfinite(duplicate.boost)) {
-          throw std::runtime_error(
-              "summed duplicate-clause boost must be finite");
-        }
-      }
+      // Equal clauses are one, also where only an infinite float has their sum.
+      duplicate.boost = std::min(duplicate.boost + peeled.boost, std::numeric_limits<float>::max());
     }
     return result;
   }
@@ -457,57 +542,49 @@ private:
   // into the mandatory clause; a prohibited duplicate of a required clause
   // matches nothing).
   static std::span<Query*> mergeDuplicateScoringClauses(
-      luxir::MemPool& pool, std::span<Query*> clauses,
-      int32_t* removedOut = nullptr) {
-    DuplicateGroups duplicates = findDuplicateGroups(pool, clauses, true);
-    if (duplicates.duplicateSlots == 0) {
-      if (removedOut != nullptr) *removedOut = 0;
-      return clauses;
-    }
+      luxir::MemPool& pool, std::span<Query*> clauses) {
+    DuplicateGroups duplicates = findDuplicateScoringGroups(pool, clauses);
+    if (duplicates.duplicateSlots == 0) return clauses;
 
     boost::container::small_vector<Query*, 16> out;
     for (size_t i = 0; i < clauses.size(); i++) {
+      if (!duplicates.kept(i)) continue;
       int32_t group = duplicates.byClause[i];
       if (group < 0) {
         out.push_back(clauses[i]);
         continue;
       }
-      DuplicateSlot& duplicate = duplicates.slots[(size_t) group];
-      if (i != duplicate.representative) continue;
+      const DuplicateSlot& duplicate = duplicates.slots[(size_t) group];
       Query* core = peelScoringClause(clauses[i]).core;
       if (core->getKind() == QueryKind::TERM) {
         auto* term = static_cast<TermQuery*>(core);
         core = pool.make<TermQuery>(
             term->getField(), term->getTerm(), duplicate.boost,
-            term->shouldUseFrontierBound());
+            term->shouldUseFrontierBound(), term->getFeature());
         core->markPlannerGenerated();
       } else {
         core = scoringClause(pool, core, duplicate.boost);
       }
       out.push_back(core);
     }
-    if (removedOut != nullptr) {
-      *removedOut = (int32_t) (clauses.size() - out.size());
-    }
     auto* kept = pool.make_arr<Query*>(out.size());
     std::copy(out.begin(), out.end(), kept);
     return {kept, out.size()};
   }
 
-  static std::span<Query*> dropDuplicateMembershipClauses(
-      luxir::MemPool& pool, std::span<Query*> clauses) {
-    DuplicateGroups duplicates = findDuplicateGroups(pool, clauses, false);
-    if (duplicates.duplicateSlots == 0) return clauses;
-    boost::container::small_vector<Query*, 16> out;
-    for (size_t i = 0; i < clauses.size(); i++) {
-      int32_t group = duplicates.byClause[i];
-      if (group >= 0
-          && i != duplicates.slots[(size_t) group].representative) continue;
-      out.push_back(clauses[i]);
+  // Luxir-defined min_match semantics under duplicate removal, split by the
+  // intent the value expresses (Lucene instead refuses to dedup when
+  // min_match > 1 and lets duplicates satisfy multiple match slots):
+  // - Above half the raw clauses, preserve the miss budget.
+  // - At or below half, preserve the absolute distinct-term count.
+  static int32_t dedupedMinShouldMatch(
+      int32_t minShouldMatch, size_t rawOptional, size_t distinctOptional) {
+    int32_t removed = (int32_t) (rawOptional - distinctOptional);
+    if (minShouldMatch <= 1 || removed <= 0) return minShouldMatch;
+    if ((int64_t) minShouldMatch * 2 > (int64_t) rawOptional) {
+      return std::max(1, minShouldMatch - removed);
     }
-    auto* kept = pool.make_arr<Query*>(out.size());
-    std::copy(out.begin(), out.end(), kept);
-    return {kept, out.size()};
+    return std::min(minShouldMatch, (int32_t) distinctOptional);
   }
 
   static std::span<Query*> persistClauses(
@@ -521,6 +598,21 @@ private:
   CompiledBoolean& logicalPlan(PlanningContext& context) const {
     return context.getOrCreateLogicalPlan<CompiledBoolean>(*this, [&]() {
       NormalizedBoolean normalized = normalize(context.pool);
+      if (context.warnings && !normalized.mandatory.empty()
+          && (anyLogicalConsumer(normalized.mandatory, DomainConsumer::POSITIVE_KNN)
+              || anyLogicalConsumer(normalized.optional, DomainConsumer::POSITIVE_KNN))
+          && std::ranges::any_of(normalized.mandatory, [](Query* clause) {
+            auto profile = luxir::scoreProfile(*clause);
+            return (profile.kind == ScoreProfile::Kind::AUTO_UNIFORM
+                    || (profile.kind == ScoreProfile::Kind::EXPLICIT_UNIFORM && profile.value == 0))
+                && !luxir::logicalConsumesDomain(*clause)
+                && !luxir::exactDomainIdentity(*clause);
+          })) {
+        context.warnOnce("knn_required_post_filter",
+            "A membership-only required predicate is applied after nearest neighbor selection. "
+            "In the boolean where it sits beside the clause containing the kNN, move the whole predicate to filter "
+            "for pre-selection, or move its excluded operand to prohibited there for a pure negation.");
+      }
       auto* compiled = context.pool.make<CompiledBoolean>();
       compiled->singleChild = normalized.singleChild;
       compiled->ruleMask = normalized.ruleMask;
@@ -529,45 +621,66 @@ private:
 
       auto mandatoryClauses = mergeDuplicateScoringClauses(
           context.pool, normalized.mandatory);
-      int32_t removedOptional = 0;
       auto optionalClauses = mergeDuplicateScoringClauses(
-          context.pool, normalized.optional, &removedOptional);
-      auto prohibitedClauses = dropDuplicateMembershipClauses(
-          context.pool, normalized.prohibited);
-      auto filterClauses = dropDuplicateMembershipClauses(
-          context.pool, normalized.filter);
+          context.pool, normalized.optional);
 
-      // Luxir-defined min_match semantics under duplicate removal, split by
-      // the intent the value expresses (Lucene instead refuses to dedup when
-      // min_match > 1 and lets duplicates satisfy multiple match slots):
-      // - Above half the raw clauses, preserve the miss budget.
-      // - At or below half, preserve the absolute distinct-term count.
-      if (compiled->minShouldMatch > 1 && removedOptional > 0) {
-        if ((int64_t) compiled->minShouldMatch * 2
-            > (int64_t) normalized.optional.size()) {
-          compiled->minShouldMatch = std::max(
-              1, compiled->minShouldMatch - removedOptional);
-        } else {
-          compiled->minShouldMatch = std::min(
-              compiled->minShouldMatch, (int32_t) optionalClauses.size());
-        }
-      }
+      compiled->minShouldMatch = dedupedMinShouldMatch(
+          compiled->minShouldMatch, normalized.optional.size(), optionalClauses.size());
 
       // NormalizedBoolean owns small_vector storage. Persist every final span
       // in the request pool so all Weights for this Query share one plan.
       compiled->mandatory = persistClauses(context.pool, mandatoryClauses);
       compiled->optional = persistClauses(context.pool, optionalClauses);
-      compiled->prohibited = persistClauses(context.pool, prohibitedClauses);
-      compiled->filter = persistClauses(context.pool, filterClauses);
+      compiled->prohibited = persistClauses(context.pool, normalized.prohibited);
+      compiled->filter = persistClauses(context.pool, normalized.filter);
       return compiled;
     });
   }
 
+  template <class Single, class Composite>
+  decltype(auto) dispatchWeight(PlanningContext& planning, Single&& single, Composite&& composite) const {
+    auto& plan = logicalPlan(planning);
+    if (plan.singleChild != nullptr) return single(*plan.singleChild);
+    return composite(plan);
+  }
+
 public:
+#ifndef NDEBUG
+  static const Query::Weight& mandatoryWeightForTests(const Query::Weight& weight, size_t slot);
+#endif
+
+  size_t requiredExactTermCount(const PlanningContext& context) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    if (!plan || !plan->validated || plan->singleChild || !plan->optional.empty() || !plan->prohibited.empty())
+      return 0;
+    auto exact = [](const Query* clause) {
+      return clause->getKind() == QueryKind::TERM;
+    };
+    return std::ranges::all_of(plan->mandatory, exact) && std::ranges::all_of(plan->filter, exact)
+        ? plan->mandatory.size() + plan->filter.size() : 0;
+  }
+
+  // Exact terms whose matches can be intersected from their postings group
+  // windows: two or more required terms and nothing else when unscored, or
+  // one scored mandatory term with term filters. Returns the term count, or 0.
+  size_t windowedTermCount(const PlanningContext& context, bool scored) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    size_t terms = requiredExactTermCount(context);
+    if (!plan || terms < 2) return 0;
+    return !scored || (plan->mandatory.size() == 1 && !plan->filter.empty()) ? terms : 0;
+  }
+
+  // The scored mandatory term of a windowed term conjunction.
+  const Query* windowedScoredLead(const PlanningContext& context) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    return windowedTermCount(context, true) ? plan->mandatory.front() : nullptr;
+  }
+
   static inline bool disableBulkDomainDriveForTests = false;
   static inline bool disableWindowDispatchForTests = false;
   static inline bool disablePartitionLatchForTests = false;
   static inline bool disableMandOptBulkForTests = false;
+  static inline bool disableMandatoryCacheForTests = false;
   // Test hook: route scored top-k queries with direct window filters through
   // the pull ConjunctionScorer instead of the window-filter bulk scorer.
   static inline bool disableFilteredScoredBulkForTests = false;
@@ -587,6 +700,13 @@ public:
   // Test hook: use the pull DisjunctionScorer for sparse filtered term unions
   // instead of head/tail WAND candidate formation.
   static inline bool disableFilteredUnionWandForTests = false;
+  // Test hook: keep every required verifier beside a constraining optional
+  // group instead of confirming the one the plan selects inside the leading
+  // exact group (sourceGroupVerifier).
+  static inline bool disableSourceGroupingForTests = false;
+  // Test hook: group the one verifier a source group's scope admits whatever
+  // its price, to compare the grouped schedule with the flat one.
+  static inline bool forceSourceGroupingForTests = false;
   // Test hook: use pull MandNot for prohibited scored disjunctions.
   static inline bool disableBulkExclusionForTests = false;
   // Test hook: bypass prohibited membership whose benefit comes from removing
@@ -595,6 +715,9 @@ public:
   // Test hook: route unscored filter suppliers by density instead of admitting
   // exact filters as exhaustive conjunction clauses.
   static inline bool disableFilterClauseCountForTests = false;
+  // Plans unscored required-only conjunctions as scored bodies, as before
+  // they took exhaustive membership windows.
+  static inline bool disableRequiredCountMembershipForTests = false;
   // Test hook: route exact scored filter suppliers by density instead of
   // admitting exact filters as exhaustive conjunction clauses.
   static inline bool disableExactFilterCachePolicyForTests = false;
@@ -629,6 +752,10 @@ public:
   // the candidate feed.
   static inline bool disableCandidateTermFeedForTests =
       std::getenv("LUXIR_DISABLE_CANDIDATE_TERM_FEED") != nullptr;
+  // Test/bench hook: decline the filter-led candidate route when more than
+  // one filter is present instead of probing the extra filters.
+  static inline bool disableCandidateTailFiltersForTests =
+      std::getenv("LUXIR_DISABLE_CANDIDATE_TAIL_FILTERS") != nullptr;
   // Candidate batching requires the cheapest body clause to be sufficiently
   // more expensive than the filter feed. A cached DocSet competes with a
   // cheap window mask and therefore requires the stricter ratio.
@@ -699,6 +826,56 @@ public:
     bounds.hi = optionalUpperBound(bounds.hi);
     return bounds;
   }
+
+  struct SumScoreBound {
+    double sum = 0.0;
+    double magnitude = 0.0;
+    size_t count = 0;
+
+    void add(float bound) {
+      sum += (double) bound;
+      magnitude += std::abs((double) bound);
+      ++count;
+    }
+
+    float bound(bool upper) const {
+      constexpr float inf = std::numeric_limits<float>::infinity();
+      if (count <= 1) return (float) sum;
+      if (std::isnan(sum)) return upper ? inf : -inf;
+      // Two float inputs have only one rounded addition, independent of order.
+      if (count == 2 || !std::isfinite(sum)) return (float) sum;
+
+      // Sequential float addition has error at most gamma(count - 1) times
+      // the sum of magnitudes, in any order. Allow for rounding in the double
+      // accumulations and the error calculation as well.
+      double steps = (double) (count - 1) * (0x1p-24 + 0x1p-51);
+      if (steps >= 1.0) return upper ? inf : -inf;
+      double error = magnitude * (steps / (1.0 - steps));
+      if (magnitude + error > (double) std::numeric_limits<float>::max()) {
+        return upper ? inf : -inf;  // An intermediate float sum may overflow.
+      }
+      double outward = upper ? sum + error : sum - error;
+      float rounded = (float) outward;
+      if (upper ? (double) rounded < outward : (double) rounded > outward) {
+        rounded = std::nextafter(rounded, upper ? inf : -inf);
+      }
+      return rounded;
+    }
+  };
+
+  struct SumScoreBounds {
+    SumScoreBound lo;
+    SumScoreBound hi;
+
+    void add(ScoreBounds bounds) {
+      lo.add(bounds.lo);
+      hi.add(bounds.hi);
+    }
+    ScoreBounds bounds() const {
+      return {lo.bound(false), hi.bound(true)};
+    }
+  };
+
   // best and sum are over clamped upper bounds, not signed scores.
   static float disMaxUpperBound(double best, double sum, float tie, double factor) {
     if (tie == 0.0f) return (float) best;
@@ -715,8 +892,7 @@ public:
   struct DisMaxBounds {
     double sum = 0.0;
     float best = 0.0f;
-    float lo = 0.0f;
-    bool any = false;
+    SumScoreBound lo;
 
     void add(float upper) {
       upper = optionalUpperBound(upper);
@@ -725,63 +901,39 @@ public:
     }
     void add(ScoreBounds bounds) {
       bounds = optionalScoreBounds(bounds);
-      lo = any ? addScoreBound(lo, bounds.lo, false) : bounds.lo;
-      any = true;
+      lo.add(bounds.lo);
       add(bounds.hi);
     }
     float upper(float tie, double factor) const {
       return disMaxUpperBound(best, sum, tie, factor);
     }
     ScoreBounds bounds(float tie, double factor) const {
-      return {lo, upper(tie, factor)};
+      // The tie calculation rounds the negative side too.
+      float magnitude = -lo.bound(false);
+      return {-disMaxUpperBound(magnitude, magnitude, tie, factor), upper(tie, factor)};
     }
   };
-  static float addScoreBound(float left, float right, bool upper) {
-    float sum = left + right;
-    if (std::isnan(sum)) {
-      return upper ? std::numeric_limits<float>::infinity()
-                   : -std::numeric_limits<float>::infinity();
+
+  template<bool Optional>
+  static float sumMaxScores(std::span<Query::Scorer*> scorers, int32_t upTo, bool refined) {
+    SumScoreBound sum;
+    for (auto* scorer : scorers) {
+      float bound = refined ? scorer->refineMaxScore(upTo) : scorer->getMaxScore(upTo);
+      if constexpr (Optional) bound = optionalUpperBound(bound);
+      if (bound == std::numeric_limits<float>::infinity()) return bound;
+      sum.add(bound);
     }
-    if (!std::isfinite(sum)) {
-      return sum;
-    }
-    return std::nextafter(
-        sum, upper ? std::numeric_limits<float>::infinity()
-                   : -std::numeric_limits<float>::infinity());
+    return sum.bound(true);
   }
-  static ScoreBounds addScoreBounds(ScoreBounds left, ScoreBounds right) {
-    return {addScoreBound(left.lo, right.lo, false),
-            addScoreBound(left.hi, right.hi, true)};
-  }
-  static ScoreBounds sumRequiredScoreBounds(std::span<Query::Scorer*> scorers,
-                                            int32_t upTo, bool refined) {
-    if (scorers.empty()) {
-      return ScoreBounds::exact(0.0f);
+
+  template<bool Optional>
+  static ScoreBounds sumScoreBounds(std::span<Query::Scorer*> scorers, int32_t upTo, bool refined) {
+    SumScoreBounds sum;
+    for (auto* scorer : scorers) {
+      ScoreBounds bounds = refined ? scorer->refineScoreBounds(upTo) : scorer->getScoreBounds(upTo);
+      sum.add(Optional ? optionalScoreBounds(bounds) : bounds);
     }
-    ScoreBounds sum = refined ? scorers[0]->refineScoreBounds(upTo)
-                              : scorers[0]->getScoreBounds(upTo);
-    for (size_t i = 1; i < scorers.size(); i++) {
-      sum = addScoreBounds(
-          sum, refined ? scorers[i]->refineScoreBounds(upTo)
-                       : scorers[i]->getScoreBounds(upTo));
-    }
-    return sum;
-  }
-  static ScoreBounds sumOptionalScoreBounds(std::span<Query::Scorer*> scorers,
-                                            int32_t upTo, bool refined) {
-    if (scorers.empty()) {
-      return ScoreBounds::exact(0.0f);
-    }
-    ScoreBounds sum = optionalScoreBounds(
-        refined ? scorers[0]->refineScoreBounds(upTo)
-                : scorers[0]->getScoreBounds(upTo));
-    for (size_t i = 1; i < scorers.size(); i++) {
-      sum = addScoreBounds(
-          sum, optionalScoreBounds(
-              refined ? scorers[i]->refineScoreBounds(upTo)
-                      : scorers[i]->getScoreBounds(upTo)));
-    }
-    return sum;
+    return sum.bounds();
   }
   // Scored top-k pull-versus-bulk routing depends on filter density. Below
   // maxDoc/kMaskFilterDensityInverse, the filter is selective enough to lead a
@@ -808,15 +960,32 @@ public:
   // Results hold across TOP_10/100/1000/TOP_100_COUNT and cached/uncached
   // filters. /16 places every non-marginal point on its winning side.
   static constexpr int64_t kMandOptScalarFillDensityInverse = 16;
-
-  static bool filterDensityBelow(int64_t cost, int32_t maxDoc,
-                                 int64_t densityInverse) noexcept {
-    assert(cost >= 0);
-    assert(maxDoc >= 0);
-    assert(densityInverse > 0);
-    return maxDoc > 0
-        && cost <= ((int64_t) maxDoc - 1) / densityInverse;
-  }
+  // Least matches (maxDoc/this) for a lone clause or the best of several to be
+  // counted for a facet apart from ranking. Two passes over one, 3M docs:
+  //
+  //   matches    lone word    one word, best of two fields
+  //   0.11%      1.25         1.12
+  //   0.35%      1.07         1.17
+  //   0.95%      0.95         1.10
+  //   1.7%       0.92         0.61
+  //   4.4%       0.69         0.52
+  //
+  // The best of two words in one field crosses over at 0.15%. Under a filter
+  // (matches: lists x filter / maxDoc) two passes take 0.7 to 2.2 below 0.6%,
+  // 0.5 to 1.3 from there to 1.5%, and 0.2 to 1.05 above.
+  static constexpr int32_t kCountApartMinDensityInverse = 64;
+  // Least matches in an average window for a clause that turns out to be the
+  // only live one to be read by windows. Instructions of that over reading the
+  // matches one at a time, a word in 3M docs:
+  //
+  //   matches per window   count   top 10 and count   top 10
+  //   0.07                 4.3     1.26               1.12
+  //   0.7                  2.7     1.63               1.09
+  //   1                    2.3     1.53               1.05
+  //   2.3                  1.5     1.22               0.87
+  //   6                    0.84    0.80               0.67
+  static constexpr int64_t kLoneMinWindowMatches = 4;
+  static constexpr int64_t kLoneMinPrunedWindowMatches = 2;
 
   BooleanQuery(std::span<Query*> mandatory, std::span<Query*> optional, std::span<Query*> prohibited,
                std::span<Query*> filter, int minShouldMatch = 0)
@@ -824,6 +993,12 @@ public:
             prohibited(prohibited), filter(filter),
             minShouldMatch(minShouldMatch) {
   }
+
+  std::span<Query* const> getMandatory() const { return mandatory; }
+  std::span<Query* const> getOptional() const { return optional; }
+  std::span<Query* const> getProhibited() const { return prohibited; }
+  std::span<Query* const> getFilter() const { return filter; }
+  int getMinShouldMatch() const { return minShouldMatch; }
 
   bool recoverableAsPredicate() const noexcept override {
     for (auto clauses : {mandatory, optional, prohibited, filter}) {
@@ -901,52 +1076,32 @@ public:
                    : VerificationWork::ABSENT;
   }
 
-  FieldSortConjunction fieldSortConjunction(
-      PlanningContext& context) const override {
-    CompiledBoolean& plan = logicalPlan(context);
-    // A dropped-optional singleton classifies as its residue: '+a b' resolves
-    // to the same execution as bare 'a', which is not a conjunction, so the
-    // flat-conjunction veto must not fire on it.
-    if (Query* child = plan.unscoredSingleChild()) {
-      return child->fieldSortConjunction(context);
+  // One impossible required clause empties the conjunction; an optional
+  // group needs enough possible members (UNKNOWN counts as possible);
+  // prohibited clauses never prove anything. A query with no positive
+  // clause is the planner's match-all and stays unknown. Duplicate optional
+  // clauses count once, against the min_match logicalPlan executes.
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    const auto* plan = view.planning.findLogicalPlan<CompiledBoolean>(*this);
+    if (!plan || !plan->validated) return MatchState::UNKNOWN;
+    if (plan->singleChild) return plan->singleChild->mayMatch(view);
+    for (Query* clause : plan->mandatory) {
+      if (clause->mayMatch(view) == MatchState::EMPTY) return MatchState::EMPTY;
     }
-
-    bool hasRequired = !plan.mandatory.empty() || !plan.filter.empty();
-    if (!hasRequired || !plan.prohibited.empty()
-        || (!plan.optional.empty() && !plan.dropsOptional(false))) {
-      return FieldSortConjunction::NOT_FLAT;
+    for (Query* clause : plan->filter) {
+      if (view.childProvenEmpty(*clause) || clause->mayMatch(view) == MatchState::EMPTY) return MatchState::EMPTY;
     }
-
-    bool hasOther = false;
-    bool hasDynamicTerms = false;
-    auto classify = [&](std::span<Query*> clauses) {
-      for (Query* clause : clauses) {
-        while (clause->getKind() == QueryKind::BOOST) {
-          clause = static_cast<BoostQuery*>(clause)->getChild();
-        }
-        while (clause->getKind() == QueryKind::CONSTANT_SCORE) {
-          clause = static_cast<ConstantScoreQuery*>(clause)->getChild();
-          while (clause->getKind() == QueryKind::BOOST) {
-            clause = static_cast<BoostQuery*>(clause)->getChild();
-          }
-        }
-        if (clause->getKind() == QueryKind::TERM) continue;
-        QueryKind clauseKind = clause->getKind();
-        if (clauseKind == QueryKind::AUTOMATON
-            || clauseKind == QueryKind::PREFIX
-            || clauseKind == QueryKind::TERM_RANGE
-            || clauseKind == QueryKind::TERM_IN_SET) {
-          hasDynamicTerms = true;
-        } else {
-          hasOther = true;
-        }
-      }
-    };
-    classify(plan.mandatory);
-    classify(plan.filter);
-    if (hasDynamicTerms) return FieldSortConjunction::DYNAMIC_TERMS;
-    return hasOther ? FieldSortConjunction::NOT_FLAT
-                    : FieldSortConjunction::FLAT_LITERAL_CONJUNCTION;
+    if (plan->optional.empty()) return MatchState::UNKNOWN;
+    int needed = plan->minShouldMatch;
+    if (plan->mandatory.empty() && plan->filter.empty()) {
+      needed = std::max(1, needed);
+    }
+    if (needed <= 0) return MatchState::UNKNOWN;
+    for (Query* clause : plan->optional) {
+      if (clause->mayMatch(view) != MatchState::EMPTY && --needed == 0) return MatchState::UNKNOWN;
+    }
+    view.prove("too few possible optional clauses");
+    return MatchState::EMPTY;
   }
 
   // Every match satisfies every MUST and FILTER clause, so their envelopes
@@ -1003,7 +1158,7 @@ public:
     checkedBoostProduct(multiplier, 1.0f);
     // Build the logical plan here so its errors surface as validation
     // errors; nodes it generates are marked and skip the validation check.
-    logicalPlan(context);
+    auto& plan = logicalPlan(context);
 
     auto validate = [&](std::span<Query*> clauses, float childMultiplier) {
       for (Query* clause : clauses) {
@@ -1014,6 +1169,10 @@ public:
     validate(optional, multiplier);
     validate(prohibited, 1.0f);
     validate(filter, 1.0f);
+    // The tree that takes the filters below has a plan of its own, which rules
+    // out segments and says what needs preparation only once it is validated.
+    if (plan.ruleMask & R6_FILTERS_BELOW) plan.singleChild->validateLogical(context, multiplier);
+    plan.validated = true;
   }
 
   FilterKeyScope appendFilterKey(FilterKeyBuilder& out,
@@ -1021,22 +1180,68 @@ public:
     out.appendKind(kind);
     out.appendInt32(minShouldMatch);
     FilterKeyScope scope = FilterKeyScope::SEGMENT_STABLE;
-    auto appendRole = [&](FilterKeyTag role, std::span<Query*> clauses) {
+    auto appendRole = [&](FilterKeyTag role, std::span<Query* const> clauses) {
       out.appendTag(role);
       out.appendSize(clauses.size());
       for (Query* clause : clauses) {
-        scope = strongestFilterKeyScope(
-            scope, clause->appendFilterKey(out, ctx));
+        scope = strongestFilterKeyScope(scope, clause->appendFilterKey(out, ctx));
       }
     };
     appendRole(FilterKeyTag::BOOLEAN_MANDATORY, mandatory);
-    bool dropOptional = (!mandatory.empty() || !filter.empty())
-        && minShouldMatch < 1;
-    appendRole(FilterKeyTag::BOOLEAN_OPTIONAL,
-               dropOptional ? std::span<Query*>{} : optional);
+    bool dropOptional = (!mandatory.empty() || !filter.empty()) && minShouldMatch < 1;
+    appendRole(FilterKeyTag::BOOLEAN_OPTIONAL, dropOptional ? std::span<Query* const>{} : optional);
+    if (minShouldMatch > 1 && optional.size() > 1) {
+      // Membership keys are coarser than scoring equality. Record which clauses vote.
+      MemPool pool;
+      auto duplicates = findDuplicateScoringGroups(pool, optional);
+      for (size_t i = 0; i < optional.size();) {
+        uint8_t kept = 0;
+        for (unsigned bit = 0; bit < 8 && i < optional.size(); bit++, i++) {
+          if (duplicates.kept(i)) kept |= (uint8_t) (1U << bit);
+        }
+        out.appendByte(kept);
+      }
+    }
     appendRole(FilterKeyTag::BOOLEAN_PROHIBITED, prohibited);
     appendRole(FilterKeyTag::BOOLEAN_FILTER, filter);
     return scope;
+  }
+
+  bool shapeConsumesDomain(DomainConsumer match) const {
+    return anyLogicalConsumer(mandatory, match) || anyLogicalConsumer(optional, match)
+        || anyLogicalConsumer(filter, match) || (match == DomainConsumer::ANY && anyLogicalConsumer(prohibited));
+  }
+
+  size_t shapeScoresAdded() const {
+    size_t scores = 0;
+    for (Query* clause : mandatory) {
+      if (luxir::scoreProfile(*clause).kind != ScoreProfile::Kind::AUTO_UNIFORM) scores += luxir::scoresAdded(*clause);
+    }
+    for (Query* clause : optional) scores += luxir::scoresAdded(*clause);
+    return scores;
+  }
+
+  // Visits the clauses a match must satisfy; false when it stops early or
+  // when the query is not exactly their conjunction.
+  template <typename Visit>
+  bool shapeEveryRequiredClause(Visit&& visit) const {
+    if (!prohibited.empty() || minShouldMatch > (int)optional.size()) return false;
+    if (mandatory.empty() && filter.empty()) {
+      return optional.size() == 1 && visit(*optional.front());
+    }
+    if (!optional.empty()) return false;
+    auto required = [&](Query* clause) { return visit(*clause); };
+    return std::ranges::all_of(mandatory, required) && std::ranges::all_of(filter, required);
+  }
+
+  bool hasPositionalPrices() const noexcept override {
+    auto positional = [](const Query* child) { return child->hasPositionalPrices(); };
+    return std::ranges::any_of(mandatory, positional) || std::ranges::any_of(optional, positional);
+  }
+
+  bool shapeExactDomainIdentity() const {
+    return mandatory.empty() && filter.empty() && prohibited.empty() && optional.size() == 1
+        && minShouldMatch <= 1 && luxir::exactDomainIdentity(*optional.front());
   }
 
   ScoreProfile shapeScoreProfile() const {
@@ -1123,8 +1328,14 @@ public:
     };
   }
 
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
+
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
+
+  void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
+
+  static void finishExclusionRouting(ExclusionRouting& routing);
 
   // A scored disjunction with its own logical owner. Preserve the original
   // clauses, including duplicates, rather than normalizing a BooleanQuery.
@@ -1162,6 +1373,7 @@ public:
   class OptionalScoreBulkScorer;
   class MandNotScorer;
   class ConjunctionScorer;
+  class CandidateConjunctionScorer;
   struct PostingsCandidateBatch;
   class ExactDocsOnlyTermConjunctionBulkScorer;
   class ConjunctionBulkScorer;
@@ -1183,12 +1395,6 @@ public:
   static PostingsCandidateBatch copyPostingsCandidates(
       DocsOnlyEnum& docsEnum, std::span<int32_t> outDocs,
       int32_t nextDoc, int32_t min, int32_t upTo);
-  static void applyDomainBitsToWindow(std::span<uint64_t> windowBits,
-                                      int32_t windowStart, int32_t windowEnd,
-                                      const FixedBitSet* domainBits);
-  static void applyDocSetToWindow(std::span<uint64_t> windowBits,
-                                  int32_t windowStart, int32_t windowEnd,
-                                  DocSet* filter);
 };
 
 } // namespace luxir

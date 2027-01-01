@@ -5,11 +5,16 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <latch>
 #include <map>
+#include <ranges>
 #include <string>
+#include <thread>
 #include <tuple>
 #include "LuxirTest.h"
 #include "luxir/index/IndexWriter.h"
+#include "luxir/index/NormsWriter.h"
 #include "luxir/index/VectorIndexBuilder.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/QueryPrep.h"
@@ -19,10 +24,49 @@ namespace luxir::test {
 
 inline void writeUnversionedRuns(PostingsWriter& writer) {
   PostingsWriter::VersionRunsWriter versions(writer);
-  if (writer.getMaxDoc() > 0) versions.add(0, 0);
+  if (writer.getMaxDoc(SpaceOrdinal::ROOT) > 0) versions.add(0, 0);
   versions.finish();
 }
 
+
+inline PostingsWriter::IndexFieldInfo& addTextField(PostingsWriter& writer, std::string_view name) {
+  auto& field = writer.addField(SpaceOrdinal::ROOT, name);
+  field.header.type = FieldType::TEXT;
+  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS;
+  return field;
+}
+
+template <class Docs>
+void writeFieldPresence(PostingsWriter& writer, PostingsWriter::IndexFieldInfo& field, const Docs& docs) {
+  field.setPresence(PresenceWriter::write(writer.pool, writer, field.space, (int32_t)docs.size(),
+      [&](auto&& accept) { for (int32_t doc : docs) accept(doc); }));
+}
+
+inline void writeFieldPresence(PostingsWriter& writer, PostingsWriter::IndexFieldInfo& field,
+                               std::initializer_list<int32_t> docs) {
+  writeFieldPresence(writer, field, std::span(docs.begin(), docs.size()));
+}
+
+
+// Low-level postings fixtures can supply the same norm bytes to the
+// impact writer and the field record. An empty span uses constant zero norms.
+template <class Docs>
+void writeTextFieldPresence(PostingsWriter& writer, PostingsWriter::IndexFieldInfo& field,
+                            const Docs& docs, std::span<const uint8_t> flatNorms = {}) {
+  if (!FieldType::hasNorms(field.header.type, field.header.flags)) {
+    writeFieldPresence(writer, field, docs);
+    return;
+  }
+  Stream values;
+  DocStream rows(writer.pool);
+  for (int32_t doc : docs) {
+    rows.addDoc(writer.pool, doc);
+    values.writeByte(writer.pool, flatNorms.empty() ? 0 : flatNorms[(size_t)doc]);
+  }
+  auto prepared = NormsWriter::prepare(writer.pool, writer, field.space, values, rows, (int32_t)docs.size());
+  field.setPresence(prepared.presence);
+  if (auto part = NormsWriter::writeValues(writer.pool, writer, prepared, rows)) field.setNorms(*part);
+}
 
 template <class... Values>
 class SearchOverridesGuard {
@@ -81,14 +125,40 @@ inline int64_t countForTests(Query::Weight* weight, IndexReader::Segment& segmen
   return QueryPrep::supplierCount(weight->scorerSupplier(guard.pool(), segment)).value_or(-1);
 }
 
+inline void publishWholeMembershipForTests(IndexReader& reader, Query& query) {
+  auto* cache = reader.filterCache();
+  ASSERT_NE(nullptr, cache);
+  MemPool pool;
+  for (uint32_t sighting = 0; sighting < cache->configuration().admissionThreshold; sighting++) {
+    Query::Context context(pool, reader, {}, nullptr,
+        FilterKeyContext{.schemaGen = reader.schema()->gen_, .timeZone = {}});
+    auto* use = context.getFilterUse(query, FilterCache::AdmissionLane::WHOLE);
+    ASSERT_NE(nullptr, use);
+    if (!use->wasAdmitted()) continue;
+    auto* weight = query.createWeight(context, 0);
+    for (auto& segment : reader.segments()) {
+      if (use->look((size_t)segment.ord)) continue;
+      auto probe = use->probe((size_t)segment.ord,
+          FilterCache::Work::nanoseconds(1'000'000'000).forWholeQuery());
+      ASSERT_EQ(FilterCache::Probe::Kind::BUILD, probe.kind());
+      auto started = std::chrono::steady_clock::now();
+      auto raw = QueryPrep::materializeRawFilter(*weight, nullptr, segment);
+      use->publishRaw((size_t)segment.ord, probe, std::move(raw),
+          QueryPrep::elapsedBuildNanos(started));
+    }
+    return;
+  }
+}
+
 inline QueryPrep::WholeMembershipResult resolveWholeMembershipForTests(
     const QueryPrep::WholeMembershipPlan& plan, IndexReader& reader,
     IndexReader::Segment& segment, DocSet* domain,
-    Query::Weight::PreparedWeight* prepared = nullptr) {
+    Query::Weight::PreparedWeight* prepared = nullptr,
+    int32_t localDensityInverse = 0, int32_t localMaxCandidatesPerMatch = 8) {
   auto guard = MemPool::threadLocalPoolGuard();
   return plan.resolve(reader, segment, domain, prepared, [&](Query::Weight& resolver) {
     return resolver.scorerSupplier(guard.pool(), segment);
-  });
+  }, localDensityInverse, localMaxCandidatesPerMatch);
 }
 
 inline std::span<const uint8_t> singlePhaseScorersForTests(
@@ -102,7 +172,8 @@ inline std::span<const uint8_t> singlePhaseScorersForTests(
 
 using FieldVal = std::variant<bool, int64_t, float, double, std::string,
                               std::vector<bool>, std::vector<int64_t>, std::vector<float>, std::vector<double>, std::vector<std::string>,
-                              std::vector<std::vector<float>>  // multi-valued vectors (one float-array per slot)
+                              std::vector<std::vector<float>>,  // multi-valued vectors (one float-array per slot)
+                              std::vector<std::vector<double>>  // multi-valued geo points (one [lon, lat] per point)
 >;
 
 struct NameVal {
@@ -285,7 +356,7 @@ inline std::string docToString(const Doc& doc) {
         }
         result += "]";
       },
-      [&](const std::vector<std::vector<float>>& v) {
+      [&]<class T>(const std::vector<std::vector<T>>& v) {
         result += "[";
         for (size_t i = 0; i < v.size(); ++i) {
           if (i > 0) result += ",";
@@ -311,6 +382,27 @@ inline std::string docsToString(const std::vector<Doc>& docs) {
     result += "  " + docToString(d) + "\n";
   }
   return result;
+}
+
+// Polls until `done` holds, for what comes about behind a reply. A missed event fails the test
+// instead of hanging it.
+template <class Done>
+bool eventually(Done done) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done()) {
+    if (std::chrono::steady_clock::now() > deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
+// Waits for a latch, for a test that then reads what was written before the
+// latch fell. A bare wait() that ends while it still spins takes the count from
+// a load inside libstdc++, where the thread sanitizer misses it; try_wait()
+// loads it here.
+inline void waitForLatch(std::latch& latch) {
+  latch.wait();
+  ASSERT_TRUE(latch.try_wait());
 }
 
 } // luxir::test

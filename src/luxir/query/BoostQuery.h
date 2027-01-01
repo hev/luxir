@@ -30,6 +30,18 @@ public:
     return child->recoverableAsPredicate();
   }
 
+  bool prefersExternalFiltersForTally() const noexcept override {
+    return boost > 0.0f && child->prefersExternalFiltersForTally();
+  }
+
+  Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const override {
+    Query* filtered = child->takeFilters(pool, filter, prohibited);
+    if (filtered == nullptr) return nullptr;
+    auto* query = pool.make<BoostQuery>(filtered, boost);
+    query->markPlannerGenerated();
+    return query;
+  }
+
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const BoostQuery&>(other);
     return sameScoringClause(this, &rhs);
@@ -40,16 +52,16 @@ public:
   }
 
   Query* getChild() const { return child; }
+  bool hasPositionalPrices() const noexcept override { return child->hasPositionalPrices(); }
   float getBoost() const { return boost; }
-
-  FieldSortConjunction fieldSortConjunction(
-      PlanningContext& context) const override {
-    return child->fieldSortConjunction(context);
-  }
 
   std::optional<ValueEnvelope> requiredValueEnvelope(
       std::string_view field) const override {
     return child->requiredValueEnvelope(field);
+  }
+
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    return child->mayMatch(view);
   }
 
   void validateLogicalImpl(
@@ -63,8 +75,12 @@ public:
     return child->appendFilterKey(out, ctx);
   }
 
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
+
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
+
+  void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
 };
 
 inline const Query* peelBoost(const Query* query, float& boost) {

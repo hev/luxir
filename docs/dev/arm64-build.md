@@ -44,7 +44,8 @@ and libm remain dynamic.
 Cross builds use the linker supplied by the toolchain. Native builds retain
 automatic selection of a faster host linker.
 
-The vcpkg manifest and overlay ports are shared with native builds. The ARM64
+The vcpkg manifest and overlay ports are shared with native builds, including
+the OpenSSL libcurl dependency and its asynchronous DNS resolver for S3. The ARM64
 triplet builds Release libraries only; native protobuf/gRPC tools have a
 separate host triplet. Like vcpkg's own Linux toolchain, the triplet compiles
 dependencies with `-fPIC`. Luxir itself keeps the compiler's default PIE code,
@@ -70,7 +71,8 @@ qemu-aarch64 -cpu cortex-a53 -L "$arm64_sysroot" \
 ```
 
 QEMU user-mode checks the executable against the target CPU and libraries.
-Kernel-specific tests still need a native ARM64 host: for example,
+Kernel-specific tests still need a native ARM64 host, where the regular
+[native workflow](build-setup.md) builds for the host CPU: for example,
 [QEMU 8.2 ignores huge-page advice](https://github.com/qemu/qemu/blob/v8.2.2/linux-user/mmap.c#L908-L971),
 so allocator tests that inspect `/proc/self/smaps` cannot validate those hints
 under that emulator.

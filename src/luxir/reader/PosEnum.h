@@ -34,7 +34,7 @@ class PosEnum {
     }
 
     int64_t candidateOrd = docsEnum.pendingPosBlockOrd;
-    int64_t candidateOffset = docsEnum.pendingPosAbsoluteOffset;
+    int64_t candidateOffset = docsEnum.pendingPosStreamOffset;
     docsEnum.pendingPosSeekValid = false;
     int64_t streamOrd = posOrd + (posBufEnd - posBufIdx);
     if (candidateOrd <= streamOrd) {
@@ -46,6 +46,13 @@ class PosEnum {
     // A seek invalidates every boundary derived from the old buffer.
     posBufIdx = posBufEnd = posBufLimit = 0;
     skipCount(SkipStats::posSeeks);
+  }
+
+  static void decodeBlock(InputStream& input, int32_t* out) {
+    uint32_t count = Postings::POSITIONS_BLOCK_SIZE;
+    input.skip(IndexCodec::posCodec.decodeBlock(input.ptr(), input.left(), (uint32_t*)out, count));
+    assert(count == Postings::POSITIONS_BLOCK_SIZE);
+    skipCount(SkipStats::posBlocksDecoded);
   }
 
   bool ensurePositionDeltaAvailable() {
@@ -67,14 +74,9 @@ class PosEnum {
 
     assert(posBufLimit == posBufEnd);
     if (posOrd <= lastBlockEncodedPosOrd(docsEnum.ttf)) {
-      uint32_t outSz = Postings::POSITIONS_BLOCK_SIZE;
-      auto bytesRead = IndexCodec::posCodec.decodeBlock(
-          posIS.ptr(), posIS.left(), (uint32_t*) posBuf, outSz);
-      posIS.skip(bytesRead);
-      assert(outSz == Postings::POSITIONS_BLOCK_SIZE);
-      skipCount(SkipStats::posBlocksDecoded);
+      decodeBlock(posIS, posBuf);
       posBufIdx = 0;
-      posBufEnd = (int32_t) outSz;
+      posBufEnd = Postings::POSITIONS_BLOCK_SIZE;
       posBufLimit = (int32_t) std::min((int64_t) posBufEnd, leftToRead);
     } else {
       assert(leftToRead < Postings::POSITIONS_BLOCK_SIZE);
@@ -96,6 +98,25 @@ class PosEnum {
 public:
   static constexpr int32_t END = PostingsReader::END;
 
+  // One document owns the entire position stream. There is no docs stream
+  // to align, and a single position is inline in the dictionary.
+  template <class Emit>
+  static bool visitPulsed(const TermsEnum::PostingsState& state, Emit&& emit) {
+    assert(state.hasPositions && state.docsStart == state.docsEnd && state.totalTermFreq > 0);
+    if (state.totalTermFreq == 1) return emit(state.pulsedPos - 1);
+    auto input = state.posIS;
+    assert(input.offset() == state.posStart);
+    int32_t pos = -1;
+    auto left = state.totalTermFreq;
+    for (; left >= Postings::POSITIONS_BLOCK_SIZE; left -= Postings::POSITIONS_BLOCK_SIZE) {
+      int32_t block[Postings::POSITIONS_BLOCK_SIZE];
+      decodeBlock(input, block);
+      for (auto delta : block) if (!emit(pos += delta)) return false;
+    }
+    while (left-- > 0) if (!emit(pos += (int32_t)input.readVint())) return false;
+    return true;
+  }
+
   explicit PosEnum(DocsPosEnum& docsEnum)
       : docsEnum(docsEnum), posIS(docsEnum.positionInput), posBuf(pb) {
     assert(docsEnum.hasPositions);
@@ -110,7 +131,9 @@ public:
     assert(!docsEnum.positionBatchActive);
     docsEnum.enablePositionTracking();
 
-    if (docsEnum.docsSize == 0) {
+    if (docsEnum.docsSize == 0 && docsEnum.ttf == 1) {
+      // A pulsed single-occurrence term inlines its position in the term
+      // dictionary; any other pulsed term reads the positions stream.
       posBuf[0] = docsEnum.pulsedPosition;
       posBufEnd = posBufLimit = 1;
     } else {
@@ -120,6 +143,7 @@ public:
 
   PosEnum(const PosEnum&) = delete;
 
+  template<auto Poll = nullptr>
   void startPositions() {
     assert(!docsEnum.docBlockResident);
     assert(!docsEnum.docsOnlyConsumed);
@@ -130,14 +154,16 @@ public:
     docsEnum.materializePendingPositionRepair();
     applyPendingSeek();
     pos = -1;
+    size_t skipped = 0;
     while (posOrd < docsEnum.posOrdStart) {
+      if constexpr (Poll != nullptr) if ((skipped++ & 63) == 0) Poll();
       auto numToSkip = docsEnum.posOrdStart - posOrd;
       auto leftInBlock = posBufEnd - posBufIdx;
 
       if (numToSkip <= leftInBlock) {
         posBufIdx += (int32_t) numToSkip;
         posOrd += numToSkip;
-        posBufLimit = std::min(posBufIdx + docsEnum.tfreq, posBufEnd);
+        posBufLimit = posBufIdx + std::min(docsEnum.tfreq, posBufEnd - posBufIdx);
         return;
       }
 
@@ -165,14 +191,9 @@ public:
         return;
       }
 
-      uint32_t outSz = Postings::POSITIONS_BLOCK_SIZE;
-      auto bytesRead = IndexCodec::posCodec.decodeBlock(
-          posIS.ptr(), posIS.left(), (uint32_t*) posBuf, outSz);
-      posIS.skip(bytesRead);
-      assert(outSz == Postings::POSITIONS_BLOCK_SIZE);
-      skipCount(SkipStats::posBlocksDecoded);
+      decodeBlock(posIS, posBuf);
       posBufIdx = 0;
-      posBufEnd = (int32_t) outSz;
+      posBufEnd = Postings::POSITIONS_BLOCK_SIZE;
       posBufLimit = std::min(posBufEnd, docsEnum.tfreq);
     }
   }

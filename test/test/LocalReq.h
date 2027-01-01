@@ -4,7 +4,9 @@
 #pragma once
 
 #include "TestUtils.h"
+#include "luxir/api/weighted_field.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/search/SearchEngine.h"
 
 #include <cassert>
 #include <deque>
@@ -72,10 +74,14 @@ public:
   OpCursor& filter(const luxir::api::Query& query,
                    std::initializer_list<std::string_view> exceptOps = {});
   OpCursor& matchFilter(std::string_view field, std::string_view value);
-  OpCursor& prefixQuery(std::string_view field, std::string_view prefix);
+  OpCursor& prefixQuery(std::string_view field, std::string_view prefix, int maxExpansions = 0);
+  OpCursor& wildcardQuery(std::string_view field, std::string_view pattern);
+  OpCursor& regexQuery(std::string_view field, std::string_view pattern);
   OpCursor& fuzzyQuery(std::string_view field, std::string_view term,
                        int maxEdits = -1, int prefixLength = -1, int maxExpansions = 0);
-  OpCursor& simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames);
+  // Without other `names`, any field can be typed as name:value.
+  OpCursor& simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames,
+                        std::initializer_list<std::string_view> names = {"*"});
   OpCursor& exprQuery(std::string_view q);
   OpCursor& phraseQuery(std::string_view field, std::initializer_list<std::string> words);
   OpCursor& phraseText(std::string_view field, std::string_view text);
@@ -86,6 +92,7 @@ public:
   OpCursor& countLimit(int64_t n = -1);
   OpCursor& getScores(bool v = true);
   OpCursor& minScore(float v);
+  OpCursor& matchedQueries(bool scores = false);  // every name; TopDocs / Fusion, by op kind
   OpCursor& documentFormat(luxir::api::DocFormat v);
   OpCursor& withStats() { return countLimit().getScores(); }
 
@@ -136,7 +143,7 @@ class LocalReq : private LocalReqViewHolder, public SearchRequest {
 
 public:
   luxir::ArenaResource mr;                  // pmr view over the base arena for build helpers
-  std::vector<SearchResponse*> responses;   // retained (arenas kept alive until done())
+  std::vector<SearchResponse*> responses;   // retained (arenas kept alive until done()), added under mutex
 
   static LocalReq* create(SearchEngine& engine, google::protobuf::Arena* arena = nullptr) {
     arena = arena ? arena : createArena();
@@ -148,6 +155,10 @@ public:
   }
 
   ReplyStatus reply(SearchResponse& response) override {
+    // took_us differs on every execution; tests compare whole responses.
+    response.proto.took_us = 0;
+    // Several streaming ops of one request can reply at the same time.
+    std::lock_guard lock(mutex);
     responses.push_back(&response);  // retain; the response's arena stays alive until done()
     return ReplyStatus::OK;
   }
@@ -164,6 +175,13 @@ public:
   }
 
   // --- request-level setters ---
+  // The search waits (up to timeoutMs) until the collection serves `token`
+  // or a later commit (a replica refreshes on it).
+  LocalReq& minCommit(std::string_view token, uint64_t timeoutMs) {
+    view.min_commit = build::arenaStr(mr, token);
+    view.min_commit_timeout_ms = timeoutMs;
+    return *this;
+  }
   LocalReq& collection(std::string_view name) {
     view.collection = build::arenaStr(mr, name);
     return *this;
@@ -190,6 +208,11 @@ public:
   }
 
   // --- top-level op builders (descend from the root) ---
+  luxir::api::SearchOp& rawOp(std::string_view name) {
+    auto* op = arenaNew<luxir::api::SearchOp>();
+    appendOp(view.ops, name, op);
+    return *op;
+  }
   OpCursor& topDocs(std::string_view name = "q") { return rootCursor_.topDocs(name); }
   OpCursor& facet(std::string_view name, std::string_view field) { return rootCursor_.facet(name, field); }
   OpCursor& rangeFacet(std::string_view name, std::string_view field) { return rootCursor_.rangeFacet(name, field); }
@@ -214,6 +237,11 @@ public:
   LocalReq& execute(int32_t maxParallel) {
     engine.submit(*this, maxParallel);
     return *this;
+  }
+
+  LocalReq& execute(std::shared_ptr<IndexReader> view, bool parallel = true) {
+    SearchRequest::reader = std::move(view);
+    return execute(parallel);
   }
 
   // --- result inspection (reads go through the concrete classes' accessors) ---
@@ -252,6 +280,18 @@ public:
   std::vector<Doc> getDocs(std::string_view opName = "q") const {
     const auto* dl = docList(opName);
     return dl ? convertResultsToDocs(*dl) : std::vector<Doc>{};
+  }
+  // The op's documents from every streamed batch; getDocs() has only the first.
+  std::vector<Doc> getAllDocs(std::string_view opName = "q") const {
+    std::vector<Doc> docs;
+    for (const auto* response : responses) {
+      const auto* op = response->proto.ops.find(opName);
+      const auto* dl = op ? (**op).docList() : nullptr;
+      if (!dl) continue;
+      auto batch = convertResultsToDocs(*dl);
+      docs.insert(docs.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+    }
+    return docs;
   }
   int64_t getMatchCount(std::string_view opName = "q") const {
     const auto* dl = docList(opName);
@@ -366,6 +406,21 @@ private:
       std::vector<std::vector<float>> vals;
       for (const auto& vec : av->v) {
         if (vec.f32) vals.emplace_back(vec.f32->v.begin(), vec.f32->v.end());
+      }
+      doc.push_back({std::string(name), std::move(vals)});
+    } else if (const auto* av = std::get_if<luxir::api::ArrVal>(&val.kind)) {
+      if (!av->v.empty() && std::holds_alternative<bool>(av->v[0].kind)) {
+        std::vector<bool> vals;
+        for (const auto& elem : av->v) vals.push_back(std::get<bool>(elem.kind));
+        doc.push_back({std::string(name), std::move(vals)});
+        return;
+      }
+      // A list of double arrays (multi-valued GEO_POINT); other lists are not read.
+      std::vector<std::vector<double>> vals;
+      for (const auto& elem : av->v) {
+        const auto* a = std::get_if<luxir::api::ArrDouble>(&elem.kind);
+        if (a == nullptr) return;
+        vals.emplace_back(a->v.begin(), a->v.end());
       }
       doc.push_back({std::string(name), std::move(vals)});
     }
@@ -583,14 +638,19 @@ inline OpCursor& OpCursor::matchFilter(std::string_view field, std::string_view 
   m.val = v;
   return filter(q);
 }
-inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames) {
+inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames,
+                                       std::initializer_list<std::string_view> names) {
   auto& s = getOrCreateQuery().kind.emplace<luxir::api::SimpleQuery>();
   s.q = build::arenaStr(req_->mr, q);
   auto* arr = build::allocArray(s.fields, fieldNames.size(), req_->mr);
-  size_t i = 0;
   for (const auto& f : fieldNames) {
-    arr[i++] = build::arenaStr(req_->mr, f);
+    [[maybe_unused]] bool valid =  // name or name^weight
+        luxir::api::splitWeightedField(build::arenaStr(req_->mr, f), arr->field, arr->weight);
+    assert(valid);
+    arr++;
   }
+  auto* qualifier = build::allocArray(s.qualifiers, names.size(), req_->mr);
+  for (auto name : names) (qualifier++)->first = build::arenaStr(req_->mr, name);
   return *this;
 }
 inline OpCursor& OpCursor::exprQuery(std::string_view q) {
@@ -598,10 +658,24 @@ inline OpCursor& OpCursor::exprQuery(std::string_view q) {
   e.q = build::arenaStr(req_->mr, q);
   return *this;
 }
-inline OpCursor& OpCursor::prefixQuery(std::string_view field, std::string_view prefix) {
+inline OpCursor& OpCursor::prefixQuery(std::string_view field, std::string_view prefix,
+                                       int maxExpansions) {
   auto& p = getOrCreateQuery().kind.emplace<luxir::api::PrefixQuery>();
   p.field = build::arenaStr(req_->mr, field);
   p.prefix = build::arenaStr(req_->mr, prefix);
+  p.max_expansions = maxExpansions;
+  return *this;
+}
+inline OpCursor& OpCursor::wildcardQuery(std::string_view field, std::string_view pattern) {
+  auto& w = getOrCreateQuery().kind.emplace<luxir::api::WildcardQuery>();
+  w.field = build::arenaStr(req_->mr, field);
+  w.pattern = build::arenaStr(req_->mr, pattern);
+  return *this;
+}
+inline OpCursor& OpCursor::regexQuery(std::string_view field, std::string_view pattern) {
+  auto& r = getOrCreateQuery().kind.emplace<luxir::api::RegexQuery>();
+  r.field = build::arenaStr(req_->mr, field);
+  r.pattern = build::arenaStr(req_->mr, pattern);
   return *this;
 }
 inline OpCursor& OpCursor::fuzzyQuery(std::string_view field, std::string_view term,
@@ -646,6 +720,13 @@ inline OpCursor& OpCursor::batchSize(int32_t n) { asTopDocs().batch_size = n; re
 inline OpCursor& OpCursor::countLimit(int64_t n) { asTopDocs().count_limit = n; return *this; }
 inline OpCursor& OpCursor::getScores(bool v) { asTopDocs().get_scores = v; return *this; }
 inline OpCursor& OpCursor::minScore(float v) { asTopDocs().min_score = v; return *this; }
+inline OpCursor& OpCursor::matchedQueries(bool scores) {
+  auto* matched = req_->arenaNew<luxir::api::MatchedQueries>();
+  matched->scores = scores;
+  if (auto* td = std::get_if<luxir::api::TopDocs>(&op_->kind)) td->matched_queries = matched;
+  else std::get<luxir::api::Fusion>(op_->kind).matched_queries = matched;
+  return *this;
+}
 inline OpCursor& OpCursor::documentFormat(luxir::api::DocFormat v) { asTopDocs().document_format = v; return *this; }
 
 inline OpCursor& OpCursor::limit(int64_t n) {

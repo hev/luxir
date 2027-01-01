@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
+#include "luxir/reader/SegmentCore.h"
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -22,6 +24,7 @@
 #include "luxir/index/PointsWriter.h"
 #include "luxir/reader/PointsReader.h"
 #include "luxir/store/Directory.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/util/random.h"
 #include "luxir/util/screaming.h"
 
@@ -138,6 +141,7 @@ std::vector<int32_t> shuffledDocs(uint64_t count, PointShape shape) {
 class PointsFixture {
   RAMDir dir;
   std::shared_ptr<InputFile> inputFile;
+  OperationReadScope reads;
   InputStream input;
   std::unique_ptr<PointsReader> points;
   PointShape shape;
@@ -187,7 +191,6 @@ public:
       : shape(shape), count(pointCount()) {
     auto file = dir.createFile("points");
     OutputStream out(file.get());
-    out.streamNumber = 0;
     out.writeBytes("pre");
     PointsWriter writer(out, options);
     writePoints(writer);
@@ -196,9 +199,10 @@ public:
     dir.finishFile(*file);
 
     inputFile = dir.openFile("points");
-    input = inputFile->getInputStream();
-    points = std::make_unique<PointsReader>(input, data.pointsLoc.offset(),
-                                            data.pointsMetaOff);
+    auto bytes = reads.scope.pin(ReadPart::wholeFile(*inputFile, PartKind::POINTS).whole());
+    input = InputStream(bytes.data(), bytes.data() + bytes.size());
+    points = std::make_unique<PointsReader>(input, data.pointsStart,
+                                            data.pointsMetaOff, data.directoryBytes);
     points->validate();
     if (points->pointCount() != count) {
       throw std::logic_error("points benchmark point count mismatch");
@@ -310,6 +314,7 @@ uint32_t firstLeafEarlyCount(PointsReader &points) {
 
 void BM_PointsMaterialize(benchmark::State &state, PointShape shape,
                           PointsWriter::Options options) {
+  luxir::test::TestReadScope reads;
   int32_t windowPermille = (int32_t)state.range(0);
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf, windowPermille))
     return;
@@ -357,6 +362,7 @@ void BM_PointsMaterialize(benchmark::State &state, PointShape shape,
 void BM_PointsBounds(benchmark::State &state, PointShape shape,
                      PointsWriter::Options options, FenceArm arm,
                      bool reportEarly) {
+  luxir::test::TestReadScope reads;
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf))
     return;
 
@@ -389,6 +395,7 @@ void BM_PointsBounds(benchmark::State &state, PointShape shape,
 
 void BM_PointsSize(benchmark::State &state, PointShape shape,
                    PointsWriter::Options options) {
+  luxir::test::TestReadScope reads;
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf))
     return;
 

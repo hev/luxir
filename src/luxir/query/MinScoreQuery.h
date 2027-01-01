@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "Query.h"
+#include "BoostQuery.h"
 #include "QueryPrep.h"
 
 namespace luxir {
@@ -31,14 +31,8 @@ class MinScoreQuery final : public Query {
   Query* child;
   float minScore;
 
-  static float childFloor(float floor, float minScore, float multiplier,
-                          bool scored) {
-    if (!scored || multiplier == 0.0f) return minScore;
-    float translated = multiplier == 1.0f
-        ? floor
-        : std::nextafter(floor / multiplier,
-                         -std::numeric_limits<float>::infinity());
-    return std::max(translated, minScore);
+  static int32_t childFlags(int32_t flags) {
+    return (flags & ~EXCLUSION_WINDOW_FILL) | NEED_SCORES | ALLOW_PRUNING;
   }
 
   class Scorer final : public Query::Scorer {
@@ -47,6 +41,7 @@ class MinScoreQuery final : public Query {
     float multiplier;
     float current = 0.0f;
     int32_t doc = -1;
+    int32_t confirmed = -1;  // the match that advanceWindow returned last
     bool scored;
 
     bool acceptScore() {
@@ -135,7 +130,8 @@ class MinScoreQuery final : public Query {
       if (min >= max) return max;
       int32_t candidate = advanceApproximationWindow(min, max);
       while (candidate < max) {
-        if (matches()) return candidate;
+        if (candidate == confirmed) return candidate;
+        if (matches()) return confirmed = candidate;
         candidate = approximationNext();
       }
       return candidate;
@@ -432,6 +428,14 @@ class MinScoreQuery final : public Query {
   }
 
 public:
+  // Keep the membership cut-off when translating a competitive score floor.
+  static float childFloor(float floor, float minScore, float multiplier,
+                          bool scored) {
+    if (!scored || multiplier == 0.0f) return minScore;
+    float translated = Query::unscaleScoreFloor(floor, multiplier);
+    return std::max(translated, minScore);
+  }
+
   MinScoreQuery(Query* child, float minScore)
     : Query(QueryKind::MIN_SCORE), child(child), minScore(minScore) {
     if (!std::isfinite(minScore)) {
@@ -443,11 +447,11 @@ public:
     const auto& rhs = static_cast<const MinScoreQuery&>(other);
     return std::bit_cast<uint32_t>(minScore)
                == std::bit_cast<uint32_t>(rhs.minScore)
-        && child->equals(*rhs.child);
+        && sameScoringClause(child, rhs.child);
   }
 
   uint64_t hashImpl() const override {
-    return mixHash(mixHash(Query::hashImpl(), child->hash()),
+    return mixHash(mixHash(Query::hashImpl(), scoringClauseHash(child)),
                    std::bit_cast<uint32_t>(minScore));
   }
 
@@ -457,6 +461,10 @@ public:
   std::optional<ValueEnvelope> requiredValueEnvelope(
       std::string_view field) const override {
     return child->requiredValueEnvelope(field);
+  }
+
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    return child->mayMatch(view);
   }
 
   void validateLogicalImpl(
@@ -472,8 +480,12 @@ public:
     return FilterKeyScope::UNCACHEABLE;
   }
 
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
+
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
+
+  void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
 
   class Weight final : public Query::Weight {
     Query::Weight* childWeight;
@@ -493,7 +505,7 @@ public:
         : child(std::move(child)), minScore(minScore), multiplier(multiplier),
           scored(scored) {}
 
-      Query::Scorer* createScorer(
+      Query::Scorer* createScorerImpl(
           MemPool& targetPool, IndexReader::Segment& segment) override {
         return buildPull(targetPool, scorerSupplier(targetPool, segment));
       }
@@ -524,17 +536,17 @@ public:
            float multiplier)
       : Query::Weight(context, query, flags), minScore(query.minScore),
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0) {
-      childWeight = query.child->createWeight(
-          context, (flags & ~EXCLUSION_WINDOW_FILL) | NEED_SCORES | ALLOW_PRUNING,
+      childWeight = context.buildForwardedChildWeight(
+          query, *query.child, childFlags(flags),
           1.0f);
-      // Only the prepare requirement carries over: match-all, constant
+      // Only preparation traits carry over: match-all, constant
       // counts, and count/top-k composition all describe the child's
       // unfiltered membership.
-      traits = childWeight->getFlags() & NEEDS_PREPARE;
+      traits = childWeight->getFlags() & (NEEDS_PREPARE | CONSUMES_DOMAIN);
       if (!scored) traits |= IS_CONSTANT_SCORING;
     }
 
-    std::unique_ptr<Query::Weight::PreparedWeight> prepare(
+    std::unique_ptr<Query::Weight::PreparedWeight> prepareImpl(
         Query::Weight::PrepareContext& ctx) override {
       QueryPrep::PreparedSource source;
       source.weight = childWeight;
@@ -545,7 +557,7 @@ public:
                                         multiplier, scored);
     }
 
-    Query::Scorer* createScorer(
+    Query::Scorer* createScorerImpl(
         MemPool& targetPool, IndexReader::Segment& segment) override {
       return buildPull(targetPool, scorerSupplier(targetPool, segment));
     }

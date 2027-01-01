@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <benchmark/benchmark.h>
 
 #include <string>
@@ -55,6 +56,7 @@ int32_t count(Enum& terms) {
 }
 
 void BM_AutomatonEnum(benchmark::State& state, std::string_view pattern, bool regex, bool brute) {
+  luxir::test::TestReadScope reads;
   Budget budget(10'000'000);
   ByteDfa dfa = regex ? compileRegex(pattern, budget) : compileWildcard(pattern, budget);
   auto& fixture = benchIndex();
@@ -62,7 +64,7 @@ void BM_AutomatonEnum(benchmark::State& state, std::string_view pattern, bool re
   int32_t matched = 0;
   for (auto _ : state) {
     auto guard = fixture.getIndex().pool.rewindScopeGuard();
-    TermsEnum source(guard.pool(), segment->postingsReader(), fixture.getField().fieldInfo);
+    TermsEnum source(guard.pool(), segment->postingsReader(), fixture.getField().fieldInfo());
     if (brute) {
       BruteDfaTermsEnum terms(source, dfa.view());
       matched = count(terms);

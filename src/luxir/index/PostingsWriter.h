@@ -5,165 +5,206 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <assert.h>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+#include <oneapi/tbb/task_group.h>
 #include "luxir/index/TrieBuilder.h"
-#include "luxir/index/IndexRamBudget.h"
 #include "luxir/index/IdRange.h"
 #include "luxir/util/MemPool.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/StrRef.h"
 #include "luxir/store/OutputStream.h"
 #include "luxir/store/Directory.h"
 #include "luxir/codec/StreamVByte.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/PostingsGroupTable.h"
+#include "IndexFieldInfo.h"
+#include "luxir/reader/SegmentCatalog.h"
+#include "luxir/reader/CatalogRange.h"
+#include "luxir/reader/IdFilter.h"
+#include "luxir/reader/Space.h"
 #include "ScreamingBuilder.h"
 #include "luxir/codec/Codec.h"
+#include "luxir/codec/PackedTail.h"
 #include "luxir/schema/FieldType.h"
 #include "luxir/util/screaming.h"
-#include "luxir/util/Signal.h"
 #include "LiveDocsWriter.h"
 #include "VersionRunBuilder.h"
 
 
 namespace luxir {
 
-/**
- * PostingsWriter is used to write the postings for a segment.
- * A single Inverter uses/owns a PostingsWriter.
- * PostingsWriter is currently single-threaded, but will be made multithreaded in the future for faster flushing.
- *
- * The high level strategy is to write the lowest levels first since higher level information needs/points to that info.
- *
- * For all terms in a field:
- *   For all documents containing that term:
- *     For all positions in that document:
- *       - Write all the positions and remember the number as termfreq
- *     - Write the termdoc info (doc,termfreq,pointer_to_positions) and remember the number as docfreq
- *   - Write the term info (term,docfreq,pointer_to_docs)
- */
+static_assert(kReadViewSlack == SVB_OVERREAD_PAD);
+
+struct WrittenPoints {
+  field_parts::Points points;
+  field_parts::Bounds bounds;
+};
+
+class Metrics;
+
+// Writes a segment's postings, columns, row spaces and catalog.
+// An inverter owns its writer. Merge tasks use independent stream checkouts.
 class PostingsWriter {
 public:
-  static constexpr uint64_t SMALL_SEGMENT_BYTES = 64ULL << 20;
   static constexpr size_t RAM_SPILL_BYTES = 4ULL << 20;
 
-  // IndexFieldInfo adds extra info needed at index time to SegFieldInfo.
-  struct IndexFieldInfo : public SegFieldInfo {
-  };
+  using IndexFieldInfo = luxir::IndexFieldInfo;
 
   // The id field's bounds, captured when its dictionary is finalized. Absent
   // when no finalized dictionary was written for it; callers then derive them.
   std::optional<IdRange> idRange;
   std::optional<uint64_t> idDictionaryBlocks;
+  // The root id dictionary's membership filter. Set before writing.
+  IdFilter::Options idFilterOptions;
+  Metrics* metrics = nullptr;  // Node counters, installed by the owning IndexWriter.
 
 private:
   Directory& directory;
-  int32_t maxDoc;  // set by caller
+  const bool streamingOutput;
+  std::vector<RowSpace> spaces;
+  CatalogRange catalog;
   int64_t sizeInBytes = 0; // total size of all files written
   // Immutable request births, referenced from segment metadata rather than a field.
-  seg_location versionRunsLoc;
-  uint32_t versionRunCount = 0;
+  VersionRunsDescriptor versions;
   bool finished = false;
 
-  // Files available for use, sorted so largest are at the back. Reusing the
-  // largest keeps residual streams small enough to fold into file 0 at finish.
-  std::vector<OutputStream*> freeFiles;
   std::string segStr;
 
-  // Actual RAM retained by filesystem delegating files is a separate forced
-  // reservation from inverter or merge working memory. Writes never wait, but
-  // reservation growth still wakes the existing pressure machinery.
-  std::mutex delegatedRamMutex;
-  IndexRamBudget::Guard delegatedRamGuard;
-  int64_t delegatedRamBytes = 0;
-  bool ramDelegatingFiles = false;
+  std::function<bool(int64_t, bool)> accountOutput;
+  size_t writeBufferLimit = SIZE_MAX;
 
   struct DataFile {
-    OutputStream out;
     std::unique_ptr<File> file;
+    OutputStream out;
     uint32_t fileNum;
-    bool collapseProtected = false;
-    bool collapsed = false;
+    bool available = false;
+
+    DataFile(Directory& dir, std::string_view segStr, uint32_t fileNum, size_t bufferLimit)
+        : fileNum(fileNum) {
+      auto name = Postings::getIndexFileName(segStr, fileNum);
+      file = dir.createFile(name);
+      if (!file) throw FileIOException("Failed to create segment file: " + name);
+      file->limitWriteBuffer(bufferLimit);
+      out.setFile(file.get());
+      // Every file starts with its header, so no part starts at offset 0 and
+      // the location {0, 0} stays free to mean "no part".
+      out.writeBytes(Postings::LUXIR_HEADER);
+    }
   };
 
-  struct FileRelocation {
-    uint32_t fileNum;
-    uint64_t baseOffset;
-  };
-  static constexpr uint32_t DROPPED_FILE = UINT32_MAX;
-  std::deque<DataFile> files;
-  // These are dequeues so elements don't move
-  // TODO: put these in the pool?
+  std::mutex primaryMutex;
+  std::optional<DataFile> primary;
+  std::mutex spillMutex;
+  std::vector<std::unique_ptr<DataFile>> spillFiles;  // Null slots are reserved for creation.
   std::deque<IndexFieldInfo> fieldInfos;
-  // Guards the shared writer state that concurrent field-merge tasks touch: the
-  // free-stream pool (freeFiles/files), the field registry (fieldInfos), and pool
-  // (via copyTerm).  Checked-out OutputStreams are exclusively owned and need no lock.
-  std::mutex mutex;
+  std::mutex mutex;  // Field registry and its pool.
 public:
   MemPool pool;  // during concurrent writing, access only under mutex (see copyTerm)
   uint64_t segId;
+  uint64_t creatorEpoch;
 
 public:
-  PostingsWriter(Directory& dir, uint64_t segId, int32_t maxDoc = -1,
-                 IndexRamBudget* ramBudget = nullptr,
-                 bool ramDelegatingFiles = false)
-      : directory(dir), maxDoc(maxDoc),
-        delegatedRamGuard(ramBudget == nullptr
-            ? IndexRamBudget::Guard() : IndexRamBudget::Guard(*ramBudget, 0)),
-        ramDelegatingFiles(ramDelegatingFiles), segId(segId)
-  {
-    segStr = Postings::getSortableString(segId);
+  PostingsWriter(Directory& dir, uint64_t segId, uint64_t creatorEpoch, int32_t maxDoc = -1)
+      : directory(dir), streamingOutput(dir.capabilities() & Directory::STREAMING_OUTPUT),
+        spaces{{"", maxDoc, {}}}, segStr(Postings::segmentKey(segId, creatorEpoch)),
+        segId(segId), creatorEpoch(creatorEpoch) {}
+
+  ~PostingsWriter() {
+    if (!streamingOutput || finished) return;
+    // Signal every sibling before any file destructor can wait for a transfer.
+    if (primary) primary->file->cancelWrite();
+    for (auto& file : spillFiles) if (file) file->file->cancelWrite();
   }
 
-  void configureRamDelegation(bool enabled,
-                              IndexRamBudget* ramBudget = nullptr) {
-    {
-      const std::lock_guard<std::mutex> lock(delegatedRamMutex);
-      if (ramBudget != nullptr && !delegatedRamGuard) {
-        assert(delegatedRamBytes == 0);
-        delegatedRamGuard = IndexRamBudget::Guard(*ramBudget, 0);
-      }
-      ramDelegatingFiles = enabled;
-    }
-    if (!enabled) {
-      // Called only after indexing has quiesced or before a merge starts.
-      // Existing candidate streams must spill too; changing only future file
-      // creation would retain threshold times stream-count RAM on a big flush.
-      for (auto& file : files) file.out.disableRamBuffering();
-    }
+  // The inverter's owner samples this at batch boundaries.
+  size_t retainedOutputBytes() const noexcept {
+    if (!streamingOutput) return 0;
+    size_t bytes = primary ? primary->file->pendingWriteBytes() : 0;
+    for (const auto& file : spillFiles) if (file) bytes += file->file->pendingWriteBytes();
+    return bytes;
   }
+
+  // Only the producer or the owner of an idle inverter inspects the files.
+  File::PendingWrite pendingOutput() const noexcept {
+    if (!streamingOutput) return {};
+    File::PendingWrite result;
+    auto include = [&](const DataFile& file) {
+      auto writing = file.file->pendingWrite();
+      if (writing.began && (!result.began || *writing.began < *result.began)) result.began = writing.began;
+      if (!result.error) result.error = std::move(writing.error);
+    };
+    if (primary) include(*primary);
+    for (const auto& file : spillFiles) if (file) include(*file);
+    return result;
+  }
+
+  void checkOutput() const {
+    if (auto error = pendingOutput().error) std::rethrow_exception(error);
+  }
+
+  // The owner installs its accounting before writing any checkouts. Merge
+  // checkouts may call it concurrently.
+  // Staging growth may choose file backing. Codec work is already covered by
+  // a merge field lease; an inverter accounts both uses in its active heap.
+  void setOutputAccounting(std::function<bool(int64_t delta, bool staging)> account,
+                           size_t bufferLimit = SIZE_MAX) {
+    accountOutput = std::move(account);
+    writeBufferLimit = bufferLimit;
+  }
+
+  // For a serial writer with no outstanding checkouts. The caller owns the
+  // allowance until all checkouts and encoder state have been released.
+  auto withOutputAccounting(std::function<bool(int64_t delta, bool staging)> account) {
+    accountOutput.swap(account);
+    return scope_guard([this, previous = std::move(account)]() mutable { accountOutput.swap(previous); });
+  }
+
+  bool stageBytes(int64_t delta) { return !accountOutput || accountOutput(delta, true); }
 
   Directory& getDirectory() {
     return directory;
   }
 
   // Thread-safe; fields may be registered concurrently and in any order
-  // (finish() sorts the field table by name).
-  IndexFieldInfo& addField(PackedTerm fieldName) {
+  // (finish() sorts each space's field table by name).
+  IndexFieldInfo& addField(SpaceOrdinal space, PackedTerm fieldName) {
     const std::lock_guard<std::mutex> lock(mutex);
-    fieldInfos.emplace_back(); // we should get default-initialization with this for the SegFieldInfo members
-    fieldInfos.back().fieldname = fieldName;
-    assert(fieldInfos.back().monoLoc.offset() == 0 && fieldInfos.back().monoMetaOff == 0 && fieldInfos.back().columnMetaOff == 0);
-    assert(fieldInfos.back().pointsMetaOff == 0);
-    assert(fieldInfos.back().mono2Loc.offset() == 0 && fieldInfos.back().mono2MetaOff == 0);
-    assert(fieldInfos.back().valDocLoc.offset() == 0 && fieldInfos.back().valDocMetaOff == 0);
+    if (!findSpace(space)) throw std::invalid_argument("field references an undeclared row space");
+    fieldInfos.emplace_back();
+    fieldInfos.back().space = space;
+    fieldInfos.back().header.name = fieldName;
     return fieldInfos.back();
   }
 
   // copies the fieldName into the pool associated with this PostingsWriter.
-  IndexFieldInfo& addField(std::string_view fieldName) {
-    return addField(copyTerm(fieldName));
+  IndexFieldInfo& addField(SpaceOrdinal space, std::string_view fieldName) {
+    return addField(space, copyTerm(fieldName));
+  }
+
+  void addStoredField(SpaceOrdinal space, std::string_view name, int32_t maxDoc,
+                      const field_parts::Stored& stored) {
+    auto& field = addField(space, name);
+    field.header.type = FieldType::BIN;
+    field.header.flags = FieldType::STORED;
+    field.setPresence({maxDoc, {}});
+    field.setStored(stored);
   }
 
   // Thread-safe copy of a term into this writer's pool; the copy lives until the
@@ -173,64 +214,247 @@ public:
     return PackedTerm(pool, s);
   }
 
-
-  // make sure that numFiles can be obtained, and if not create more.
-  void reserveFiles(size_t numFiles) {
+  std::span<const field_parts::TermRun> copyTermRuns(std::span<const field_parts::TermRun> runs) {
+    using field_parts::TermRun;
     const std::lock_guard<std::mutex> lock(mutex);
-    _reserveFiles(numFiles);
+    auto* copy = (TermRun*)pool.alloc(runs.size_bytes(), alignof(TermRun));
+    std::uninitialized_copy(runs.begin(), runs.end(), copy);
+    return {copy, runs.size()};
   }
+
+  // Keep the endpoints in this writer's pool until the catalog is encoded.
+  field_parts::DictionaryBounds dictionaryBounds(std::string_view first, std::string_view last,
+                                                  FieldType::Type type) {
+    using field_parts::DictionaryBounds;
+    using Lower = DictionaryBounds::Lower;
+    using Upper = DictionaryBounds::Upper;
+    const auto cap = FieldType::dictionaryBoundsCap(type);
+    const std::lock_guard<std::mutex> lock(mutex);
+    PackedTerm lower(pool, first.substr(0, cap));
+    auto lowerMode = first.size() > cap ? Lower::ROUNDED : Lower::EXACT;
+    if (last.size() <= cap) return {lower, PackedTerm(pool, last), lowerMode, Upper::INCLUSIVE};
+
+    auto prefix = last.substr(0, cap);
+    while (!prefix.empty() && (unsigned char)prefix.back() == UCHAR_MAX) prefix.remove_suffix(1);
+    if (prefix.empty()) return {lower, PackedTerm(nullptr), lowerMode, Upper::UNBOUNDED};
+    PackedTerm::TermBuffer successor;
+    std::memcpy(successor.data(), prefix.data(), prefix.size());
+    successor[prefix.size() - 1] = (char)((unsigned char)prefix.back() + 1);
+    PackedTerm upper(pool, {successor.data(), prefix.size()});
+    return {lower, upper, lowerMode, Upper::EXCLUSIVE};
+  }
+
 
 private:
-  // caller holds mutex
-  void _reserveFiles(size_t numFiles) {
-    while (freeFiles.size() < numFiles) {
-      uint32_t fnum = (uint32_t)files.size();
-      // TODO: in the future, if this does IO, we may not want to lock?
-      Directory::FileCreateOptions options;
-      options.ramDelegating = ramDelegatingFiles;
-      options.ramSpillBytes = RAM_SPILL_BYTES;
-      options.ramBytesChanged = [this](int64_t delta) noexcept {
-        adjustDelegatedRam(delta);
-      };
-      std::unique_ptr<File> file = directory.createFile(
-          Postings::getIndexFileName(segStr, fnum), std::move(options));
-      files.emplace_back(DataFile{OutputStream{},std::move(file), fnum});
-      files.back().out.setFile( files.back().file.get());
-      files.back().out.streamNumber = fnum;
-      // writing something at the start of the file acts as a sanity check, and also makes file locations of 0
-      // invalid (and thus distinguishable from default-initialized).
-      // TODO: think about embedding other info such as the segment id and file number?
-      files.back().out.writeBytes(Postings::LUXIR_HEADER);
-      // insert at front of free list to maintain sorted order.
-      freeFiles.insert(freeFiles.begin(), &files.back().out);
-    }
+  DataFile& primaryFile() {
+    if (!primary) primary.emplace(directory, segStr, Postings::PRIMARY_FILE, writeBufferLimit);
+    return *primary;
   }
 
-public:
-  // Custom deleter that holds a reference to the factory (PostingsWriter) that was used to obtain it.
-  class OutputStreamDeleter {
-  public:
-    explicit OutputStreamDeleter(PostingsWriter* factory) : factory(factory) {}
-    OutputStreamDeleter() : factory(nullptr) {}
+  static uint64_t alignedTail(const OutputStream& out) {
+    return alignUp(out.size(), MAX_ALIGN);
+  }
 
-    void operator()(OutputStream* os) const {
-      if (os != nullptr) {
-        factory->releaseOutputStream(os);
+  static bool fits(uint64_t base, uint64_t bytes) {
+    return base <= seg_location::maxOffset() && bytes <= seg_location::maxOffset() - base;
+  }
+
+  static void checkSliceSize(uint64_t base, uint64_t bytes) {
+    if (!fits(base, bytes)) throw std::length_error("segment offset exceeds seg_location");
+  }
+
+  static seg_location beginSlice(DataFile& file, size_t bytes) {
+    assert(file.out.size() >= Postings::LUXIR_HEADER.size());
+    checkSliceSize(alignedTail(file.out), bytes);
+    file.out.align(MAX_ALIGN);
+    return {file.fileNum, file.out.size()};
+  }
+
+  // Hands out the shortest spill file no stream is writing; a new file is created only
+  // when every existing one is checked out, so a segment has at most as many spill
+  // files as streams that spilled at the same time.
+  DataFile& claimSpillFile(size_t bytes) {
+    uint32_t number;
+    {
+      const std::lock_guard lock(spillMutex);
+      DataFile* shortest = nullptr;
+      for (const auto& file : spillFiles) {
+        if (file && file->available && fits(alignedTail(file->out), bytes)
+            && (!shortest || file->out.size() < shortest->out.size())) {
+          shortest = file.get();
+        }
+      }
+      if (shortest) {
+        shortest->available = false;
+        return *shortest;
+      }
+      if (spillFiles.size() == seg_location::maxFilenum()) {
+        throw std::length_error("too many segment files");
+      }
+      spillFiles.emplace_back();
+      number = (uint32_t)spillFiles.size();
+    }
+
+    auto file = std::make_unique<DataFile>(directory, segStr, number, writeBufferLimit);
+    const std::lock_guard lock(spillMutex);
+    return *(spillFiles[number - 1] = std::move(file));
+  }
+
+  class StagedStream : private RAMFile {
+    friend class PostingsWriter;
+    PostingsWriter& writer;
+    OutputStream out;
+    DataFile* spillFile = nullptr;
+    seg_location base;
+    size_t chargedBytes = 0;
+
+    bool charge(size_t bytes) {
+      auto delta = (int64_t)bytes - (int64_t)chargedBytes;
+      if (delta && !writer.stageBytes(delta)) return false;
+      chargedBytes = bytes;
+      return true;
+    }
+
+    bool grow(OutputStream& stream, size_t needed) {
+      size_t previous = allocatedBytes();
+      size_t remaining = RAM_SPILL_BYTES - previous;
+      if (needed > remaining) return false;
+      size_t capacity = std::min(nextBufferCapacity(stream, needed), remaining);
+      if (!charge(previous + capacity)) return false;
+      try {
+        RAMFile::flushBuffer(stream, capacity);
+      } catch (...) {
+        charge(previous);
+        throw;
+      }
+      return true;
+    }
+
+    void spill(size_t additionalBytes) {
+      Signal::emit("stagedStreamToFile");
+      RAMFile::flushBuffer(out, 0);
+      checkSliceSize(size(), additionalBytes);
+      auto bytes = size() + additionalBytes;
+      spillFile = &writer.claimSpillFile(bytes);
+      base = beginSlice(*spillFile, bytes);
+      if (size() != 0) spillFile->out.appendFile(*this);
+      else clear();
+      charge(0);
+    }
+
+    void flush(OutputStream& stream, bool deferNewBuffer, size_t minCapacity) override {
+      if (spillFile) {
+        auto& physical = spillFile->out;
+        returnBuffer(stream, physical);
+        if (minCapacity != 0) physical.reserve((uint32_t)minCapacity);
+        else physical.flush(deferNewBuffer);
+        if (!deferNewBuffer) borrowBuffer(stream, physical);
+        return;
+      }
+
+      if (deferNewBuffer) {
+        RAMFile::flushBuffer(stream, 0);
+        return;
+      }
+      size_t needed = std::max(minCapacity, size_t{1});
+      if (!grow(stream, needed)) {
+        spill(needed);
+        auto& physical = spillFile->out;
+        physical.reserve((uint32_t)needed);
+        borrowBuffer(stream, physical);
       }
     }
 
-  private:
-    PostingsWriter* factory;
+    void close(OutputStream& stream) override {
+      flush(stream, true, 0);
+    }
+
+    void appendFile(OutputStream& stream, RAMFile& file) override {
+      size_t bytes = file.size();
+      if (!spillFile && bytes > stream.reserved()) {
+        if (!grow(stream, bytes)) spill(bytes);
+      }
+      if (spillFile) {
+        checkSliceSize(base.offset(), stream.size());
+        checkSliceSize(base.offset() + stream.size(), bytes);
+        auto& physical = spillFile->out;
+        returnBuffer(stream, physical);
+        physical.appendFile(file);
+        borrowBuffer(stream, physical, bytes);
+      } else {
+        file.appendTo(stream);
+        file.clear();
+      }
+    }
+
+    field_parts::Slice finish() {
+      uint64_t bytes = out.size();
+      if (spillFile) {
+        checkSliceSize(base.offset(), bytes);
+        returnBuffer(out, spillFile->out);
+        const std::lock_guard lock(writer.spillMutex);
+        spillFile->available = true;
+        return {base, bytes};
+      }
+      RAMFile::flushBuffer(out, 0);
+      assert(size() == bytes);
+      const std::lock_guard lock(writer.primaryMutex);
+      auto& primary = writer.primaryFile();
+      auto location = beginSlice(primary, bytes);
+      appendTo(primary.out);
+      return {location, bytes};
+    }
+
+  public:
+    explicit StagedStream(PostingsWriter& writer) : RAMFile(""), writer(writer), out(this) {}
+
+    // A spilled file stays unavailable on abandon. The failed segment is
+    // discarded without flushing any of its remaining buffered writes.
+    ~StagedStream() override {
+      clear();
+      charge(0);
+    }
+
+    OutputStream& output() noexcept { return out; }
   };
 
-  typedef std::unique_ptr<OutputStream, OutputStreamDeleter> OutputStreamPtr;
+public:
+  class OutputStreamPtr {
+    friend class PostingsWriter;
+    std::unique_ptr<StagedStream> stream;
+
+    explicit OutputStreamPtr(PostingsWriter& writer)
+        : stream(std::make_unique<StagedStream>(writer)) {}
+
+  public:
+    OutputStreamPtr() = default;
+    explicit operator bool() const noexcept { return stream != nullptr; }
+    OutputStream& operator*() const noexcept { return stream->output(); }
+    OutputStream* operator->() const noexcept { return &stream->output(); }
+    uint64_t pos() const noexcept { return stream->output().size(); }
+  };
+
+  field_parts::Slice finishStream(OutputStreamPtr&& checkout) {
+    assert(checkout.stream && &checkout.stream->writer == this);
+    auto stream = std::move(checkout.stream);
+    return stream->finish();
+  }
+
+  // A term or posting stream needs a file extent only if it contains bytes.
+  field_parts::Slice finishNonemptyStream(OutputStreamPtr&& checkout) {
+    assert(checkout.stream && &checkout.stream->writer == this);
+    if (checkout.pos()) return finishStream(std::move(checkout));
+    checkout.stream.reset();
+    return {};
+  }
 
   void writeVersionRuns(const VersionRunBuilder& builder) {
-    if (!maxDoc) return;
+    if (!spaces.front().maxDoc) return;
     auto stream = getOutputStream();
     VersionRunsOutput output(*stream, (uint32_t)((builder.size() + VersionRuns::BLOCK_SIZE - 1) / VersionRuns::BLOCK_SIZE));
-    versionRunCount = builder.finish(output, (uint32_t)maxDoc);
-    versionRunsLoc = output.finish(versionRunCount);
+    auto count = builder.finish(output, (uint32_t)spaces.front().maxDoc);
+    auto trailerOff = output.finish(count);
+    versions = VersionRunsDescriptor{finishStream(std::move(stream)), trailerOff, count};
   }
 
   class VersionRunsWriter {
@@ -240,85 +464,51 @@ public:
     VersionRunBuilder builder;
     uint32_t lastStart = 0;
     bool added = false;
+    uint32_t blockBound;
 
     VersionRunsOutput& target() {
       if (!output) {
         stream = writer.getOutputStream();
-        output.emplace(*stream);
+        output.emplace(*stream, blockBound);
       }
       return *output;
     }
 
   public:
-    explicit VersionRunsWriter(PostingsWriter& writer) : writer(writer),
-        builder([this](std::span<const char> block, uint32_t first) { target().add(block, first); }) {}
+    explicit VersionRunsWriter(PostingsWriter& writer, uint32_t blockBound = 0) : writer(writer),
+        builder([this](std::span<const char> block, uint32_t first) { target().add(block, first); }), blockBound(blockBound) {}
     VersionRunsWriter(VersionRunsWriter&&) = delete;
 
-    void add(uint32_t firstDocId, uint64_t version) {
+    // split starts a run even when the version equals the previous one.
+    void add(uint32_t firstDocId, uint64_t version, bool split = false) {
       if (added ? firstDocId <= lastStart : firstDocId != 0) {
         throw std::runtime_error("Request-version runs must start at zero and increase");
       }
-      builder.add(firstDocId, version);
+      builder.add(firstDocId, version, split);
       lastStart = firstDocId;
       added = true;
     }
 
     void finish() {
       if (added) {
-        writer.versionRunCount = builder.finish(target(), (uint32_t)writer.maxDoc);
-        writer.versionRunsLoc = target().finish(writer.versionRunCount);
+        auto count = builder.finish(target(), (uint32_t)writer.spaces.front().maxDoc);
+        auto trailerOff = target().finish(count);
+        output.reset();
+        writer.versions = VersionRunsDescriptor{writer.finishStream(std::move(stream)), trailerOff, count};
       }
-      output.reset();
-      stream.reset();
     }
   };
 
-  // Thread-safe.  A checked-out stream is exclusively owned until released.
   OutputStreamPtr getOutputStream() {
-    return std::move(getOutputStreams<1>()[0]);
+    return OutputStreamPtr(*this);
   }
 
-  // Thread-safe.  Checked-out streams are exclusively owned until released.
   template <std::size_t N>
   std::array<OutputStreamPtr, N> getOutputStreams() {
-    const std::lock_guard<std::mutex> lock(mutex);
-    _reserveFiles(N);
-    std::array<OutputStreamPtr, N> os;
-    for (size_t i = 0; i < N; ++i) {
-      os[i] = OutputStreamPtr(freeFiles.back(), OutputStreamDeleter(this));
-      freeFiles.pop_back();
-    }
-    return os;
+    std::array<OutputStreamPtr, N> streams;
+    for (auto& stream : streams) stream = getOutputStream();
+    return streams;
   }
-
-  // Thread-safe (called by OutputStreamDeleter from whichever thread drops the stream).
-  void releaseOutputStream(OutputStream* os) {
-    const std::lock_guard<std::mutex> lock(mutex);
-    auto compareBySize = [](const OutputStream* a, const OutputStream* b) {
-      return a->size() < b->size();
-    };
-    auto it = std::upper_bound(freeFiles.begin(), freeFiles.end(), os, compareBySize);
-    freeFiles.insert(it, os);
-  }
-
-  void releaseOutputStreams(std::span<OutputStreamPtr> streams) {
-    for (auto& streamPtr : streams) {
-      releaseOutputStream(streamPtr.release());
-    }
-  }
-
-  // A TermRangeRow is already embedded in the shared terms stream by segment
-  // finalize.  Pin every file it names so collapse never has to patch an
-  // append-only row in place.  Survivor filenums remain stable because file 0
-  // stores a sparse physical-file list.
-  void protectOutputFiles(std::span<const uint32_t> fileNums) {
-    const std::lock_guard<std::mutex> lock(mutex);
-    for (uint32_t fileNum : fileNums) {
-      assert(fileNum < (uint32_t) files.size());
-      files[fileNum].collapseProtected = true;
-    }
-  }
-
 
   uint64_t getSegId() const {
     return segId;
@@ -328,69 +518,135 @@ public:
   // If filenames is non-null, appends the names of files written (for fsync at commit time).
   bool finish(std::vector<std::string>* filenames = nullptr, std::vector<FileDescriptor>* descriptors = nullptr) {
 
-    if (finished || (fieldInfos.empty() && maxDoc <= 0)) {
-      return false;  // already called, or no data added.
+    if (finished) return false; // already called
+    auto maxDoc = spaces.front().maxDoc;
+    for (size_t index = 1; index < spaces.size(); index++) {
+      const auto& space = spaces[index];
+      if (!space.ownership.ends || space.maxDoc <= 0) {
+        throw std::invalid_argument("unfinished row space: " + std::string(space.path));
+      }
+      auto parent = spaceParentPath(space.path);
+      auto entry = std::find_if(spaces.begin(), spaces.end(),
+          [&](const auto& candidate) { return candidate.path == parent; });
+      if (entry == spaces.end() || entry->maxDoc <= 0) {
+        throw std::invalid_argument("row space has no parent rows: " + std::string(space.path));
+      }
     }
+    if (fieldInfos.empty() && maxDoc <= 0) return false; // no data added
 
-    if (maxDoc > 0 && (versionRunsLoc.isNull() || versionRunCount == 0)) {
+    if (!validSpaceDocCount(maxDoc)) throw std::invalid_argument("root doc count out of range");
+    if (maxDoc > 0 && (!versions.slice || versions.count == 0)) {
       throw std::runtime_error("Segment has no request birth versions");
     }
 
-    // make sure we have at least one file
-    reserveFiles(1);
-
-    // Make sure that there are no outstanding files.
-    // Do this for non-debug mode as well?
-    assert(freeFiles.size() == files.size());
+    for (const auto& file : spillFiles) {
+      if (!file || !file->available) throw std::logic_error("unfinished spilled checkout");
+    }
     Signal::emit("postingsBeforeCollapse", this);
-    std::vector<uint32_t> survivorFileNums = collapseFiles();
-    writeFieldIndex();
-    writeSegmentInfo(survivorFileNums);
+    primaryFile();
+    writeCatalog();
 
-    // The StreamVByte AVX tail decoder used by postings iteration, and the
+    // The PackedTail decoder used by postings iteration (PackedTail::OVERREAD),
+    // the StreamVByte AVX decoder of the term dictionary runs, and the
     // LinearPack bulk decoder used by ord columns, may read up to
     // SVB_OVERREAD_PAD bytes past the encoded data. Reserve that slack at the end of
     // every pure-data file so the read stays in bounds (ord columns write no pad
-    // of their own). File 0 ends with the field index and segment info just
-    // written above, which already provide far more trailing slack, so it is
-    // skipped. Padding past its segment-info size marker would also break the
-    // end-relative read in PostingsReader.
-    if (survivorFileNums.size() > 1) {
-      static const char svbPad[SVB_OVERREAD_PAD] = {};
-      for (uint32_t fileNum : survivorFileNums) {
-        if (fileNum != 0) files[fileNum].out.write(svbPad, SVB_OVERREAD_PAD);
-      }
-    }
+    // of their own). The catalog supplies this slack in file 0, and its
+    // directory length must be the last bytes of that file.
+    static const char svbPad[SVB_OVERREAD_PAD] = {};
+    for (auto& file : spillFiles) file->out.write(svbPad, SVB_OVERREAD_PAD);
 
-    if (filenames) {
-      filenames->reserve(filenames->size() + survivorFileNums.size());
-    }
-    for (uint32_t fileNum : survivorFileNums) {
-      auto& dataFile = files[fileNum];
+    if (filenames) filenames->reserve(filenames->size() + 1 + spillFiles.size());
+    auto finishFile = [&](DataFile& dataFile) {
       sizeInBytes += dataFile.out.size();
       dataFile.out.close();
       directory.finishFile(*dataFile.file);
       if (descriptors) descriptors->push_back(dataFile.file->descriptor());
-      if (filenames) {
-        filenames->emplace_back(dataFile.file->name());
-      }
-    }
+      if (filenames) filenames->emplace_back(dataFile.file->name());
+    };
+    finishFile(*primary);
+    for (auto& file : spillFiles) finishFile(*file);
 
     finished = true;
-    freeFiles.clear();
-    fieldInfos.resize(0);
-    files.resize(0);
-    assert(delegatedRamBytes == 0);
+    fieldInfos.clear();
+    spillFiles.clear();
+    primary.reset();
     return true;
   }
 
   void setMaxDoc(int max) {
-    maxDoc = max;
+    if (!validSpaceDocCount(max)) throw std::invalid_argument("root doc count out of range");
+    spaces.front().maxDoc = max;
   }
 
-  int32_t getMaxDoc() {
-    return maxDoc;
+  int32_t getMaxDoc(SpaceOrdinal space) const {
+    const auto* descriptor = findSpace(space);
+    if (!descriptor) throw std::invalid_argument("unknown row space");
+    if (space != SpaceOrdinal::ROOT && !descriptor->ownership.ends) throw std::invalid_argument("row space count is not finalized");
+    return descriptor->maxDoc;
   }
+
+  int32_t getMaxSpaceRows() const {
+    int32_t count = spaces.front().maxDoc;
+    for (const auto& space : spaces) count = std::max(count, space.maxDoc);
+    return count;
+  }
+
+  // Declare a child space before its fields. Ownership streams use the same
+  // checkout mechanism as field data.
+  SpaceOrdinal addSpace(std::string_view path) {
+    auto parent = spaceParentPath(path);
+    bool hasParent = false;
+    for (const auto& space : spaces) {
+      if (space.path == path) throw std::invalid_argument("duplicate row space path");
+      if (space.path == parent) hasParent = true;
+    }
+    if (finished || !validChildSpacePath(path) || !hasParent) {
+      throw std::invalid_argument("invalid row space declaration");
+    }
+    auto* data = (char*)pool.alloc(path.size());
+    std::memcpy(data, path.data(), path.size());
+    spaces.push_back({std::string_view(data, path.size()), 0, {}});
+    return (SpaceOrdinal)(spaces.size() - 1);
+  }
+
+  std::string_view spacePath(SpaceOrdinal ordinal) const { return spaces.at((size_t)ordinal).path; }
+
+  // Attach the final row count and encoded ownership after indexing.
+  void finishSpace(SpaceOrdinal ordinal, int32_t count, OwnershipDescriptor ownership) {
+    if (finished || ordinal == SpaceOrdinal::ROOT || !findSpace(ordinal)
+        || count <= 0 || !validSpaceDocCount(count) || !ownership.ends) {
+      throw std::invalid_argument("invalid row space finalization");
+    }
+    auto& space = spaces[(size_t)ordinal];
+    if (space.ownership.ends) throw std::invalid_argument("row space already finalized");
+    space.maxDoc = count;
+    space.ownership = ownership;
+  }
+
+  const CatalogRange& catalogRange() const noexcept { return catalog; }
+
+  // Charges working memory held until a field finishes, such as an id filter
+  // builder, to the owner's budget along with staged streams.
+  void accountRam(int64_t delta) {
+    if (accountOutput && delta) accountOutput(delta, false);
+  }
+
+  class StagedRam {
+    PostingsWriter& writer;
+    int64_t charged = 0;
+
+  public:
+    explicit StagedRam(PostingsWriter& writer) : writer(writer) {}
+    StagedRam(const StagedRam&) = delete;
+    ~StagedRam() { writer.accountRam(-charged); }
+
+    int64_t size() const { return charged; }
+    void resize(int64_t bytes) {
+      writer.accountRam(bytes - charged);
+      charged = bytes;
+    }
+  };
 
   int64_t getSizeInBytes() {
     return sizeInBytes;
@@ -401,125 +657,35 @@ public:
   uint64_t writeLiveDocs(const screaming::FixedBitSet& liveBits, int32_t numLiveDocs);
 
 private:
-  void adjustDelegatedRam(int64_t delta) noexcept {
-    const std::lock_guard<std::mutex> lock(delegatedRamMutex);
-    assert(delta >= -delegatedRamBytes);
-    delegatedRamBytes += delta;
-    assert(delegatedRamBytes >= 0);
-    if (delegatedRamGuard) delegatedRamGuard.forceResize(delegatedRamBytes);
+  const RowSpace* findSpace(SpaceOrdinal ordinal) const {
+    return (size_t)ordinal < spaces.size() ? &spaces[(size_t)ordinal] : nullptr;
   }
 
-  std::vector<uint32_t> collapseFiles() {
-    assert(!files.empty());
-    std::vector<FileRelocation> relocations;
-    relocations.reserve(files.size());
-    for (uint32_t fileNum = 0; fileNum < (uint32_t) files.size(); fileNum++) {
-      relocations.push_back({fileNum, 0});
-    }
-
-    // File 0 is mandatory for field and segment metadata, so it is the only
-    // target that guarantees a tiny segment becomes one physical file.  Keep
-    // survivor filenums sparse instead of densely renumbering them: a stream
-    // that already spilled can retain its storage key, avoiding rename/copy
-    // work on filesystems and future object stores.
-    // A stream holding only the file header carried no data.  If nothing
-    // references it, drop it outright instead of folding eight bytes plus
-    // alignment pad into file 0.  A zero-length structure can still park a
-    // FieldInfo base at a header-only file's tail, so referenced ones are
-    // appended like any other stream (the reader must be able to open the
-    // location's file even to read zero bytes).
-    std::vector<bool> referenced(files.size(), false);
-    if (!versionRunsLoc.isNull()) referenced[versionRunsLoc.filenum()] = true;
-    for (auto& fieldInfo : fieldInfos) {
-      fieldInfo.relocateLocations([&](seg_location location) {
-        if (location.filenum() < referenced.size()) {
-          referenced[location.filenum()] = true;
-        }
-        return location;
-      });
-    }
-
-    OutputStream& target = files[0].out;
-    for (uint32_t fileNum = 1; fileNum < (uint32_t) files.size(); fileNum++) {
-      DataFile& source = files[fileNum];
-      if (source.collapseProtected) continue;
-      if (!referenced[fileNum] && source.out.isRelocatable()
-          && source.out.size() == Postings::LUXIR_HEADER.size()) {
-        // Buffered bytes are discarded at destruction (FSFile never flushes on
-        // destroy; a delegating file releases its RAM accounting there too).
-        source.collapsed = true;
-        relocations[fileNum] = {DROPPED_FILE, 0};
-        continue;
-      }
-      uint64_t baseOffset = 0;
-      if (target.tryAppendRelocatable(source.out, MAX_ALIGN, baseOffset)) {
-        source.collapsed = true;
-        relocations[fileNum] = {0, baseOffset};
-      }
-    }
-
-    auto relocate = [&](seg_location location) {
-      uint32_t fileNum = location.filenum();
-      if (fileNum >= relocations.size()) {
-        throw std::logic_error("FieldInfo references an unknown segment file");
-      }
-      const FileRelocation& relocation = relocations[fileNum];
-      if (relocation.fileNum == DROPPED_FILE) {
-        throw std::logic_error("FieldInfo references a dropped header-only segment file");
-      }
-      if (location.offset() > seg_location::maxOffset() - relocation.baseOffset) {
-        throw std::length_error("relocated segment offset exceeds seg_location");
-      }
-      return seg_location(relocation.fileNum,
-                          relocation.baseOffset + location.offset());
-    };
-    for (auto& fieldInfo : fieldInfos) {
-      fieldInfo.relocateLocations(relocate);
-    }
-    if (!versionRunsLoc.isNull()) versionRunsLoc = relocate(versionRunsLoc);
-
-    std::vector<uint32_t> survivors;
-    survivors.reserve(files.size());
-    for (uint32_t fileNum = 0; fileNum < (uint32_t) files.size(); fileNum++) {
-      if (!files[fileNum].collapsed) survivors.push_back(fileNum);
-    }
-    assert(!survivors.empty() && survivors[0] == 0);
-    return survivors;
+  void writeCatalog() {
+    RAMFile tail("");
+    OutputStream out(&tail);
+    SegmentCatalogWriter writer(out);
+    writeFieldTables(writer);
+    std::vector<uint32_t> files;
+    files.reserve(spillFiles.size() + 1);
+    files.push_back(Postings::PRIMARY_FILE);
+    for (const auto& file : spillFiles) files.push_back(file->fileNum);
+    writer.finish(files, versions);
+    out.close();
+    primary->out.align(MAX_ALIGN);
+    auto start = primary->out.size();
+    checkSliceSize(start, tail.size());
+    catalog = {start, tail.size(), tail.digest()};
+    primary->out.appendFile(tail);
   }
 
-  void writeSegmentInfo(std::span<const uint32_t> survivorFileNums) {
-    // TODO: if maxDoc==0, does this cause issues elsewhere?
-    // assert(maxDoc >= 1);
-    OutputStream& out = files[0].out;
-    auto outStart = out.size();
-    out.writeVint(maxDoc);
-    // Physical filenums are intentionally sparse.  Dense renumbering would
-    // require renaming a file after it had started spilling, which becomes an
-    // object-store copy.  Readers keep a filenum-indexed table with holes.
-    out.writeVint((uint32_t) survivorFileNums.size());
-    for (uint32_t fileNum : survivorFileNums) out.writeVint(fileNum);
-    out.writeVal(versionRunsLoc);
-    out.writeVint(versionRunCount);
-    auto segInfoSize = out.size() - outStart;
-    out.writeInt(segInfoSize);
-  }
-
-  void writeFieldIndex() {
-    //
-    // This format is position independent.  One just needs a pointer to the end of the final structure.
-    //
-    // Format:
-    // List of field metadata, followed by an array of offsets for each field, followed by the number of fields.
-    //
-
-    // IDEA: for few fields, we could just skip the compression and memcpy the whole struct.
-
-    OutputStream& fieldOutput = files[0].out;
-    std::vector<uint32_t> fieldOffs;  // location of each field in fieldFile (TODO: what is the max number of fields we will support?)
-    fieldOffs.reserve(fieldInfos.size());
-
-    auto fieldsStart = fieldOutput.size();  // where this index starts
-
+  void writeFieldTables(SegmentCatalogWriter& writer) {
+    std::vector<SpaceOrdinal> order;
+    order.reserve(spaces.size());
+    for (size_t i = 0; i < spaces.size(); i++) order.push_back((SpaceOrdinal)i);
+    std::sort(order.begin(), order.end(), [&](auto a, auto b) {
+      return spaces[(size_t)a].path < spaces[(size_t)b].path;
+    });
     // PostingsReader::findOrdinal does a binary search over the field offsets array, so
     // fields must be written in sorted name order.  Callers that flush fields
     // in sorted order already satisfy this, but some resources (like
@@ -527,80 +693,33 @@ private:
     // here to support arbitrary addField ordering.
     std::vector<IndexFieldInfo*> sortedInfos;
     sortedInfos.reserve(fieldInfos.size());
-    for (auto& fi : fieldInfos) sortedInfos.push_back(&fi);
-    std::sort(sortedInfos.begin(), sortedInfos.end(),
-              [](const IndexFieldInfo* a, const IndexFieldInfo* b) {
-                return a->fieldname < b->fieldname;
-              });
-
-    for (auto* finfoPtr : sortedInfos) {
-      auto& finfo = *finfoPtr;
-      auto fieldLoc = fieldOutput.size();
-      fieldOffs.push_back(fieldLoc - fieldsStart);  // make the location relative so we can append this to a large file if necessary
-
-      fieldOutput.writePackedTerm(finfo.fieldname);
-      fieldOutput.writeVint(finfo.type);
-      fieldOutput.writeVint(finfo.flags);
-      fieldOutput.writeVint(finfo.typeFlags);
-      fieldOutput.writeVlong(finfo.docsWithField);
-
-      //  nocommit     if ((finfo.flags & 0x01) != 0) {
-      // TODO: we could perhaps also tell by something like nTerms > 0?
-      if ((finfo.flags & FieldType::INDEX_DOCS) != 0) {
-        fieldOutput.writeVal(finfo.termBlockIndexLoc);
-        fieldOutput.writeVal(finfo.termsLoc);  // TODO: If we change termBlockOffsets to be relative to the start of that index, we can remove termsLoc
-        fieldOutput.writeVal(finfo.docsLoc);
-        fieldOutput.writeVal(finfo.posLoc);
-        fieldOutput.writeVlong(finfo.nTerms);
-        fieldOutput.writeVlong(finfo.sumDocFreq - finfo.nTerms);            // sumDocFreq >= nTerms
-        fieldOutput.writeVlong(finfo.sumTotalTermFreq - finfo.sumDocFreq);  // sumTotalTermFreq >= sumDocFreq
-        fieldOutput.writeVal(finfo.trieLoc);
-        fieldOutput.writeVlong(finfo.trieRootOff);
-        if ((finfo.flags & FieldType::TERM_RANGES) != 0) {
-          fieldOutput.writeVal(finfo.rangeTableLoc);
-        }
+    // A field is present in the catalog only if it has rows in this space.
+    for (auto& field : fieldInfos) {
+      if (field.header.docsWithField != 0) {
+        sortedInfos.push_back(&field);
+      } else if (field.header.parts.size() != 0) {
+        throw std::logic_error("field has parts but no docs");
       }
-
-      // Things that have an int col: text fields (for norms), int col, float col, double col, string col (for ords)
-      // Things that would not have an int col in the future - index only non-text fields, or text fields w/o norms,
-      // or stored-only fields in a column family.  For now, just assume there is always a column.
-      // if ((finfo.flags & 0x02) != 0) {
-      fieldOutput.writeVal(finfo.docsWithFieldEndLoc);
-      fieldOutput.writeVal(finfo.columnLoc);
-      fieldOutput.writeVlong(finfo.columnMetaOff);
-      fieldOutput.writeVlong(finfo.numValues);
-      fieldOutput.writeVint((uint32_t)finfo.ordFormat);
-      fieldOutput.writeVint((uint32_t)finfo.ordIndexing);
-      fieldOutput.writeVint((uint32_t)finfo.ordBits);
-      fieldOutput.writeVal(finfo.pointsLoc);
-      fieldOutput.writeVlong(finfo.pointsMetaOff);
-      fieldOutput.writeVint((uint32_t)finfo.normsFormat);
-      fieldOutput.writeVal(finfo.normsLoc);
-      fieldOutput.writeVlong(finfo.normsLen);
-
-      // for now, always write mono col info.  If we want to make it optional, we need a flag for it.
-      fieldOutput.writeVal(finfo.monoLoc);
-      fieldOutput.writeVlong(finfo.monoMetaOff);
-      fieldOutput.writeVal(finfo.mono2Loc);
-      fieldOutput.writeVlong(finfo.mono2MetaOff);
-      fieldOutput.writeVal(finfo.valDocLoc);
-      fieldOutput.writeVlong(finfo.valDocMetaOff);
     }
-
-    // Now write the start of each fieldInfo
-    // Now make field offsets relative to the start of the locations array instead of the beginning of fields.
-    // It's minor, but allows us to remove another pointer (to the start of the fields)
-    fieldOutput.align(4);
-    auto locationsOff = fieldOutput.size() - fieldsStart;
-    for (auto& loc : fieldOffs) {
-      loc = locationsOff - loc;
+    std::sort(sortedInfos.begin(), sortedInfos.end(), [&](const auto* a, const auto* b) {
+      return a->space != b->space
+          ? spaces[(size_t)a->space].path < spaces[(size_t)b->space].path
+          : a->header.name < b->header.name;
+    });
+    for (size_t i = 1; i < sortedInfos.size(); i++) {
+      if (sortedInfos[i - 1]->space == sortedInfos[i]->space
+          && sortedInfos[i - 1]->header.name == sortedInfos[i]->header.name) {
+        throw std::invalid_argument("duplicate field in row space");
+      }
     }
-
-    if (fieldOffs.size() > 0) {
-      fieldOutput.write(&(fieldOffs[0]), fieldOffs.size() * sizeof(fieldOffs[0]));
+    size_t first = 0;
+    for (auto ordinal : order) {
+      writer.beginSpace(spaces[(size_t)ordinal]);
+      while (first < sortedInfos.size() && sortedInfos[first]->space == ordinal) {
+        const auto& field = *sortedInfos[first++];
+        writer.addField(field);
+      }
     }
-    // write the size of the array at the end so we can use it to find the start when reading
-    fieldOutput.writeInt((int32_t)fieldOffs.size());
   }
 
 };
@@ -652,8 +771,9 @@ public:
 // walking, and clearing it cost the norms present rather than all 256: most
 // terms touch a handful of norms.
 struct NormSurface {
-  std::array<uint32_t, 256> maxTf{};
-  std::array<uint64_t, 4> present{};
+  static constexpr uint32_t NUM_NORMS = 256;
+  std::array<uint32_t, NUM_NORMS> maxTf{};
+  std::array<uint64_t, NUM_NORMS / 64> present{};
 
   void raise(uint32_t norm, uint32_t tf) {
     assert(norm <= 255);
@@ -688,26 +808,284 @@ struct NormSurface {
   }
 };
 
-// TODO: we need a specialization of this for when positions are not required (indexed string fields)
-class TextWriter {
+// Block size bound and the run split test setting for the term dictionary writer.
+class TextWriterSettings {
+  // A block of 32 terms uses at most 8,286 bytes for the packed first term,
+  // two vlong bases, prefix length, pulse mask code and mask, suffix length vint, hashes,
+  // prefix/suffix lengths and 31 full suffixes. Eight run lengths take 40
+  // bytes. Docs ends, TTF and positions take 970 bytes (three vlongs per
+  // term plus the positions end). Packed-block counts and doc frequencies
+  // and group frontier sizes take 408 bytes (three SVB runs). Pulsed docs and positions take another
+  // 272 (64 SVB values).
+  // Each impact frontier has a two-byte count and up to 256 points of one
+  // norm byte and a five-byte TF delta, or 49,216 bytes for the block.
+  // The sum is at most 59,192 bytes, even charging all lanes at once.
+  static constexpr uint32_t TERMS = Postings::TERMS_BLOCK_SIZE;
+  static constexpr uint32_t HEADER_BYTES = PackedTerm::MAX_BYTES + 2 * MAX_VLONG_SIZE
+      + 1 + 1 + sizeof(uint32_t) + MAX_VINT_SIZE;
+  static constexpr uint32_t TERM_BYTES = TERMS + (TERMS - 1) * (2 + PackedTerm::MAX_LEN);
+  static constexpr uint32_t MAX_BLOCK_BYTES = HEADER_BYTES + TERM_BYTES + 8 * MAX_VINT_SIZE
+      + (3 * TERMS + 1) * MAX_VLONG_SIZE + 3 * (svbKeyBytes(TERMS) + TERMS * sizeof(uint32_t))
+      + svbKeyBytes(2 * TERMS) + 2 * TERMS * sizeof(uint32_t)
+      + TERMS * (2 + NormSurface::NUM_NORMS * (1 + MAX_VINT_SIZE));
+  static_assert(NormSurface::NUM_NORMS >= 128 && NormSurface::NUM_NORMS < (1u << 14));
+  static_assert(TERMS == std::numeric_limits<uint32_t>::digits);
+  static_assert(MAX_BLOCK_BYTES == 59192 && MAX_BLOCK_BYTES <= Postings::TERM_GUIDE_SPAN_BYTES);
+
+protected:
+  // A serial writer starts a new run once the current one passes this many
+  // dictionary bytes. Offsets do not depend on runs, so only tests split.
+  inline static std::atomic<uint64_t> splitBytes = UINT64_MAX;  // Sampled at construction.
+
 public:
-  static constexpr int32_t L1_PERIOD = 32;
+  static uint64_t setRunSplitBytesForTests(uint64_t bytes) {
+    return splitBytes.exchange(bytes);
+  }
+};
+
+// Writes a field or partition of the term dictionary and postings.
+// TODO: Specialize the writer for fields without positions.
+class TextWriter : public TextWriterSettings {
+public:
+  // Shared by a serial field writer and the coordinator stitching range dictionaries.
+  class DictionaryRouting : private TrieBuilder {
+    static constexpr size_t GUIDE_RAM_BYTES = 64 << 10;
+    static constexpr size_t GUIDE_BUFFER_BYTES = 4 << 10;
+    PostingsWriter::StagedRam trieRam, guideRam;
+    std::optional<ScratchBytes> guide;
+    std::string groupKey, pendingKey;
+    std::vector<char> entry;
+    uint64_t pendingStart = 0;
+    uint32_t groupBytes = 0, groupBlocks = 0;
+
+    void writeGroup() {
+      entry.clear();
+      entry.push_back((char)groupKey.size());
+      entry.insert(entry.end(), groupKey.begin(), groupKey.end());
+      appendShortLE(entry, (uint16_t)groupBytes);
+      appendVint(entry, groupBlocks);
+      guide->append({entry.data(), entry.size()}, [&](size_t peak) {
+        guideRam.resize((int64_t)peak);
+        return true;
+      });
+      guideRam.resize((int64_t)guide->ramBytes());
+      groupBytes = groupBlocks = 0;
+    }
+
+    void closeBlock(uint64_t end) {
+      auto bytes = end - pendingStart;
+      assert(end > pendingStart && bytes <= Postings::TERM_GUIDE_SPAN_BYTES);
+      if (bytes > Postings::TERM_GUIDE_SPAN_BYTES - groupBytes) {
+        writeGroup();
+        groupKey = pendingKey;
+      }
+      groupBytes += (uint32_t)bytes;
+      ++groupBlocks;
+    }
+
+  public:
+    explicit DictionaryRouting(PostingsWriter& writer)
+        : trieRam(writer), guideRam(writer), guide(std::in_place, writer.getDirectory().privateTemps,
+            writer.getDirectory().privateTemps.empty() ? SIZE_MAX : GUIDE_RAM_BYTES, GUIDE_BUFFER_BYTES) {}
+    using TrieBuilder::blockCount;
+    using TrieBuilder::useScratch;
+
+    static size_t guideWorkspace(size_t blocks, bool filesystem, size_t maxLength) {
+      size_t worst = blocks * (1 + maxLength + sizeof(uint16_t) + MAX_VINT_SIZE);
+      return 3 * (filesystem ? std::min(worst, GUIDE_RAM_BYTES) + GUIDE_BUFFER_BYTES : worst);
+    }
+
+    // Block zero is implicit in the trie and starts the first guide group.
+    void add(std::string_view key, uint32_t ord, uint64_t start) {
+      if (!ord) {
+        assert(key.empty() && start == 0);
+        return;
+      }
+      TrieBuilder::add(key, ord);
+      trieRam.resize((int64_t)bytes().capacity());
+      closeBlock(start);
+      pendingStart = start;
+      pendingKey = key;
+    }
+
+    std::pair<uint64_t, size_t> writeTrie(OutputStream& out) {
+      auto root = finish();
+      trieRam.resize((int64_t)bytes().capacity());
+      auto size = writeTo(out);
+      releaseBuffer();
+      trieRam.resize(0);
+      return {root, size};
+    }
+
+    uint64_t finishGuide(OutputStream& out, uint64_t dictionaryBytes, uint64_t routingBytes) {
+      uint64_t size = 0;
+      if (routingBytes > Postings::TERM_GUIDE_SPAN_BYTES) {
+        closeBlock(dictionaryBytes);
+        writeGroup();
+        guide->finish();
+        guideRam.resize((int64_t)guide->ramBytes());
+        size = guide->size();
+        if (size > UINT32_MAX) throw std::length_error("term directory is too large");
+        std::array<char, GUIDE_BUFFER_BYTES> buffer;
+        for (uint64_t offset = 0; offset < size;) {
+          auto window = std::span(buffer).first(std::min<uint64_t>(buffer.size(), size - offset));
+          guide->read(offset, window);
+          out.write(window.data(), window.size());
+          offset += window.size();
+        }
+      }
+      guide.reset();
+      guideRam.resize(0);
+      return size;
+    }
+  };
+
+  static constexpr int32_t L1_PERIOD = PostingsGroupTable::BLOCKS_PER_GROUP;
   static constexpr int32_t kCheckpointStride = 8;
   static inline int32_t checkpointStrideForTests = kCheckpointStride;
 
+  static size_t routingWorkspace(uint64_t terms, bool filesystem, size_t longestTerm) {
+    auto blocks = Postings::termBlockCount(terms);
+    return 3 * blocks * sizeof(uint64_t) + TrieBuilder::encodedWorkspace(blocks, filesystem, longestTerm)
+        + DictionaryRouting::guideWorkspace(blocks, filesystem, longestTerm);
+  }
+
+  // A run's first term, block and postings offsets within the partition.
+  struct RunStart {
+    int32_t termOrd;  // First term ordinal in the partition.
+    int32_t blockOrd;  // First block ordinal in the partition.
+    uint64_t docsStart;  // Byte offset relative to the partition's docs stream.
+    uint64_t positionsStart;  // Byte offset relative to the partition's positions stream.
+  };
+
+  // A finished serial field or partition before stitching its dictionary.
   struct RangeResult {
-    std::vector<uint64_t> termBlockOffsets;
+    std::vector<uint64_t> termBlockOffsets;  // Relative to the partition's dictionary.
+    std::vector<RunStart> runs;  // Cuts at term block boundaries.
     std::vector<std::string> separatorKeys;
+    int64_t separatorBytes = 0;  // Sum of the individual key capacities.
     std::string firstTerm;
     std::string lastTerm;
     int64_t sumDocFreq = 0;
     int64_t sumTotalTermFreq = 0;
+    uint64_t dictionaryBytes = 0;
     uint64_t docsBytes = 0;
     uint64_t posBytes = 0;
     int64_t nTerms = 0;
     int32_t nBlocks = 0;
-    bool mayHaveFitted = false;  // some kept term could be a fitted long value
+    uint8_t segFlags = 0;  // Data facts collected while writing this partition.
+    std::unique_ptr<PostingsWriter::StagedRam> frequentRam;
+    std::vector<field_parts::FrequentTerm> frequentTerms;
+
+    int64_t indexBytes() const {
+      return (int64_t)(termBlockOffsets.capacity() * sizeof(uint64_t)
+          + runs.capacity() * sizeof(RunStart) + separatorKeys.capacity() * sizeof(std::string))
+          + separatorBytes;
+    }
+
+    void appendRuns(std::vector<field_parts::TermRun>& destination, int32_t termOrd, int32_t blockOrd,
+                    field_parts::Slice docs, field_parts::Slice positions) const {
+      assert(docs.bytes == docsBytes && positions.bytes == posBytes);
+      auto slice = [](field_parts::Slice stream, uint64_t start, uint64_t end) {
+        return end == start ? field_parts::Slice{} : stream.subSlice(start, end - start);
+      };
+      for (size_t i = 0; i < runs.size(); ++i) {
+        const auto& run = runs[i];
+        const auto* next = i + 1 == runs.size() ? nullptr : &runs[i + 1];
+        destination.push_back({termOrd + run.termOrd, blockOrd + run.blockOrd,
+            slice(docs, run.docsStart, next ? next->docsStart : docsBytes),
+            slice(positions, run.positionsStart, next ? next->positionsStart : posBytes)});
+      }
+    }
   };
+
+  // Dense summaries use one byte per df and implicit ordinals. Otherwise
+  // write positive deltas between one-based ordinals followed by the dfs.
+  static void checkFrequentOrdinalCount(int64_t terms) {
+    if ((uint64_t)terms > UINT32_MAX) {
+      throw std::length_error("frequent-term summary requires at most 4294967295 dictionary terms per field");
+    }
+  }
+
+  class FrequentTermsOutput {
+    PostingsWriter& writer;
+    PostingsWriter::OutputStreamPtr stream;
+    bool dense;
+    uint32_t previous = 0;
+
+  public:
+    FrequentTermsOutput(PostingsWriter& writer, int32_t docs)
+        : writer(writer), stream(writer.getOutputStream()),
+          dense(field_parts::frequentTermLocalCutoff(docs) == 1) {}
+
+    void append(std::span<const field_parts::FrequentTerm> terms, int64_t base) {
+      size_t checked = 0;
+      for (const auto& term : terms) {
+        if (!(checked++ & 4095) && oneapi::tbb::is_current_task_group_canceling()) {
+          throw std::runtime_error("frequent term write cancelled");
+        }
+        if (dense) {
+          stream->write((char)term.df);
+        } else {
+          auto next = (uint32_t)(base + term.ordinal + 1);
+          stream->writeVint(next - previous);
+          stream->writeVint(term.df);
+          previous = next;
+        }
+      }
+    }
+
+    field_parts::Slice finish() { return writer.finishStream(std::move(stream)); }
+  };
+
+  // Bytes one term run put in the docs stream, by section, plus term counts
+  // by postings shape.  Every writer keeps this tally; finishTermRun() adds
+  // it to the per-field totals while collectDocsFileBytes is set, which is
+  // how size tests and measurements break the docs file down.
+  struct DocsFileBytes {
+    uint64_t groupTable = 0;  // Packed frontiers and fixed-width entries.
+    uint64_t groupCheckpoints = 0;  // Inline checkpoint counts and entries.
+    uint64_t l0Headers = 0;  // L0 block headers, with their vint lengths
+    uint64_t fullDocs = 0;   // full blocks: token byte plus doc body
+    uint64_t fullFreqs = 0;  // full blocks: tf block
+    uint64_t tailDocs = 0;   // partial last block: docs
+    uint64_t tailFreqs = 0;  // partial last block: tfs
+    uint64_t pulsedTerms = 0;    // terms stored in the dictionary only
+    uint64_t tailOnlyTerms = 0;  // docs-stream terms without a full block
+    uint64_t blockTerms = 0;     // terms with at least one full block
+
+    uint64_t total() const {
+      return groupTable + groupCheckpoints + l0Headers + fullDocs + fullFreqs + tailDocs + tailFreqs;
+    }
+
+    DocsFileBytes& operator+=(const DocsFileBytes& other) {
+      groupTable += other.groupTable;
+      groupCheckpoints += other.groupCheckpoints;
+      l0Headers += other.l0Headers;
+      fullDocs += other.fullDocs;
+      fullFreqs += other.fullFreqs;
+      tailDocs += other.tailDocs;
+      tailFreqs += other.tailFreqs;
+      pulsedTerms += other.pulsedTerms;
+      tailOnlyTerms += other.tailOnlyTerms;
+      blockTerms += other.blockTerms;
+      return *this;
+    }
+  };
+
+  static inline std::atomic<bool> collectDocsFileBytes{false};
+
+  // Per-field totals collected while collectDocsFileBytes is set, keyed by
+  // field name (ranged merge writers have none and report under "").
+  static std::unordered_map<std::string, DocsFileBytes> docsFileBytesByField() {
+    std::lock_guard lock(docsFileBytesMutex());
+    return docsFileBytesTotals();
+  }
+
+  static void clearDocsFileBytes() {
+    std::lock_guard lock(docsFileBytesMutex());
+    docsFileBytesTotals().clear();
+  }
 
   static std::string separatorKey(std::string_view previous, std::string_view first) {
     uint32_t minLen = (uint32_t) std::min(previous.size(), first.size());
@@ -725,7 +1103,10 @@ public:
 
 private:
   PostingsWriter& postingsWriter;
-  PostingsWriter::IndexFieldInfo* fieldInfo;
+  SpaceOrdinal space;
+  PackedTerm name = PackedTerm(nullptr);
+  FieldType::Type type = FieldType::NONE;
+  FieldType::flag_type flags = 0;  // Schema flags for the field being written.
 
   std::array<OutputStreamPtr, 3> streams; // holders for the streams we are using.
   OutputStream& termOutput;    // output stream for termFile
@@ -745,18 +1126,20 @@ private:
   // re-reads the block's terms for prefix encoding, so callers need not keep term
   // bytes alive past the startTerm() call.  Slot i backs termList[i].
   std::array<char, Postings::TERMS_BLOCK_SIZE * PackedTerm::MAX_BYTES> termBytes;
-  std::vector<uint64_t> termDocsEnd;  // cumulative trailer-free docs-region end offsets
+  std::vector<uint64_t> termDocsSizes;  // docs stream bytes per term, 0 when pulsed
   std::vector<uint32_t> termPackedBlocks;
+  std::vector<uint32_t> termGroupFrontierBytes;  // Group frontier bytes, for one metadata suffix range.
   std::vector<uint32_t> termDocFreqs;
   std::vector<uint64_t> termTtfCodes;
-  std::vector<uint64_t> termPosOffsets;
+  std::vector<uint64_t> termPosOffsets;  // Block-relative positions starts, plus the end at flush.
   std::vector<uint32_t> pulsed; // pulsed doc/pos values for terms with a single occurrence
   uint32_t termPulsedMask = 0;
 
   // needed for each term
   std::vector<int32_t> docs; // list of documents containing a term
   std::vector<int32_t> tfreqs; // term freqs - number of times the term appears in each document (parallel vector to "docs")
-  std::vector<int32_t> posdeltas; // list of position deltas for the current term (for all documents... per-document positions are not delimited)
+  std::array<int32_t, Postings::POSITIONS_BLOCK_SIZE> posdeltas;
+  size_t positionCount = 0;
 
   // base (starting) values int the associated output streams to calculate offsets from
   int64_t termsLoc=0;
@@ -777,24 +1160,26 @@ private:
 
   int32_t docsFlushed;  /// number of documents flushed for the current term so far
   uint32_t termPackedBlockCount = 0;
+  int64_t copiedPositionBlocks = 0;
   int32_t curTf = 0;    /// occurrences (term freq) seen so far for the current doc
   int64_t ttfAcc = 0;   /// total term freq (sum of tf over docs) accumulated for the current term
   uint32_t prevDocBlockLast = 0;  /// last doc id of the previous flushed doc block (cross-block delta base); reset per term
-  uint32_t prevL1GroupLast = 0;   /// last doc id of the previous flushed L1 group; reset per term
   uint32_t l1GroupLastDoc = 0;    /// last doc id in the buffered L1 group
   int32_t l1GroupBlockCount = 0;
-  uint32_t l1GroupPackedBlockCount = 0;
-  int32_t l1GroupDocCount = 0;
   uint64_t l1GroupTfSum = 0;
   uint32_t l1GroupMaxTf = 0;
-  uint32_t l1GroupMinNorm = 0;
   std::array<uint32_t, L1_PERIOD> l1BlockLastDocs{};
   std::array<uint64_t, L1_PERIOD> l1BlockBodyOffsets{};
   // Group-level (norm -> maxTf) surface for the buffered L1 group, merged from
-  // each flushed block's frontier points.  The group header stores its Pareto
+  // each flushed block's frontier points. The group table stores its Pareto
   // frontier (same staircase as L0 and the term dictionary) so group bounds
   // come from real (norm, tf) pairs, not a cross-doc (maxTf, minNorm) corner.
   NormSurface l1GroupSurface;
+  std::vector<char> groupEntries;  // Packed term-relative entries, reused across terms.
+  std::vector<char> groupFrontiers;  // Packed group frontiers, in group order.
+  uint64_t groupCumTf = 0;  // Sum of tf in completed groups of this term.
+  PostingsWriter::StagedRam groupRam{postingsWriter};
+
 
   // Index level for this field, decoded from the field flags in startField().  These gate
   // whether the freq stream and position stream are written at all.
@@ -803,18 +1188,23 @@ private:
   bool hasNorms = false;
   TextNormsView norms;
 
-  std::vector<uint64_t> termBlockOffsets;  // offset from termsOffset (for this field) for each term block
-  TrieBuilder trieBuilder;
-  std::vector<std::string> separatorKeys;
-  std::string firstTermInRun;
+  RangeResult result;
+  PostingsWriter::StagedRam blockIndexRam{postingsWriter};
+  const uint64_t runSplitBytes = splitBytes.load(std::memory_order_relaxed);
+  DictionaryRouting routing{postingsWriter};
   bool buildTrie = true;
   std::array<char, PackedTerm::MAX_BYTES> lastTermOfPrevBlock{};
   uint32_t lastTermOfPrevBlockLen = 0;
   bool hasLastTermOfPrevBlock = false;
   int64_t sumTotalTermFreq = 0; // updated in endTerm
   int64_t sumDocFreq = 0; // updated in endTerm
-  int64_t numTerms; // currently only updated in flushTerms
-  bool mayHaveFitted = false; // set in endTerm for kept terms of MIN_FITTED_LEN bytes or more
+  int64_t numTerms;  // Number of terms in completed dictionary blocks.
+  int32_t summaryDocs = 0;
+  int32_t summaryCutoff = INT32_MAX;
+  uint8_t segFlags = 0;  // Data facts from the kept terms.
+  // A root ID dictionary's membership filter, fed with the hash each term block keeps.
+  std::optional<IdFilter::Builder> idFilter;
+  int64_t idFilterRam = 0;  // Charged for idFilter.
 
   // TODO: pool allocate this
   std::vector<char> compressed_output;
@@ -827,11 +1217,31 @@ private:
   // term dictionary can store the term's impact frontier: a scorer's global
   // max score must come from stored data, never a walk of the postings.
   NormSurface termSurface;
-  std::vector<char> termImpactRun;  // per-term encoded frontiers for the current term block
+  std::vector<char> termImpactRun;  // Encoded frontiers for the current term block.
   static inline bool disableL0CheckpointWrite =
       std::getenv("LUXIR_DISABLE_L0_CHECKPOINT_WRITE") != nullptr;
+  DocsFileBytes docsFileBytes;  // this term run's tally, see DocsFileBytes
 
 private:  // some internal utility methods... not for use by indexers
+  static std::mutex& docsFileBytesMutex() {
+    static std::mutex mutex;
+    return mutex;
+  }
+
+  static std::unordered_map<std::string, DocsFileBytes>& docsFileBytesTotals() {
+    static std::unordered_map<std::string, DocsFileBytes> totals;
+    return totals;
+  }
+
+  static uint64_t vintBytes(uint64_t val) {
+    uint64_t bytes = 1;
+    while (val > 0x7f) {
+      val >>= 7;
+      bytes++;
+    }
+    return bytes;
+  }
+
   void anchorPositionedDocBlock() {
     if (hasPositions && docs.empty()) {
       pendingBlockPosByteOff = posOutput.size();
@@ -841,10 +1251,11 @@ private:  // some internal utility methods... not for use by indexers
   void appendPositionDeltasRaw(std::span<const int32_t> deltas) {
     while (!deltas.empty()) {
       size_t count = std::min(
-          deltas.size(), Postings::POSITIONS_BLOCK_SIZE - posdeltas.size());
-      posdeltas.insert(posdeltas.end(), deltas.begin(), deltas.begin() + count);
+          deltas.size(), Postings::POSITIONS_BLOCK_SIZE - positionCount);
+      memcpy(posdeltas.data() + positionCount, deltas.data(), count * sizeof(int32_t));
+      positionCount += count;
       deltas = deltas.subspan(count);
-      if (posdeltas.size() == Postings::POSITIONS_BLOCK_SIZE) {
+      if (positionCount == Postings::POSITIONS_BLOCK_SIZE) {
         flushPositions();
       }
     }
@@ -906,22 +1317,18 @@ private:  // some internal utility methods... not for use by indexers
   }
 
   uint32_t normForDoc(int32_t docid) const {
-    return norms.normForDoc(docid);
+    return hasNorms ? norms.normForDoc(docid) : 0;
   }
 
-  uint32_t buildImpactFrontier(uint32_t docCount) {
+  void buildImpactFrontier(uint32_t docCount, uint32_t maxTf) {
     frontierNorms.resize(0);
     frontierTfs.resize(0);
+    if (!hasFreqs) return;
     if (!hasNorms) {
-      return 0;
-    }
-
-    uint32_t minNorm = 255;
-    if (!hasFreqs) {
-      for (uint32_t i = 0; i < docCount; i++) {
-        minNorm = std::min(minNorm, normForDoc(docs[i]));
-      }
-      return minNorm;
+      frontierNorms.push_back(0);
+      frontierTfs.push_back(maxTf);
+      termSurface.raise(0, maxTf);
+      return;
     }
 
     blockSurface.clear();
@@ -929,7 +1336,6 @@ private:  // some internal utility methods... not for use by indexers
       uint32_t norm = normForDoc(docs[i]);
       assert(norm <= 255);
       uint32_t tf = (uint32_t) tfreqs[i];
-      minNorm = std::min(minNorm, norm);
       blockSurface.raise(norm, tf);
       termSurface.raise(norm, tf);
     }
@@ -938,12 +1344,11 @@ private:  // some internal utility methods... not for use by indexers
       frontierNorms.push_back(norm);
       frontierTfs.push_back(tf);
     });
-    return minNorm;
   }
 
   // Encode the Pareto frontier of a (norm -> maxTf) surface as
   // [count vint][(norm u8, tf-delta vint)*], the same staircase the L0
-  // headers use.  count == 0 only for fields without freqs+norms.
+  // headers use. Called only for frequency-bearing terms.
   static void appendImpactFrontier(std::vector<char>& out, const NormSurface& surface) {
     uint32_t count = 0;
     surface.forEachFrontierPoint([&](uint32_t, uint32_t) { count++; });
@@ -978,21 +1383,26 @@ private:  // some internal utility methods... not for use by indexers
 
   void appendL0Header(std::vector<char>& out, uint32_t lastDoc, uint32_t base,
                       uint64_t blockByteLen, uint32_t docCount, uint64_t tfSum,
-                      uint32_t maxTf, uint32_t minNorm, uint64_t posByteOff) {
+                      uint64_t posByteOff) {
     header_output.resize(0);
     assert(lastDoc >= base);
     appendVint15(header_output, lastDoc - base);
     appendVlong15(header_output, blockByteLen);
     if (hasPositions) {
       assert(tfSum >= docCount);
-      appendVint(header_output, (uint32_t) (tfSum - docCount));
+      uint64_t delta = tfSum - docCount;
+      if (delta > UINT32_MAX) {
+        throw std::overflow_error(std::format(
+            "postings block tf delta exceeds UINT32_MAX for term '{}'", std::string_view(termList.back())));
+      }
+      appendVint(header_output, (uint32_t) delta);
       // Byte offset (from the term's position start) of the position block
       // holding this doc block's first position.  The ord within that block is
       // not stored: it is cumTf-before-block % POSITIONS_BLOCK_SIZE, which the
       // reader already tracks via the tfSum chain.
       appendVlong(header_output, posByteOff);
     }
-    if (hasFreqs && hasNorms) {
+    if (hasFreqs) {
       assert(!frontierTfs.empty());
       assert(frontierTfs.size() == frontierNorms.size());
       appendVint(header_output, (uint32_t) frontierTfs.size());
@@ -1009,12 +1419,6 @@ private:  // some internal utility methods... not for use by indexers
         appendVint(header_output, tf - prevTf);
         prevTf = tf;
       }
-    } else if (hasFreqs) {
-      assert(maxTf > 0);
-      appendVint(header_output, maxTf);
-    } else if (hasNorms) {
-      assert(minNorm <= 255);
-      appendVint(header_output, minNorm);
     }
     appendVint(out, (uint32_t) header_output.size());
     appendBytes(out, header_output.data(), header_output.size());
@@ -1046,16 +1450,47 @@ private:  // some internal utility methods... not for use by indexers
     }
     uint32_t count = (uint32_t) values.size();
     uint32_t keyBytes = svbKeyBytes(count);
-    std::vector<uint8_t> keys(keyBytes);
-    std::vector<uint8_t> data((size_t) count * sizeof(uint32_t));
-    uint8_t* dataEnd = svb_encode_scalar(values.data(), keys.data(), data.data(), count);
-    appendBytes(out, keys.data(), keys.size());
-    appendBytes(out, data.data(), (size_t) (dataEnd - data.data()));
+    size_t start = out.size();
+    out.resize(start + keyBytes + (size_t) count * sizeof(uint32_t));
+    uint8_t* keys = (uint8_t*) out.data() + start;
+    uint8_t* dataEnd = svb_encode_scalar(values.data(), keys, keys + keyBytes, count);
+    out.resize((size_t) ((char*) dataEnd - out.data()));
   }
 
-  void writeMetadataRunLen(size_t byteLen) {
+  // The flag selects a run's alternate encoding, so its run is never empty.
+  void writeMetadataRunLen(size_t byteLen, bool alternate = false) {
     assert(byteLen <= (size_t) (UINT32_MAX >> 1));
-    termOutput.writeVint(((uint32_t) byteLen) << 1u);
+    assert(!alternate || byteLen != 0);
+    termOutput.writeVint((((uint32_t) byteLen) << 1u) | (uint32_t) alternate);
+  }
+
+  // Keys and position slots cost the same in both forms. Compare just the doc
+  // bytes and the base vint, then encode the winning form once.
+  bool appendPulsedRun(std::vector<char>& out) {
+    assert(out.empty());
+    uint32_t stride = hasPositions ? 2 : 1;
+    bool useBase = false;
+    if (pulsed.size() > stride) {
+      uint32_t base = pulsed[0];
+      for (size_t i = stride; i < pulsed.size(); i += stride) base = std::min(base, pulsed[i]);
+
+      auto svbBytes = [](uint32_t value) { return (std::bit_width(value | 1u) + 7) / 8; };
+      uint32_t baseBytes = (uint32_t) vintBytes(base);
+      uint32_t absoluteBytes = 0;
+      uint32_t basedBytes = baseBytes;
+      for (size_t i = 0; i < pulsed.size(); i += stride) {
+        absoluteBytes += svbBytes(pulsed[i]);
+        basedBytes += svbBytes(pulsed[i] - base);
+      }
+      useBase = basedBytes < absoluteBytes;
+      if (useBase) {
+        out.reserve(baseBytes + svbKeyBytes((uint32_t) pulsed.size()) + pulsed.size() * sizeof(uint32_t));
+        appendVint(out, base);
+        for (size_t i = 0; i < pulsed.size(); i += stride) pulsed[i] -= base;
+      }
+    }
+    appendSVBRun(out, pulsed);
+    return useBase;
   }
 
   static uint32_t termMaskForCount(int nTerms) {
@@ -1081,8 +1516,9 @@ private:  // some internal utility methods... not for use by indexers
     return true;
   }
 
-  void addTrieSeparatorForCurrentBlock(uint32_t blockOrd) {
+  void addBlockRouting(uint32_t blockOrd, uint64_t start) {
     if (blockOrd == 0) {
+      if (buildTrie) routing.add({}, 0, start);
       return;
     }
 
@@ -1097,9 +1533,10 @@ private:  // some internal utility methods... not for use by indexers
         std::string_view(lastTermOfPrevBlock.data(), lastTermOfPrevBlockLen),
         std::string_view(firstData, firstLen));
     if (buildTrie) {
-      trieBuilder.add(key, blockOrd);
+      routing.add(key, blockOrd, start);
     } else {
-      separatorKeys.push_back(std::move(key));
+      result.separatorKeys.push_back(std::move(key));
+      result.separatorBytes += (int64_t)result.separatorKeys.back().capacity();
     }
   }
 
@@ -1112,7 +1549,7 @@ private:  // some internal utility methods... not for use by indexers
   }
 
   void appendL0Block(uint32_t lastDoc, uint32_t base, uint64_t blockByteLen,
-                     uint32_t docCount, uint64_t tfSum, uint32_t maxTf, uint32_t minNorm) {
+                     uint32_t docCount, uint64_t tfSum, uint32_t maxTf) {
     assert(l1GroupBlockCount >= 0 && l1GroupBlockCount < L1_PERIOD);
     l1BlockLastDocs[(size_t) l1GroupBlockCount] = lastDoc;
     l1BlockBodyOffsets[(size_t) l1GroupBlockCount] =
@@ -1121,23 +1558,17 @@ private:  // some internal utility methods... not for use by indexers
     assert(pendingBlockPosByteOff >= locOfPositionsForTerm);
     uint64_t posByteOff = hasPositions
         ? (uint64_t) (pendingBlockPosByteOff - locOfPositionsForTerm) : 0;
-    appendL0Header(group_output, lastDoc, base, blockByteLen, docCount, tfSum, maxTf, minNorm,
-                   posByteOff);
+    size_t headerStart = group_output.size();
+    appendL0Header(group_output, lastDoc, base, blockByteLen, docCount, tfSum, posByteOff);
+    docsFileBytes.l0Headers += group_output.size() - headerStart;
     appendBytes(group_output, compressed_output.data(), blockByteLen);
     l1GroupLastDoc = lastDoc;
     l1GroupBlockCount++;
-    l1GroupDocCount += (int32_t) docCount;
     if (hasPositions) {
       l1GroupTfSum += tfSum;
     }
     if (hasFreqs) {
       l1GroupMaxTf = std::max(l1GroupMaxTf, maxTf);
-    }
-    if (hasNorms) {
-      assert(minNorm <= 255);
-      l1GroupMinNorm = l1GroupBlockCount == 1 ? minNorm : std::min(l1GroupMinNorm, minNorm);
-    }
-    if (hasFreqs && hasNorms) {
       // Merge this block's frontier (still live from buildImpactFrontier) into
       // the group surface; dominated points fall out when the group frontier is
       // re-extracted at flush.
@@ -1156,11 +1587,6 @@ private:  // some internal utility methods... not for use by indexers
       return;
     }
     header_output.resize(0);
-    assert(l1GroupLastDoc >= prevL1GroupLast);
-    appendVint15(header_output, l1GroupLastDoc - prevL1GroupLast);
-    appendVlong15(header_output, group_output.size());
-    assert(l1GroupPackedBlockCount <= (uint32_t) L1_PERIOD);
-    header_output.push_back((char) l1GroupPackedBlockCount);
     assert(checkpointStrideForTests > 0);
     uint8_t entryCount = disableL0CheckpointWrite
         ? 0
@@ -1184,35 +1610,40 @@ private:  // some internal utility methods... not for use by indexers
         previousKey = key;
       }
     }
+    if (hasFreqs) {
+      appendL1ImpactFrontier(groupFrontiers, l1GroupSurface, l1GroupMaxTf);
+    }
+    using Table = PostingsGroupTable;
+    Table::append<4>(groupEntries, l1GroupLastDoc);
+    Table::append<5>(groupEntries, (uint64_t) (docOutput.size() - locOfDocsForTerm));
     if (hasPositions) {
-      assert(l1GroupTfSum >= (uint64_t) l1GroupDocCount);
-      appendVint(header_output, (uint32_t) (l1GroupTfSum - (uint64_t) l1GroupDocCount));
+      Table::append<6>(groupEntries, groupCumTf);
     }
-    if (hasFreqs && hasNorms) {
-      assert(l1GroupMaxTf > 0);
-      appendL1ImpactFrontier(header_output, l1GroupSurface, l1GroupMaxTf);
-    } else if (hasFreqs) {
-      assert(l1GroupMaxTf > 0);
-      appendVint(header_output, l1GroupMaxTf);
-    } else if (hasNorms) {
-      assert(l1GroupMinNorm <= 255);
-      appendVint(header_output, l1GroupMinNorm);
-    }
-    docOutput.writeVint((uint32_t) header_output.size());
+    if (hasFreqs) Table::append<4>(groupEntries, groupFrontiers.size());
+    groupCumTf += l1GroupTfSum;
+    accountGroupRam();
     docOutput.write(header_output.data(), header_output.size());
     docOutput.write(group_output.data(), group_output.size());
+    docsFileBytes.groupCheckpoints += header_output.size();
 
-    prevL1GroupLast = l1GroupLastDoc;
     group_output.resize(0);
     l1GroupBlockCount = 0;
-    l1GroupPackedBlockCount = 0;
-    l1GroupDocCount = 0;
     l1GroupTfSum = 0;
     l1GroupMaxTf = 0;
-    l1GroupMinNorm = 0;
     l1BlockLastDocs.fill(0);
     l1BlockBodyOffsets.fill(0);
     l1GroupSurface.clear();
+  }
+
+  void accountGroupRam() {
+    groupRam.resize((int64_t)(groupEntries.capacity() + groupFrontiers.capacity()));
+  }
+
+  void writeGroupTable() {
+    int64_t start = docOutput.size();
+    docOutput.write(groupFrontiers.data(), groupFrontiers.size());
+    docOutput.write(groupEntries.data(), groupEntries.size());
+    docsFileBytes.groupTable += (uint64_t) (docOutput.size() - start);
   }
 
   // number of docs for the current term
@@ -1245,52 +1676,76 @@ public:
     posOutput(posOutput), buildTrie(false) {
   }
 
-  // TODO: FIXME: this is for tests, but it doesn't set the flags / type properly!
-  void startField(const std::string& fieldName) {
-    PostingsWriter::IndexFieldInfo* finfo = &postingsWriter.addField(fieldName);
-    finfo->type = FieldType::TEXT;
-    finfo->flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
-    startField(finfo);
+  TextWriter(const TextWriter&) = delete;
+  int64_t positionBlocksCopied() const { return copiedPositionBlocks; }
+  void boundMergeTrie() {
+    routing.useScratch(postingsWriter.getDirectory().privateTemps,
+        [&writer = postingsWriter](int64_t delta) { return writer.stageBytes(delta); });
   }
 
-  void startField(PostingsWriter::IndexFieldInfo* finfo) {
-    if (termsLoc == -1) {
-      throw std::runtime_error("startField called twice!");
-    }
-    fieldInfo = finfo;
-    hasFreqs = FieldType::hasFreqs(finfo->flags);
-    hasPositions = FieldType::hasPositions(finfo->flags);
-    hasNorms = hasPositions;
+  ~TextWriter() {
+    dropIdFilter();
+  }
+
+  void startField(SpaceOrdinal rowSpace, const PostingsWriter::IndexFieldInfo& field) {
+    startField(rowSpace, field.header.name, field.header.flags, field.header.type);
+  }
+
+  void startField(SpaceOrdinal rowSpace, PackedTerm fieldName, int32_t flags, FieldType::Type fieldType) {
+    if (!name.isNull()) throw std::runtime_error("startField called twice!");
+    assert(!fieldName.isNull());
+    space = rowSpace;
+    name = fieldName;
+    type = fieldType;
+    this->flags = flags;
+    hasFreqs = FieldType::hasFreqs(flags);
+    hasPositions = FieldType::hasPositions(flags);
+    hasNorms = FieldType::hasNorms(type, flags);
     termsLoc = termOutput.size();
     docsLoc = docOutput.size();
     posLoc = posOutput.size();
     numTerms = 0;
-    mayHaveFitted = false;
-    // nocommit fieldInfo->flags |= 0x01;  // text field
+    segFlags = 0;
+    docsFileBytes = {};
+    dropIdFilter();
+    if (fieldType == FieldType::ID && rowSpace == SpaceOrdinal::ROOT) {
+      // Ranges of a partitioned merge would each see part of the keys.
+      if (!buildTrie) throw std::logic_error("a root id dictionary must be written by one writer");
+      // A segment holds at most one id term per root document.
+      if (postingsWriter.idFilterOptions.kind != IdFilter::Kind::NONE) {
+        idFilter.emplace(postingsWriter.idFilterOptions, (uint64_t)std::max(postingsWriter.getMaxDoc(SpaceOrdinal::ROOT), 1));
+        idFilterRam = (int64_t)idFilter->sizeInBytes();
+        postingsWriter.accountRam(idFilterRam);
+      }
+    }
 
-    termBlockOffsets.resize(0);
-    trieBuilder.reset();
-    separatorKeys.clear();
-    firstTermInRun.clear();
     lastTermOfPrevBlockLen = 0;
     hasLastTermOfPrevBlock = false;
 
-    _startTermBlock(false);
+    startTermBlock();
+  }
+
+  void collectFrequentTerms(int32_t docsWithField) {
+    assert(type == FieldType::TEXT && hasPositions && numTerms == 0);
+    if (docsWithField > 0) {
+      summaryDocs = docsWithField;
+      summaryCutoff = field_parts::frequentTermLocalCutoff(docsWithField);
+    }
   }
 
   // Currently only called for a full block of positions.
   // TODO: move to .cpp unless we template this class... allows for removal of the associated include files
   void flushPositions() {
-    if (posdeltas.empty()) {
+    if (!positionCount) {
       return;
     }
     compressed_output.resize(Postings::POSITIONS_BLOCK_SIZE * sizeof(int32_t) + 1024);
     uint32_t compressedSize = compressed_output.size(); // this gets changed to the actual size
-    IndexCodec::posCodec.encodeBlock(reinterpret_cast<uint32_t *>(posdeltas.data()), posdeltas.size(), compressed_output.data(),
+    IndexCodec::posCodec.encodeBlock(reinterpret_cast<uint32_t *>(posdeltas.data()), positionCount, compressed_output.data(),
                                   compressedSize);
     posOutput.write(compressed_output.data(), compressedSize);
 
-    posdeltas.resize(0);
+    positionCount = 0;
   }
 
   // TODO: move to .cpp unless we template this class
@@ -1301,7 +1756,7 @@ public:
       return;
     }
 
-    assert(docs.back() < postingsWriter.getMaxDoc()); // sanity check to ensure we didn't go over provided numDocs
+    assert(docs.back() < postingsWriter.getMaxDoc(space)); // sanity check to ensure we didn't go over provided maxDoc
     assert(docs.size() == Postings::DOCS_BLOCK_SIZE);
 
     // NOTE: LuxirPFORd (docCodec) applies the adjacent delta itself, in place,
@@ -1321,7 +1776,7 @@ public:
         maxTf = std::max(maxTf, (uint32_t) tf);
       }
     }
-    uint32_t minNorm = buildImpactFrontier(Postings::DOCS_BLOCK_SIZE);
+    buildImpactFrontier(Postings::DOCS_BLOCK_SIZE, maxTf);
 
     // Doc-part encoding decision (token byte + body; see Postings::DOC_BLOCK_*
     // and the postings reader). Dense blocks store doc ids as a bitset over (base, lastDoc]
@@ -1352,7 +1807,6 @@ public:
     } else if (std::min(32u, bitsPerValue + 1) * (uint32_t) Postings::DOCS_BLOCK_SIZE <= numWords * 64) {
       compressed_output[0] = Postings::DOC_BLOCK_PACKED;
       termPackedBlockCount++;
-      l1GroupPackedBlockCount++;
       uint32_t compressedSize = (uint32_t) compressed_output.size() - 1; // this gets changed to the actual size
       IndexCodec::docCodec.encodeBlock(reinterpret_cast<uint32_t *>(docs.data()), docs.size(), compressed_output.data() + 1,
                                     compressedSize, base);
@@ -1370,17 +1824,27 @@ public:
       blockByteLen = 1 + numWords * 8;
     }
 
+    docsFileBytes.fullDocs += blockByteLen;
+
     //
-    // now the term freqs (omitted entirely for DOCS-only fields)
+    // now the term freqs (omitted entirely for DOCS-only fields), stored as
+    // tf - 1 so that a block of all-1 tfs packs to zero bits; readers restore
+    // them with LuxirPFOR::decodeBlockPlusOne
     //
     if (hasFreqs) {
+      uint32_t tfMinusOne[Postings::DOCS_BLOCK_SIZE];
+      for (size_t i = 0; i < Postings::DOCS_BLOCK_SIZE; i++) {
+        assert(tfreqs[i] >= 1);
+        tfMinusOne[i] = (uint32_t) tfreqs[i] - 1;
+      }
       uint32_t compressedSize = (uint32_t) compressed_output.size() - blockByteLen; // this gets changed to the actual size
-      IndexCodec::tfreqCodec.encodeBlock(reinterpret_cast<uint32_t *>(tfreqs.data()), tfreqs.size(), compressed_output.data() + blockByteLen,
+      IndexCodec::tfreqCodec.encodeBlock(tfMinusOne, Postings::DOCS_BLOCK_SIZE, compressed_output.data() + blockByteLen,
                                       compressedSize);
       blockByteLen += compressedSize;
+      docsFileBytes.fullFreqs += compressedSize;
     }
 
-    appendL0Block(lastDoc, base, blockByteLen, Postings::DOCS_BLOCK_SIZE, tfSum, maxTf, minNorm);
+    appendL0Block(lastDoc, base, blockByteLen, Postings::DOCS_BLOCK_SIZE, tfSum, maxTf);
     prevDocBlockLast = lastDoc;
 
     docsFlushed += docs.size();
@@ -1394,11 +1858,11 @@ public:
 
 
   // called starting a new field, or after flushing a term block.
-  void _startTermBlock(bool endingField) {
-    unused(endingField);
+  void startTermBlock() {
     termList.resize(0);
-    termDocsEnd.resize(0);
+    termDocsSizes.resize(0);
     termPackedBlocks.resize(0);
+    termGroupFrontierBytes.clear();
     termDocFreqs.resize(0);
     termTtfCodes.resize(0);
     termPosOffsets.resize(0);
@@ -1407,8 +1871,6 @@ public:
     termPulsedMask = 0;
     locOfPositionsForTermBlock = posOutput.size();
     locOfDocsForTermBlock = docOutput.size();
-
-    termBlockOffsets.push_back( termOutput.size() - termsLoc);
   }
 
   // Term block on-disk format.  This writer is the authority; see
@@ -1421,16 +1883,19 @@ public:
   //     [firstTerm: PackedTerm]
   //       The first term is stored whole.  Terms 1..n-1 are front-coded below.
   //     [docsLocDelta: vlong]
-  //       Offset of this block's docs region from the field docsLoc.
-  //     [posLocDelta: vlong]
-  //       Offset of this block's positions region from the field posLoc.
+  //       Offset of this block's docs region from the run's docs start.
+  //     [posLocDelta: vlong, only when the field indexes positions]
+  //       Offset of this block's positions region from the run's positions start.
   //     [blockPrefixLen: u8]
   //       lcp(first term, last term).  These bytes are factored out of every
   //       in-block suffix and restored from the previous materialized term.
-  //     [pulsedMask: u32 little-endian]
-  //       Bit i is set when term i is pulsed, meaning its single doc, and
-  //       optional position, are stored in the pulsed metadata run instead of
-  //       occupying bytes in the docs stream.
+  //     [pulsedMaskCode: u8][pulsedMask: u32 little-endian, code 2 only]
+  //       Bit i of the mask is set when term i is pulsed (Postings::pulses):
+  //       its single doc, and its position when it has only one, are stored
+  //       in the pulsed metadata run instead of occupying bytes in the docs
+  //       stream.  Code 0 (PULSED_MASK_NONE): no term is pulsed.  Code 1
+  //       (PULSED_MASK_ALL): every term in the block is pulsed, the common
+  //       ID-field block.  Code 2 (PULSED_MASK_EXPLICIT): the mask follows.
   //     [suffixBytesTotal: vint]
   //       Total bytes in the dense suffix blob.  This lets the reader find the
   //       metadata section on block entry without summing suffix lengths.
@@ -1449,25 +1914,27 @@ public:
   //
   //   metadata section:
   //     Each sub-run begins with a vint code: (byteLen << 1) | encodingFlag.
-  //     The normal v1 encoding writes encodingFlag 0 and a nonzero byteLen.
-  //     Code 0 (byteLen 0, flag 0) is claimed as an all-default run marker;
-  //     otherwise the low flag bit remains reserved for a future alternate
-  //     encoding.  The byte-length vints are written first for every run,
-  //     followed by the non-default run bytes in the same order:
+  //     Code 0 (byteLen 0, flag 0) is claimed as an all-default run marker.
+  //     Flag 1 selects the pulsed run's base encoding
+  //     and always comes with a nonzero byteLen.  The byte-length vints are
+  //     written first for every run, followed by the non-default run bytes in
+  //     the same order:
   //
-  //     [docsEnd lengths/code][packedBlocks lengths/code][df lengths/code]
+  //     [docsSize lengths/code][packedBlocks lengths/code][groupFrontiers lengths/code?]
+  //     [df lengths/code]
   //     [ttfCode lengths/code?]
   //     [posOff lengths/code?][termImpact lengths/code?][pulsed lengths/code]
-  //     [docsEnd: cumulative vlong run]
-  //       Trailer-free slice ends within this block's docs region.  For term i,
-  //       docsSize_i = docsEnd_i - docsEnd_(i-1), with docsEnd_(-1) = 0.
-  //       Pulsed terms repeat the previous end, so their docsSize is 0.
-  //       Default: every slice is zero-size, which is legal only when every
-  //       term in the block is pulsed.
+  //     [docsSize: vlong run]
+  //       One docs byte length per term. A term starts at the sum of prior
+  //       lengths in this block. Pulsed terms have length zero and an
+  //       all-pulsed block omits the run.
   //     [packedBlocks: StreamVByte run]
   //       Number of full doc blocks encoded with DOC_BLOCK_PACKED for every
-  //       term in the block.  Pulsed terms and StreamVByte tail blocks are 0.
+  //       term in the block.  Pulsed terms and tail blocks are 0.
   //       Default: every value is 0.
+  //     [groupFrontiers: StreamVByte run, only when the field indexes freqs]
+  //       Bytes of packed group frontiers, only for terms with an L1 group.
+  //       Empty when no term in the block has a group.
   //     [df: StreamVByte run]
   //       docFreq for every term in the block.
   //       Default: every value is 1.
@@ -1475,52 +1942,72 @@ public:
   //       totalTermFreq - docFreq for every term.
   //       Default: every value is 0.
   //     [posOff: delta vlong run, only when the field indexes positions]
-  //       Position-stream start offsets within this block's positions region.
-  //       Pulsed terms repeat the running value; readers ignore the offset for
-  //       pulsed terms.
-  //       Default: every delta is 0, so every offset is 0.
-  //     [termImpact: frontier run, only when the field indexes freqs+norms]
-  //       Per term, the whole-term (norm, maxTf) Pareto frontier as
-  //       [count vint][(norm u8, tf-delta vint)*] - the stored source for a
-  //       scorer's global max score.  Never default-coded.
-  //     [pulsed: StreamVByte run]
+  //       n start offsets within this block's positions region, then its end:
+  //       term i's external positions are [posOff_i, posOff_(i+1)). A pulsed
+  //       term with one inline position has an empty extent; a pulsed term
+  //       with ttf > 1 keeps its positions in the stream like any other term.
+  //       Default: all n + 1 offsets are 0, so the block has no external positions.
+  //     [termImpact: frontier run, only when the field indexes freqs]
+  //       The (norm, maxTf) Pareto frontier as [count vint][(norm u8, tf-delta vint)*],
+  //       the stored source for a scorer's global max score. Fields without norms
+  //       use norm 0, so each frontier has a single point. Never default-coded.
+  //     [pulsed: optional vint base, then a StreamVByte run]
   //       Values for pulsed terms only, in term order.  Each pulsed term stores
-  //       doc, and also pos when positions are indexed.  The value index for
-  //       term i is popcount(pulsedMask below bit i), scaled by the per-term
-  //       value count.
+  //       its doc, and also a pos slot when positions are indexed: the
+  //       position delta when ttf == 1, else 0 (its positions are in the
+  //       positions stream).  The value index for term i is
+  //       popcount(pulsedMask below bit i), scaled by the per-term value count.
+  //       Flag 1 prefixes the minimum pulsed doc as a vint and stores each
+  //       doc minus that base. Position slots stay raw in both forms.
   //
   // The layout is column-stride on purpose.  Term scans, seekCeil, fuzzy
   // enumeration, and most miss paths need only hashes, lengths, and suffix
   // bytes.  Term stats decode as tier 1 (df/ttfCode), and postings-open
-  // metadata decodes as tier 2 (docsEnd/packedBlocks/posOff/pulsed), both
+  // metadata decodes as tier 2 (docsSize/packedBlocks/posOff/pulsed), both
   // lazily in TermsEnum.  Per-doc tf values are not stored here: they are
   // scoring data block-encoded alongside doc ids in the docs stream and
   // remain part of the postings payload.
   void flushTerms(bool endingField) {
-    if (termList.empty()) {
-      termBlockOffsets.pop_back();  // last block has no terms in it.
-      return;
+    if (termList.empty()) return;
+    auto& termBlockOffsets = result.termBlockOffsets;
+    auto& runs = result.runs;
+    if (!Postings::fitsTermBlocks(termBlockOffsets.size(), 1)) {
+      throw std::length_error(Postings::TERM_BLOCK_LIMIT_ERROR);
     }
 
-    uint32_t blockOrd = (uint32_t)termBlockOffsets.size() - 1;
-    addTrieSeparatorForCurrentBlock(blockOrd);
+    auto blockOrd = (uint32_t)termBlockOffsets.size();
+    auto blockStart = termOutput.size();
+    auto dictionaryStart = blockStart - termsLoc;
+    // The block is nonempty. Its postings bases were captured before its first term.
+    if (runs.empty() || dictionaryStart - termBlockOffsets[runs.back().blockOrd] > runSplitBytes) {
+      runs.push_back({(int32_t)numTerms, (int32_t)blockOrd,
+          (uint64_t)(locOfDocsForTermBlock - docsLoc), (uint64_t)(locOfPositionsForTermBlock - posLoc)});
+    }
+    const auto& run = runs.back();
+    termBlockOffsets.push_back(dictionaryStart);
+    addBlockRouting(blockOrd, dictionaryStart);
+    // A range adds a string every block. Batch those charges until hand-off.
+    int64_t indexBytes = result.indexBytes();
+    if (buildTrie || indexBytes - blockIndexRam.size() >= 4096) blockIndexRam.resize(indexBytes);
 
     numTerms += termList.size();
 
     int nTerms = termList.size();
-    assert((int)termDocsEnd.size() == nTerms);
+    assert((int)termDocsSizes.size() == nTerms);
     assert((int)termPackedBlocks.size() == nTerms);
     assert((int)termDocFreqs.size() == nTerms);
     assert((int)termTtfCodes.size() == nTerms);
-    assert(!hasPositions || (int)termPosOffsets.size() == nTerms);
+    if (hasPositions) {
+      termPosOffsets.push_back((uint64_t) (posOutput.size() - locOfPositionsForTermBlock));
+    }
+    assert(!hasPositions || (int)termPosOffsets.size() == nTerms + 1);
 
     TermRef reference = termList[0];
     auto [firstData, firstLen] = reference.unpack();
     auto [lastData, lastLen] = termList.back().unpack();
-    // numTerms was just bumped by this block, so equality means this is the
-    // run's first non-empty block: capture the run's first term for stitching.
-    if (numTerms == nTerms) {
-      firstTermInRun.assign(firstData, firstLen);
+    // Stitch uses the partition's first term to build its separator.
+    if (blockOrd == 0) {
+      result.firstTerm.assign(firstData, firstLen);
     }
     uint32_t blockPrefixLen = commonPrefixLen(firstData, firstLen, lastData, lastLen);
     assert(blockPrefixLen <= UINT8_MAX);
@@ -1563,29 +2050,44 @@ public:
     // pulsed mask, and total suffix blob bytes.  The total lets the reader
     // locate metadata lazily without summing suffixLens on miss-only visits.
     termOutput.writePackedTerm(reference);
-    termOutput.writeVlong(locOfDocsForTermBlock - docsLoc);
-    termOutput.writeVlong(locOfPositionsForTermBlock - posLoc);
+    termOutput.writeVlong(locOfDocsForTermBlock - docsLoc - run.docsStart);
+    if (hasPositions) {
+      termOutput.writeVlong(locOfPositionsForTermBlock - posLoc - run.positionsStart);
+    }
     termOutput.write((char) blockPrefixLen);
-    termOutput.write(&termPulsedMask, sizeof(termPulsedMask));
+    bool allPulsed = termPulsedMask == termMaskForCount(nTerms);
+    if (termPulsedMask == 0) {
+      termOutput.write((char) Postings::PULSED_MASK_NONE);
+    } else if (allPulsed) {
+      termOutput.write((char) Postings::PULSED_MASK_ALL);
+    } else {
+      termOutput.write((char) Postings::PULSED_MASK_EXPLICIT);
+      termOutput.write(&termPulsedMask, sizeof(termPulsedMask));
+    }
     termOutput.writeVint((uint32_t) suffixBlob.size());
 
-    // now write hashes of the terms
+    // now write hashes of the terms; an id filter takes the whole hash
     for (int i=0; i<nTerms; i++) {
       auto term = termList[i];
-      termOutput.write((char)XXH3_64bits(term.data(), term.size()));
+      auto hash = IdFilter::hash({term.data(), term.size()});
+      termOutput.write((char)hash);
+      if (idFilter) idFilter->add(hash);
     }
 
     termOutput.write(prefixLens.data(), prefixLens.size());
     termOutput.write(suffixLens.data(), suffixLens.size());
     termOutput.write(suffixBlob.data(), suffixBlob.size());
 
-    std::vector<char> docsEndRun;
+    std::vector<char> docsSizeRun;
     std::vector<char> packedBlocksRun;
+    std::vector<char> groupFrontierRun;
     std::vector<char> dfRun;
     std::vector<char> ttfRun;
     std::vector<char> posOffRun;
     std::vector<char> pulsedRun;
-    appendVlongRun(docsEndRun, termDocsEnd);
+    assert(std::accumulate(termDocsSizes.begin(), termDocsSizes.end(), uint64_t{0})
+           == (uint64_t) (docOutput.size() - locOfDocsForTermBlock));
+    if (!allPulsed) appendVlongRun(docsSizeRun, termDocsSizes);
     appendSVBRun(packedBlocksRun, termPackedBlocks);
     appendSVBRun(dfRun, termDocFreqs);
     if (hasFreqs) {
@@ -1594,20 +2096,17 @@ public:
     if (hasPositions) {
       appendVlongDeltaRun(posOffRun, termPosOffsets);
     }
-    appendSVBRun(pulsedRun, pulsed);
-    bool hasTermImpacts = hasFreqs && hasNorms;
+    bool pulsedHasBase = appendPulsedRun(pulsedRun);
 
-    bool docsEndDefault = allUInt64Equal(termDocsEnd, 0);
-    if (docsEndDefault) {
-      assert(termPulsedMask == termMaskForCount(nTerms));
-    }
+    if (!termGroupFrontierBytes.empty()) appendSVBRun(groupFrontierRun, termGroupFrontierBytes);
     bool packedBlocksDefault = allUInt32Equal(termPackedBlocks, 0);
     bool dfDefault = allUInt32Equal(termDocFreqs, 1);
     bool ttfDefault = allUInt64Equal(termTtfCodes, 0);
     bool posOffDefault = hasPositions && allUInt64Equal(termPosOffsets, 0);
 
-    writeMetadataRunLen(docsEndDefault ? 0 : docsEndRun.size());
+    writeMetadataRunLen(docsSizeRun.size());
     writeMetadataRunLen(packedBlocksDefault ? 0 : packedBlocksRun.size());
+    if (hasFreqs) writeMetadataRunLen(groupFrontierRun.size());
     writeMetadataRunLen(dfDefault ? 0 : dfRun.size());
     if (hasFreqs) {
       writeMetadataRunLen(ttfDefault ? 0 : ttfRun.size());
@@ -1615,17 +2114,16 @@ public:
     if (hasPositions) {
       writeMetadataRunLen(posOffDefault ? 0 : posOffRun.size());
     }
-    if (hasTermImpacts) {
+    if (hasFreqs) {
       writeMetadataRunLen(termImpactRun.size());
     }
-    writeMetadataRunLen(pulsedRun.size());
+    writeMetadataRunLen(pulsedRun.size(), pulsedHasBase);
 
-    if (!docsEndDefault) {
-      termOutput.write(docsEndRun.data(), docsEndRun.size());
-    }
+    termOutput.write(docsSizeRun.data(), docsSizeRun.size());
     if (!packedBlocksDefault) {
       termOutput.write(packedBlocksRun.data(), packedBlocksRun.size());
     }
+    if (hasFreqs) termOutput.write(groupFrontierRun.data(), groupFrontierRun.size());
     if (!dfDefault) {
       termOutput.write(dfRun.data(), dfRun.size());
     }
@@ -1635,17 +2133,20 @@ public:
     if (hasPositions && !posOffDefault) {
       termOutput.write(posOffRun.data(), posOffRun.size());
     }
-    if (hasTermImpacts) {
+    if (hasFreqs) {
       termOutput.write(termImpactRun.data(), termImpactRun.size());
     }
     termOutput.write(pulsedRun.data(), pulsedRun.size());
+    if (termOutput.size() - blockStart > Postings::MAX_TERM_BLOCK_BYTES) {
+      throw std::length_error("encoded term block exceeds the block size bound");
+    }
 
     [[maybe_unused]] uint32_t pulsedTerms = std::popcount(termPulsedMask);
     assert(pulsed.size() == (size_t)pulsedTerms * (hasPositions ? 2u : 1u));
     rememberLastTermOfCurrentBlock();
 
     if (!endingField) {
-      _startTermBlock(endingField);
+      startTermBlock();
     }
   }
 
@@ -1654,18 +2155,17 @@ public:
   /// duration of this call.
   // returns 1-based ordinal of term in this field
   int64_t startTerm(TermRef term) {
+    groupEntries.clear();
+    groupFrontiers.clear();
+    groupCumTf = 0;
     docsFlushed = 0;
     termPackedBlockCount = 0;
     ttfAcc = 0;
     prevDocBlockLast = 0;  // each term's first doc block starts from base 0
-    prevL1GroupLast = 0;
     l1GroupLastDoc = 0;
     l1GroupBlockCount = 0;
-    l1GroupPackedBlockCount = 0;
-    l1GroupDocCount = 0;
     l1GroupTfSum = 0;
     l1GroupMaxTf = 0;
-    l1GroupMinNorm = 0;
     l1BlockLastDocs.fill(0);
     l1BlockBodyOffsets.fill(0);
     l1GroupSurface.clear();
@@ -1680,7 +2180,8 @@ public:
     return numTerms + (int64_t)termList.size();
   }
 
-  void endTerm(TermRef term) {
+  template<bool ReportFrequency = false>
+  auto endTerm(TermRef term) {
     unused(term);
     auto docfreq = getDocFreq();
     // For fields that don't index freqs, ttf is *defined* as docfreq (each doc counts
@@ -1689,74 +2190,83 @@ public:
     auto totalTermFreq = hasFreqs ? ttfAcc : (int64_t) docfreq;
     sumTotalTermFreq += totalTermFreq;
     if (docs.size() > 0) {
-      assert(docs.back() < postingsWriter.getMaxDoc()); // sanity check to ensure we didn't go over provided numDocs
+      assert(docs.back() < postingsWriter.getMaxDoc(space)); // sanity check to ensure we didn't go over provided maxDoc
     }
     if (totalTermFreq == 0) {
       // term with no documents, remove term we just added
       termList.pop_back();
-      return;
+      if constexpr (ReportFrequency) return std::pair((int64_t)0, sumTotalTermFreq);
+      else return;
     }
-    // Recorded from the terms actually written, so flush and merge (where
-    // deletes may drop the last long value) both derive the flag exactly.
-    if (PackedTerm::mayBeFitted(std::string_view(termList.back()))) mayHaveFitted = true;
-    if (totalTermFreq == 1) {
+    if (summaryDocs) checkFrequentOrdinalCount(numTerms + (int64_t)termList.size());
+    if (docfreq >= summaryCutoff) {
+      auto& terms = result.frequentTerms;
+      if (!(terms.size() & 4095) && oneapi::tbb::is_current_task_group_canceling()) {
+        throw std::runtime_error("frequent term collection cancelled");
+      }
+      if (terms.size() == terms.capacity()) {
+        if (!result.frequentRam) result.frequentRam = std::make_unique<PostingsWriter::StagedRam>(postingsWriter);
+        auto capacity = std::max<size_t>(4, terms.capacity() * 2);
+        result.frequentRam->resize((int64_t) (capacity * sizeof(field_parts::FrequentTerm)));
+        terms.reserve(capacity);
+      }
+      terms.push_back({(uint32_t)(numTerms + (int64_t)termList.size() - 1), (uint32_t)docfreq});
+    }
+    // Only terms that reach the dictionary can stand in for long values.
+    if (PackedTerm::mayBeFitted(std::string_view(termList.back()))) segFlags = FieldSegmentFlags::MAY_HAVE_FITTED;
+    // A single-doc term is pulsed: its doc (and its position when it has only
+    // one) live in the term dictionary, so it writes nothing to the docs
+    // stream.  Its tf is the ttf the dictionary stores anyway.  Every other
+    // term writes its unblocked position deltas to the positions stream.
+    bool pulse = Postings::pulses(docfreq);
+    bool inlinePosition = pulse && hasPositions && totalTermFreq == 1;
+    if (hasPositions && !inlinePosition) {
+      // TODO: possibly block encode positions across terms?  For that we would want ttf encoded in the terms dict (or could also store sum of all prev in docs file)
+      //       Downside to this is that it could hurt block compression to mix terms (small + big deltas mixed)
+      for (auto posDelta : std::span(posdeltas).first(positionCount)) {
+        // TODO: try group varint
+        posOutput.writeVint(posDelta);
+      }
+    }
+
+    if (pulse) {
       assert(getDocFileSize()==0 && docs.size()==1 && tfreqs.size()==1);
-      assert(posdeltas.size() == (hasPositions ? 1u : 0u));
+      assert(!inlinePosition || positionCount == 1);
       int32_t blockTermOrd = (int32_t) termList.size() - 1;
       assert(blockTermOrd >= 0 && blockTermOrd < Postings::TERMS_BLOCK_SIZE);
       termPulsedMask |= 1u << (uint32_t) blockTermOrd;
-      sumDocFreq += 1;
-      if (hasFreqs && hasNorms) {
-        // single-doc term: exact one-point frontier from its norm
+      docsFileBytes.pulsedTerms++;
+      if (hasFreqs) {
+        // single-doc term: exact one-point frontier from its norm and tf
         termSurface.clear();
-        termSurface.raise(normForDoc(docs[0]), 1);
-        appendImpactFrontier(termImpactRun, termSurface);
+        termSurface.raise(normForDoc(docs[0]), (uint32_t) totalTermFreq);
       }
-      termPackedBlocks.push_back(0);
-      termDocFreqs.push_back(1);
-      termTtfCodes.push_back(0);
-      termDocsEnd.push_back((uint64_t) (docOutput.size() - locOfDocsForTermBlock));
-      if (hasPositions) {
-        termPosOffsets.push_back((uint64_t) (posOutput.size() - locOfPositionsForTermBlock));
-      }
-      // the doc (+ position, if indexed) will be remembered to be included directly in the term dictionary (i.e. pulsing)
+      // The doc, plus a position slot when positions are indexed, goes in
+      // the pulsed run: the position delta when it is the only one, else 0
+      // (the positions are in the positions stream).
       pulsed.push_back((uint32_t) docs[0]);
       if (hasPositions) {
-        pulsed.push_back((uint32_t) posdeltas.back());
-        posdeltas.pop_back();
+        pulsed.push_back(inlinePosition ? (uint32_t) posdeltas[0] : 0u);
       }
-
       docsFlushed += docs.size();
       docs.resize(0);
       tfreqs.resize(0);
-
     } else {
-      // Finish positions that were not block encoded (only when positions are indexed)
-      // TODO: possibly block encode positions across terms?  For that we would want ttf encoded in the terms dict (or could also store sum of all prev in docs file)
-      //       Downside to this is that it could hurt block compression to mix terms (small + big deltas mixed)
-      if (hasPositions) {
-        for (auto posDelta : posdeltas) {
-          // TODO: try group varint
-          posOutput.writeVint(posDelta);
-        }
-      }
-      posdeltas.resize(0);
-
       // Finish docs (and, for fields that index them, term freqs) that were not block encoded.
-      // StreamVByte tail layout (see DocsEnumImpl::nextDoc):
-      //   [docKeys][docData] followed, for fields with freqs, by [tfreqKeys][tfreqData].
-      // Docs are d1 encoded; freqs are plain StreamVByte values.
-      // TODO: when ttf==docfreq (all tf==1) the freq stream is constant 1 and can be dropped for
-      //   scoring fields too (plan A); needs the freq blocks deferred/separated since flushDocs is eager.
+      // The tail block follows its own L0 header in the term's last L1 group,
+      // except for a term with no full block, which writes the tail body alone.
+      // The tail is a PackedTail block (see luxir/codec/PackedTail.h): one
+      // widths byte, then the docs as gap - 1 and, for fields with freqs, the
+      // tfs as tf - 1, tightly bit-packed.  A tail whose tfs are all 1 stores
+      // no tf bits.
       assert(docs.size() == tfreqs.size());
       const uint32_t n = (uint32_t) docs.size();
       if (n > 0) {
-        const uint32_t kb = svbKeyBytes(n);
-        uint8_t dkeys[Postings::DOCS_BLOCK_SIZE / 4 + 1];
-        uint8_t ddata[Postings::DOCS_BLOCK_SIZE * 4];
-        // d1 base: continue the cross-block delta from the last full block (0 when
-        // the term is a single partial block), matching the docs codec convention.
+        assert(n <= PackedTail::MAX_VALUES);
+        // Gap base: the last doc of the last full block, or -1 for a term
+        // without one, so its first doc (which may be 0) is coded as is.
         const uint32_t base = prevDocBlockLast;
+        const uint32_t prevDoc = docsFlushed == 0 ? UINT32_MAX : base;
         const uint32_t lastDoc = (uint32_t) docs.back();
         uint64_t tfSum = 0;
         uint32_t maxTf = 0;
@@ -1768,140 +2278,204 @@ public:
             maxTf = std::max(maxTf, (uint32_t) tf);
           }
         }
-        uint32_t minNorm = buildImpactFrontier(n);
-        uint8_t* ddEnd = svb_encode_scalar_d1_init((const uint32_t*) docs.data(), dkeys, ddata, n, base);
-        compressed_output.resize(0);
-        appendBytes(compressed_output, dkeys, kb);
-        appendBytes(compressed_output, ddata, (size_t)(ddEnd - ddata));
-        if (hasFreqs) {
-          uint8_t tkeys[Postings::DOCS_BLOCK_SIZE / 4 + 1];
-          uint8_t tdata[Postings::DOCS_BLOCK_SIZE * 4];
-          uint8_t* tdEnd = svb_encode_scalar((const uint32_t*) tfreqs.data(), tkeys, tdata, n);
-          appendBytes(compressed_output, tkeys, kb);
-          appendBytes(compressed_output, tdata, (size_t)(tdEnd - tdata));
+        buildImpactFrontier(n, maxTf);
+        compressed_output.resize(PackedTail::MAX_BYTES);
+        uint32_t tailBytes = PackedTail::encode(docs.data(), hasFreqs ? tfreqs.data() : nullptr,
+                                                n, prevDoc, (uint8_t*) compressed_output.data());
+        compressed_output.resize(tailBytes);
+        // The tf bits share the stream's last doc byte; count whole tf bytes.
+        uint32_t tfBytes = n * PackedTail::readHeader((const uint8_t*) compressed_output.data()).tfBits / 8;
+        docsFileBytes.tailDocs += tailBytes - tfBytes;
+        docsFileBytes.tailFreqs += tfBytes;
+        if (docsFlushed == 0) {
+          // A term without a full block writes its tail body alone: no L1
+          // or L0 header.  Every header field is derivable from the term
+          // dictionary (the body length from docsSize, the tf sum from ttf,
+          // the positions offset is 0, the impacts are the term frontier),
+          // and with a single block there is nothing to skip to.
+          docOutput.write(compressed_output.data(), compressed_output.size());
+        } else {
+          appendL0Block(lastDoc, base, compressed_output.size(), n, tfSum, maxTf);
         }
-        appendL0Block(lastDoc, base, compressed_output.size(), n, tfSum, maxTf, minNorm);
         prevDocBlockLast = lastDoc;
       }
       docsFlushed += docs.size();
       docs.resize(0);
       tfreqs.resize(0);
       flushL1Group();
-
-
-      sumDocFreq += docfreq;  // docfreq computed at the top of endTerm
-
-      uint64_t ttfCode = 0;
-      if (hasFreqs) {
-        ttfCode = (uint64_t) (totalTermFreq - docfreq);
+      if (docfreq < Postings::DOCS_BLOCK_SIZE) {
+        docsFileBytes.tailOnlyTerms++;
+      } else {
+        docsFileBytes.blockTerms++;
       }
-      uint64_t posOffset = 0;
-      if (hasPositions) {
-        // offset from start of positions in term dict block
-        posOffset = (uint64_t) (locOfPositionsForTerm - locOfPositionsForTermBlock);
-      }
-
-      termDocFreqs.push_back((uint32_t) docfreq);
-      termTtfCodes.push_back(ttfCode);
-      if (hasPositions) {
-        termPosOffsets.push_back(posOffset);
-      }
-      if (hasFreqs && hasNorms) {
-        appendImpactFrontier(termImpactRun, termSurface);
-      }
-      termPackedBlocks.push_back(termPackedBlockCount);
-      termDocsEnd.push_back((uint64_t) (docOutput.size() - locOfDocsForTermBlock));
     }
+    positionCount = 0;
+
+    sumDocFreq += docfreq;  // docfreq computed at the top of endTerm
+    uint64_t ttfCode = 0;
+    if (hasFreqs) {
+      ttfCode = (uint64_t) (totalTermFreq - docfreq);
+    }
+    termDocFreqs.push_back((uint32_t) docfreq);
+    termTtfCodes.push_back(ttfCode);
+    if (hasPositions) {
+      // offset from start of positions in term dict block.  Readers ignore it
+      // for a pulsed term whose only position is inlined.
+      termPosOffsets.push_back((uint64_t) (locOfPositionsForTerm - locOfPositionsForTermBlock));
+    }
+    if (hasFreqs) {
+      appendImpactFrontier(termImpactRun, termSurface);
+    }
+    assert(groupEntries.size() == (size_t) PostingsGroupTable::groupCount(docfreq)
+        * PostingsGroupTable::entryBytes(hasFreqs, hasPositions));
+    if (!groupEntries.empty()) writeGroupTable();
+    termPackedBlocks.push_back(termPackedBlockCount);
+    if (!groupFrontiers.empty()) termGroupFrontierBytes.push_back((uint32_t) groupFrontiers.size());
+    termDocsSizes.push_back((uint64_t) (docOutput.size() - locOfDocsForTerm));
 
     if (termList.size() == Postings::TERMS_BLOCK_SIZE) {
       flushTerms(false);
     }
+    if constexpr (ReportFrequency) return std::pair(totalTermFreq, sumTotalTermFreq);
   }
 
-  RangeResult finishTermRun() {
+private:
+  void finishBlocks() {
     flushTerms(true);
 
-    RangeResult result;
-    result.termBlockOffsets = std::move(termBlockOffsets);
-    result.separatorKeys = std::move(separatorKeys);
-    result.firstTerm = std::move(firstTermInRun);
     if (numTerms != 0) {
       result.lastTerm.assign(lastTermOfPrevBlock.data(), lastTermOfPrevBlockLen);
     }
     result.sumDocFreq = sumDocFreq;
     result.sumTotalTermFreq = sumTotalTermFreq;
+    result.dictionaryBytes = termOutput.size() - termsLoc;
     result.docsBytes = (uint64_t) (docOutput.size() - docsLoc);
     result.posBytes = (uint64_t) (posOutput.size() - posLoc);
     result.nTerms = numTerms;
     result.nBlocks = (int32_t) result.termBlockOffsets.size();
-    result.mayHaveFitted = mayHaveFitted;
+    result.segFlags = segFlags;
     assert((result.nTerms == 0) == (result.nBlocks == 0));
-    return result;
+    assert(docsFileBytes.total() == result.docsBytes);
+    if (collectDocsFileBytes.load(std::memory_order_relaxed)) {
+      std::lock_guard lock(docsFileBytesMutex());
+      docsFileBytesTotals()[std::string((std::string_view) name)] += docsFileBytes;
+    }
+    docsFileBytes = {};
   }
 
-  void finalizeField(RangeResult&& result) {
-    assert(buildTrie);
+public:
+  RangeResult finishRange() {
+    assert(!buildTrie);
+    finishBlocks();
+    blockIndexRam.resize(0);  // The range's retained guard takes over at return.
+    return std::move(result);
+  }
 
-    if ((std::string_view)fieldInfo->fieldname == "id") {
-      postingsWriter.idDictionaryBlocks = result.nBlocks;
-      postingsWriter.idRange = IdRange{std::move(result.firstTerm), std::move(result.lastTerm), result.nTerms == 0};
+  // Offsets are field-relative. The following trie supplies the packed table's
+  // read slack, and both together supply the last dictionary block's SVB slack.
+  static field_parts::Terms finishDictionary(
+      PostingsWriter& writer, OutputStreamPtr&& stream, uint64_t start,
+      DictionaryRouting& routing, auto&& appendOffsets) {
+    auto& out = *stream;
+    auto dictionaryBytes = out.size() - start;
+    auto bits = field_parts::Terms::blockOffsetWidth(dictionaryBytes, routing.blockCount());
+    LinearPack::Writer offsets(out, bits);
+    appendOffsets(offsets);
+    auto tableBytes = offsets.finish(false);
+    assert(tableBytes == LinearPack::packedByteSize(routing.blockCount(), bits));
+    auto [root, trieBytes] = routing.writeTrie(out);
+    uint64_t suffixBytes = tableBytes + trieBytes;
+    size_t pad = suffixBytes < SVB_OVERREAD_PAD ? SVB_OVERREAD_PAD - suffixBytes : 0;
+    static constexpr char zeros[SVB_OVERREAD_PAD] = {};
+    if (pad) out.write(zeros, pad);
+    assert(suffixBytes + pad >= SVB_OVERREAD_PAD);
+    auto guideBytes = routing.finishGuide(out, dictionaryBytes, suffixBytes + pad);
+    auto slice = writer.finishStream(std::move(stream));
+    return {slice.location.addOffset(start), dictionaryBytes, trieBytes + pad, root, {}, (uint32_t)guideBytes};
+  }
+
+  // Stores the runs and dictionary bounds after the associated streams have locations.
+  static void finishTermRuns(PostingsWriter& writer, WrittenTerms& written,
+                             std::span<const field_parts::TermRun> runs, FieldType::Type type,
+                             FieldType::flag_type flags, std::string_view first, std::string_view last) {
+    written.terms.runs = writer.copyTermRuns(runs);
+    if (field_parts::boundsKind(type, flags) == field_parts::BoundsKind::DICTIONARY) {
+      written.bounds = writer.dictionaryBounds(first, last, type);
     }
+  }
 
-    // write index into the blocks of the terms dict
-    // TODO: use a more efficient encoding for this array
-    //   - make offsets be from the start of this index array... 32 bit normally fine, but not always for huge field?
-    //   - sequence will be monotonically increasing (or decreasing)... interpolate?
-    // Indexing RAM OPT: for fields with huge number of terms, we could stream this to separate file.  That would also facilitate alignment if it's important.
-    fieldInfo->nTerms = result.nTerms;
-    fieldInfo->sumDocFreq = result.sumDocFreq;
-    fieldInfo->sumTotalTermFreq = result.sumTotalTermFreq;
-    fieldInfo->flags &= ~FieldType::SEGMENT_MARKERS;
-    if (result.mayHaveFitted) fieldInfo->flags |= FieldType::MAY_HAVE_FITTED;
-    fieldInfo->rangeTableLoc = {0, 0};
+  // Finishes the serial field's dictionary and posting streams.
+  [[nodiscard]] WrittenTerms endField() {
+    assert(buildTrie);
+    finishBlocks();
 
+    WrittenTerms written{{result.nTerms, result.sumDocFreq, result.sumTotalTermFreq},
+                         {}, result.segFlags};
+    if (summaryDocs) {
+      FrequentTermsOutput output(postingsWriter, summaryDocs);
+      output.append(result.frequentTerms, 0);
+      written.frequentTerms = output.finish();
+    }
     if (result.nTerms == 0) {
       assert(result.termBlockOffsets.empty());
-      fieldInfo->termBlockIndexLoc = {0, 0};
-      fieldInfo->termsLoc = {0, 0};
-      fieldInfo->docsLoc = {0, 0};
-      fieldInfo->posLoc = {0, 0};
-      fieldInfo->trieLoc = {0, 0};
-      fieldInfo->trieRootOff = 0;
-      return;
+      if (type == FieldType::ID && space == SpaceOrdinal::ROOT) {
+        postingsWriter.idRange = IdRange{};
+        postingsWriter.idDictionaryBlocks = 0;
+      }
+      dropIdFilter();
+      return written;
     }
 
-    // The reader addresses the block-offset table as a uint64_t array straight
-    // out of the mapping, so it has to start 8-aligned.
-    termOutput.align(MAX_ALIGN);
-    fieldInfo->termBlockIndexLoc = seg_location(termOutput.streamNumber, termOutput.size());
-    assert((int)result.termBlockOffsets.size()
-           == ((result.nTerms - 1) / Postings::TERMS_BLOCK_SIZE) + 1);
-    // Append the trie after the fixed block-offset array.  trieRootOff is
-    // relative to trieLoc, while child links inside the trie are backward
-    // deltas within this appended byte region.
-    fieldInfo->trieRootOff = (int64_t)trieBuilder.finish();
-    const std::vector<char>& trieBytes = trieBuilder.bytes();
-    // Dict metadata SVB runs are embedded in the terms stream.  The last run may
-    // be read with the AVX decoder's tail overread, so the block-offset table
-    // plus trie bytes that follow the final block must provide the same slack as
-    // pure postings files.
-    assert(result.termBlockOffsets.size() * sizeof(result.termBlockOffsets[0])
-           + trieBytes.size() >= SVB_OVERREAD_PAD);
-    termOutput.write(result.termBlockOffsets.data(),
-                     result.termBlockOffsets.size() * sizeof(result.termBlockOffsets[0]));
-    fieldInfo->trieLoc = seg_location(termOutput.streamNumber, termOutput.size());
-    termOutput.write(trieBytes.data(), trieBytes.size());
-
-    fieldInfo->termsLoc = seg_location(termOutput.streamNumber, termsLoc);
-    fieldInfo->docsLoc = seg_location(docOutput.streamNumber, docsLoc);
-    fieldInfo->posLoc = seg_location(posOutput.streamNumber, posLoc);
+    written.terms = finishDictionary(postingsWriter, std::move(streams[0]), termsLoc, routing,
+        [&](LinearPack::Writer& offsets) {
+          for (auto offset : result.termBlockOffsets) offsets.append(offset);
+          std::vector<uint64_t>().swap(result.termBlockOffsets);
+          blockIndexRam.resize(result.indexBytes());
+        });
+    auto docs = postingsWriter.finishNonemptyStream(std::move(streams[1]));
+    auto positions = postingsWriter.finishNonemptyStream(std::move(streams[2]));
+    std::vector<field_parts::TermRun> fieldRuns;
+    fieldRuns.reserve(result.runs.size());
+    result.appendRuns(fieldRuns, 0, 0, docs, positions);
+    std::vector<RunStart>().swap(result.runs);
+    blockIndexRam.resize(0);
+    finishTermRuns(postingsWriter, written, fieldRuns, type, flags, result.firstTerm, result.lastTerm);
+    if (type == FieldType::ID && space == SpaceOrdinal::ROOT) {
+      const auto& bounds = std::get<field_parts::DictionaryBounds>(written.bounds);
+      assert(bounds.lowerMode == field_parts::DictionaryBounds::Lower::EXACT
+             && bounds.upperMode == field_parts::DictionaryBounds::Upper::INCLUSIVE);
+      postingsWriter.idRange = IdRange{std::string(std::string_view(bounds.lower)), std::string(std::string_view(bounds.upper)), false};
+      postingsWriter.idDictionaryBlocks = result.nBlocks;
+      if (idFilter) written.idFilter = finishIdFilter(result.nTerms);
+    }
+    return written;
   }
 
-  // This should only be called once. Multiple fields are not handled any longer.
-  void endField() {
-    finalizeField(finishTermRun());
+private:
+  // Writes the filter as its own slice. Every dictionary term is exactly one key.
+  field_parts::Slice finishIdFilter(int64_t terms) {
+    assert(idFilter);
+    if (idFilter->numKeys() != (uint64_t)terms) throw std::logic_error("id filter keys differ from dictionary terms");
+    // A static filter builds only now; charge what it holds meanwhile.
+    auto building = (int64_t)idFilter->finishBytes();
+    postingsWriter.accountRam(building);
+    idFilterRam += building;
+    auto bytes = idFilter->finish();
+    auto stream = postingsWriter.getOutputStream();
+    stream->write(bytes.data(), bytes.size());
+    auto slice = postingsWriter.finishStream(std::move(stream));
+    dropIdFilter();
+    return slice;
   }
 
+  void dropIdFilter() noexcept {
+    if (!idFilter) return;
+    postingsWriter.accountRam(-idFilterRam);
+    idFilterRam = 0;
+    idFilter.reset();
+  }
+
+public:
 
   void startDoc(int32_t doc) {
     unused(doc);
@@ -1947,8 +2521,8 @@ public:
   void addPositionDelta(int32_t posDelta) {
     curTf++;
     if (hasPositions) {
-      posdeltas.push_back(posDelta);
-      if (posdeltas.size() == Postings::POSITIONS_BLOCK_SIZE) {
+      posdeltas[positionCount++] = posDelta;
+      if (positionCount == Postings::POSITIONS_BLOCK_SIZE) {
         flushPositions();
       }
     }
@@ -1956,8 +2530,12 @@ public:
 
   void appendPositionDeltas(std::span<const int32_t> deltas) {
     assert(hasPositions);
-    curTf += (int32_t) deltas.size();
-    appendPositionDeltasRaw(deltas);
+    if (deltas.size() == 1) {
+      addPositionDelta(deltas.front());
+    } else {
+      curTf += (int32_t)deltas.size();
+      appendPositionDeltasRaw(deltas);
+    }
   }
 
   // Copy positioned docs in source order while retaining ownership of output
@@ -1968,6 +2546,7 @@ public:
                             std::span<const int32_t> tfValues,
                             DeltaPull&& deltaPull) {
     assert(hasPositions);
+    copiedPositionBlocks += docids.size() == Postings::DOCS_BLOCK_SIZE;
     assert(docids.size() == tfValues.size());
     size_t offset = 0;
     while (offset < docids.size()) {
@@ -2015,7 +2594,6 @@ public:
 
 
 class DocsWriter {
-  friend class DocsWithValWriter;
   ScreamingBuilder builder;
 public:
 
@@ -2025,15 +2603,11 @@ public:
   DocsWriter(MemPool& pool, OutputStream& output) : builder(pool, output) {
   }
 
-  // TODO: optionally use a different encoding for few numbers of docs or low maxdoc... ScreamingBitset is
-  // really only competitive when maxdoc is high.  That could be decided at finish(), or could even
-  // be built into the ScreamingBitset format as well...  The limit could also be a function of maxdoc, so
+  // TODO: choose a smaller encoding at finish() for a small doc set or a low maxDoc.
+  // The limit could depend on maxDoc, so
   // we could avoid using for small indexes / segments altogether.  DocsReader could encapsulate a bitset or
   // a list of decoded docs (and we could populate that from different formats such as the lowest-bit-is-tfreq)
   // used in termdoc postings.
-
-  // For direct column building we want something that waits for the first gap before starting to write.
-  // It's also a shame to use up an OutputStream if what we would have to buffer in memory is small.
 
   // Docs should be added in order!
   void addDoc(int32_t docid) {
@@ -2045,6 +2619,8 @@ public:
     builder.add(docid);
   }
 
+  uint64_t bitmapStart() const noexcept { return builder.bitmapStart(); }
+
   int32_t finish() {
     builder.flush();
     return builder.cardinality();
@@ -2052,43 +2628,65 @@ public:
 };
 
 
-class DocsWithValWriter {
-  OutputStreamPtr idOutput;
-  DocsWriter docsWriter;
+class PresenceWriter {
+  MemPool& pool;
   PostingsWriter& postingsWriter;
-  // int64_t startLoc;
-  PostingsWriter::IndexFieldInfo& fieldInfo; // don't have to store if we pass it to finish
+  SpaceOrdinal space;
+  OutputStreamPtr idOutput;
+  std::optional<DocsWriter> docsWriter;
+  int32_t count = 0;
+
+  void startBitmap() {
+    idOutput = postingsWriter.getOutputStream();
+    docsWriter.emplace(pool, *idOutput);
+    for (int32_t doc = 0; doc < count; doc++) docsWriter->addDoc(doc);
+  }
 
 public:
-  // TODO: fixme... this obtains an outputStream and hence should not be used if the field is dense.
-  DocsWithValWriter(MemPool& pool, PostingsWriter& postingsWriter, PostingsWriter::IndexFieldInfo& fieldInfo)
-  : idOutput(postingsWriter.getOutputStream()), docsWriter(pool,*idOutput), postingsWriter(postingsWriter), fieldInfo(fieldInfo)
-  {
-    unused(this->postingsWriter);
-    // startLoc = idOutput.size();
-  }
+  PresenceWriter(MemPool& pool, PostingsWriter& postingsWriter, SpaceOrdinal space)
+      : pool(pool), postingsWriter(postingsWriter), space(space) {}
 
-  // Same as addDoc... it's named startDoc target for DocStream.pushDocs.
+  // DocStream.pushDocs calls startDoc.
   void startDoc(int32_t docid) {
-    docsWriter.startDoc(docid);
+    if (!docsWriter && docid != count) startBitmap();
+    if (docsWriter) docsWriter->addDoc(docid);
+    count++;
   }
 
-  int32_t numAdded() const{
-    return docsWriter.builder.cardinality();
+  void startRange(int32_t first, int32_t length) {
+    if (!docsWriter && first == count) count += length;
+    else for (int32_t i = 0; i < length; ++i) startDoc(first + i);
   }
 
-  void finish() {
-    fieldInfo.docsWithField = docsWriter.finish();
-    fieldInfo.docsWithFieldEndLoc = idOutput->slocation();
+  int32_t numAdded() const { return count; }
+
+  [[nodiscard]] WrittenPresence finish() {
+    if (count == 0 || count == postingsWriter.getMaxDoc(space)) {
+      assert(!docsWriter);
+      return {count, {}};
+    }
+    // The gap may be at the end, after a dense prefix.
+    if (!docsWriter) startBitmap();
+    int32_t docsWithField = docsWriter->finish();
+    auto start = docsWriter->bitmapStart();
+    auto bytes = idOutput.pos() - start;
+    auto slice = postingsWriter.finishStream(std::move(idOutput));
+    return {docsWithField, slice.subSlice(start, bytes)};
   }
 
-  // Signal that the column has all docs present. No docs should be added in this case, but the count
-  // in fieldInfo should be filled in.
-  void finishDense(int32_t numDocs) {
-    fieldInfo.docsWithField = numDocs;
-    // this is a valid location, so use numDocs and see if it matches numDocs of segment to tell if there is data to read
-    fieldInfo.docsWithFieldEndLoc = {0,0};
+  // Writes the docs-with-field set from its docs in increasing order.
+  template <class ForEachDoc>
+  [[nodiscard]] static WrittenPresence write(MemPool& pool, PostingsWriter& postingsWriter,
+                                             SpaceOrdinal space, int32_t docsWithField,
+                                             ForEachDoc&& forEachDoc) {
+    if (docsWithField == 0 || docsWithField == postingsWriter.getMaxDoc(space)) return {docsWithField, {}};
+    auto guard = pool.rewindScopeGuard();
+    PresenceWriter writer(pool, postingsWriter, space);
+    forEachDoc([&](int32_t doc) { writer.startDoc(doc); });
+    assert(writer.numAdded() == docsWithField);
+    return writer.finish();
   }
+
 };
 
 

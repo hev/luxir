@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "luxir/store/OutputStream.h"
+#include "luxir/store/ReadTypes.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -20,9 +22,10 @@ public:
   // read up to 10 bytes past the final value at 11-12 bits; select's u64 load
   // needs only 7. Pad to the larger so both stay in bounds at a file tail.
   static constexpr uint8_t TAIL_PAD = 10;
+  static constexpr uint8_t MAX_BITS = 57;  // An unaligned value fits in one u64 load.
 
   static constexpr uint64_t packedByteSize(uint64_t count, uint8_t bits) {
-    assert(bits <= 57);
+    assert(bits <= MAX_BITS);
     return (count * bits + 7) >> 3;
   }
 
@@ -36,9 +39,38 @@ public:
   }
 
   static constexpr uint64_t mask64(uint8_t bits) {
-    assert(bits <= 57);
+    assert(bits <= MAX_BITS);
     return bits == 0 ? 0 : (1ull << bits) - 1;
   }
+
+  struct Window;
+
+  class PackedView {
+    friend struct Window;
+    const char* data;
+    uint64_t first, end;
+    uint64_t mask;
+    uint8_t bits, firstBit;
+
+    PackedView(ReadView view, const Window& window);
+
+  public:
+    uint64_t select64(uint64_t index) const {
+      assert(index >= first && index < end);
+      if (!bits) return 0;
+      return select64AtBit(data, firstBit + (index - first) * bits, mask);
+    }
+  };
+
+  struct Window {
+    uint64_t first, end; // Element interval at the original packed origin.
+    uint64_t offset, bytes; // Byte interval relative to that origin.
+    uint8_t bits, firstBit;
+
+    PackedView bind(ReadView view) const;
+  };
+
+  static Window window(uint64_t count, uint64_t first, uint64_t end, uint8_t bits);
 
   class Writer {
     OutputStream* out = nullptr;
@@ -62,19 +94,34 @@ public:
       written++;
     }
 
+    void writeWord(uint64_t word) {
+      if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
+      if (out != nullptr) {
+        if (out->reserved() >= sizeof(word)) out->unsafeWrite(&word, sizeof(word));
+        else out->write(&word, sizeof(word));
+      } else if (vectorTarget != nullptr) {
+        const auto* bytes = reinterpret_cast<const char*>(&word);
+        vectorTarget->insert(vectorTarget->end(), bytes, bytes + sizeof(word));
+      } else {
+        memcpy(target, &word, sizeof(word));
+        target += sizeof(word);
+      }
+      written += sizeof(word);
+    }
+
   public:
     Writer(OutputStream& out, uint8_t bits) : out(&out), bits(bits) {
-      assert(bits <= 57);
+      assert(bits <= MAX_BITS);
     }
 
     Writer(char* target, uint8_t bits) : target(target), bits(bits) {
       assert(target != nullptr);
-      assert(bits <= 57);
+      assert(bits <= MAX_BITS);
     }
 
     Writer(std::vector<char>& target, uint8_t bits)
         : vectorTarget(&target), bits(bits) {
-      assert(bits <= 57);
+      assert(bits <= MAX_BITS);
     }
 
     void append(uint64_t value) {
@@ -83,10 +130,11 @@ public:
       if (bits != 0) {
         pending |= value << pendingBits;
         uint8_t totalBits = pendingBits + bits;
-        while (totalBits >= 8) {
-          writeByte((uint8_t)pending);
-          pending >>= 8;
-          totalBits -= 8;
+        if (totalBits >= 64) {
+          writeWord(pending);
+          // bits < 64, so a word crossing always has a nonzero prefix.
+          pending = value >> (64 - pendingBits);
+          totalBits -= 64;
         }
         pendingBits = totalBits;
       }
@@ -100,8 +148,9 @@ public:
     // load width, not of the data -- out of the on-disk format.
     uint64_t finish(bool writeTailPad = true) {
       assert(!finished);
-      if (pendingBits != 0) {
+      for (int left = pendingBits; left > 0; left -= 8) {
         writeByte((uint8_t)pending);
+        pending >>= 8;
       }
       if (writeTailPad) {
         for (uint8_t i = 0; i < TAIL_PAD; i++) {
@@ -126,9 +175,12 @@ public:
 
   static uint64_t select64(const char* base, uint64_t idx, uint8_t bits,
                            uint64_t mask) {
-    assert(bits <= 57);
+    assert(bits <= MAX_BITS);
     if (bits == 0) return 0;
-    uint64_t bitPos = idx * bits;
+    return select64AtBit(base, idx * bits, mask);
+  }
+
+  static uint64_t select64AtBit(const char* base, uint64_t bitPos, uint64_t mask) {
     uint64_t word = loadUnaligned<uint64_t>(base + (bitPos >> 3));
     return (word >> (bitPos & 7)) & mask;
   }
@@ -187,6 +239,12 @@ public:
 #endif
 
 public:
+#if defined(__AVX2__)
+  static constexpr bool HAS_VECTOR_UNPACK32 = true;
+#else
+  static constexpr bool HAS_VECTOR_UNPACK32 = false;
+#endif
+
   static void unpack128(const char* base, uint64_t idx, uint32_t count,
                         uint8_t bits, uint32_t mask, uint32_t* values) {
     assert(count <= 128);

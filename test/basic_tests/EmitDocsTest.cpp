@@ -17,11 +17,15 @@
 #include "luxir/search/EmitDocs.h"
 #include "luxir/search/ops/SearchOp.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/random.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
+#include "test/TestReadScope.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
+#include "test/StrictStorage.h"
 #include "test/TestUtils.h"
 
 namespace luxir::test {
@@ -32,16 +36,16 @@ class PausingReq : public LocalReq {
 public:
   std::function<void()> resume;
   std::latch parked{1};
-  bool paused = false;
+  ReplyStatus answer = ReplyStatus::PAUSE;  // to the first batch
   using LocalReq::LocalReq;
 
   ReplyStatus reply(SearchResponse& response) override {
-    LocalReq::reply(response);
-    if (!response.last && !paused) {
-      paused = true;
-      return ReplyStatus::PAUSE;
+    if (response.last) {
+      EXPECT_NE(&readScope, currentReadScope());
+      EXPECT_NE(&control, currentReadFrame.caller);
     }
-    return ReplyStatus::OK;
+    LocalReq::reply(response);
+    return response.last ? ReplyStatus::OK : std::exchange(answer, ReplyStatus::OK);
   }
 
   void resumeWhenDrained(std::function<void()> callback) override {
@@ -130,17 +134,13 @@ protected:
     addDocsOp(*req.get(), "b", count, stored);
     oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 2);
     auto caller = std::this_thread::get_id();
-    std::string emitter;
     std::latch loadersPublished{1}, failed{1};
     std::atomic<int> waits{0};
-    Signal::listen("searchRootChildStart", [&](void* ptr, void*, void*) -> void* {
-      if ((std::this_thread::get_id() == caller) == onCaller) {
-        emitter = std::string(((SearchOp::Calculator*)ptr)->getOp().name);
-        return nullptr;
-      }
+    Signal::listen("searchRootChildStart", [&](void*, void*, void*) -> void* {
+      if ((std::this_thread::get_id() == caller) == onCaller) return nullptr;
       loadersPublished.wait();
       // Cancel before releasing the held wait so queued loaders cannot race
-      // the sibling's cancellation. The exception still follows submitBody.
+      // the sibling's cancellation. The exception still ends the request body.
       req->tg->cancel();
       failed.count_down();
       throw RequestError("sibling failure", "invalid_request");
@@ -152,6 +152,12 @@ protected:
         // until this wait; the other thread is held in the sibling op.
         loadersPublished.count_down();
         failed.wait();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (req->control.observe() == RequestControl::StopReason::NONE &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::yield();
+        }
+        EXPECT_EQ(RequestControl::StopReason::SIBLING_FAILURE, req->control.observe());
       }
       return nullptr;
     });
@@ -159,11 +165,7 @@ protected:
     Signal::unlisten(signal);
     Signal::unlisten("searchRootChildStart");
     ASSERT_GE(waits.load(), 1);
-    if (finalBatch) EXPECT_EQ(1u, req->responses.size());
-    else EXPECT_EQ(3u, req->responses.size());
-    for (const auto* response : req->responses) {
-      if (response->proto.more) assertBatch(*response, emitter, stored);
-    }
+    EXPECT_EQ(1u, req->responses.size());
     assertError(*req.get());
   }
 };
@@ -171,19 +173,21 @@ protected:
 TEST_F(EmitDocsTest, invalidExtraNamesFailBeforeEmission) {
   CollectionHelper helper;
   auto req = localReq(helper.getSearchEngine());
+  req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  req->schema = req->reader->schema();
   api::DocList list;
   bool started = false;
   std::span<const std::string_view> fields;
   auto emit = [&](std::span<const ExtraColumn> extras) {
-    emitDocsResponse(*req.get(), 0, [&](SearchResponse*) -> api::DocList& {
+    emitDocsResponse(*req.get(), *req->reader, 0, [&](SearchResponse*) -> api::DocList& {
       started = true;
       return list;
     }, 1, [](int64_t) { return segdoc(0, 0); }, [](int64_t) { return 0.0f; },
-    1, fields, 0, 0, false, false, api::DocFormat::COLUMNS, DocEmission::FINAL_RESPONSE, {}, false, extras);
+    1, fields, 0, 0, false, false, api::DocFormat::COLUMNS, DocEmission::FINAL_RESPONSE, {}, false, false, extras);
   };
   ExtraColumn extra{"_rank", [](int64_t, api::Val& out, std::pmr::memory_resource&) { out.kind = (int64_t)1; }};
   ExtraColumn duplicates[] = {extra, extra};
-  EXPECT_THROW(emit(duplicates), std::logic_error);
+  EXPECT_THROW(emit(duplicates), ApiError);
   for (auto name : {"_score_", "_version_"}) {
     extra.name = name;
     EXPECT_THROW(emit(std::span<const ExtraColumn>(&extra, 1)), RequestError);
@@ -209,7 +213,7 @@ TEST_F(EmitDocsTest, siblingFailureDuringColumnLoads) {
 
 TEST_F(EmitDocsTest, defaultWideProjectionDecodesOnlyHitSegments) {
   CollectionHelper helper;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   constexpr int FIELDS = 200;
   for (int seg = 0; seg < 4; seg++) {
     std::vector<Doc> docs;
@@ -335,6 +339,247 @@ TEST_F(EmitDocsTest, resumedLoadsIgnoreUnrelatedContextCancellation) {
   EXPECT_TRUE(req->responses.back()->last);
 }
 
+TEST_F(EmitDocsTest, resumedColdIdPageChecksOnlyTheRequestStopToken) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  constexpr int HIT = 1305;
+  SplitMix64 rng(71);
+  for (int segment = 0; segment < 2; ++segment) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 4096; ++doc) {
+      docs.push_back(flatdoc("id", std::format("s{}d{:05}{:064x}", segment, doc, doc),
+                            "body_w", doc == HIT ? "needle" : "filler", "tail_i", (int64_t)rng()));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto source = std::shared_ptr<Directory>(writer, &writer->dir);
+  for (bool production : {false, true}) for (bool stop : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << production << '/' << stop);
+    std::shared_ptr<StrictStorageCounters> counts;
+    {
+      auto saved = std::exchange(StrictStorageCounters::productionEngine, production);
+      auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = saved; });
+      counts = std::make_shared<StrictStorageCounters>(minCacheChunk());
+    }
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto* arena = createArena();
+    auto* paused = arenaCreate<PausingReq>(*arena, helper.getSearchEngine(), *arena);
+    auto req = LocalReqHandle(paused);
+    req->reader = std::make_shared<IndexReader>(directory, snapshot);
+    std::stop_source stopSource;
+    req->control.setStopToken(stopSource.get_token());
+    req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(2).batchSize(1)
+        .documentFormat(api::DocFormat::COLUMNS);
+    helper.getSearchEngine().dispatch(*req.get(), -2, SearchEngine::Receiver::MAY_EXECUTE);
+    ASSERT_EQ(1u, req->responses.size());
+    ASSERT_TRUE(req->responses.front()->proto.more);
+    auto resume = std::move(paused->resume);
+    ASSERT_TRUE(resume);
+    counts->discardUnpinned();
+    auto sourceBefore = counts->sourceReads();
+    std::vector<std::vector<PartKind>> rounds;
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+      rounds.emplace_back();
+      return nullptr;
+    });
+    counts->observeRounds([&](std::span<const cache::CacheRead> required) {
+      ASSERT_FALSE(rounds.empty());
+      auto& kinds = rounds.back();
+      for (const auto& read : required) kinds.push_back(read.kind);
+      if (stop && std::ranges::contains(kinds, PartKind::TERM_OFFSETS)) stopSource.request_stop();
+    });
+    auto clear = scope_guard([&] {
+      counts->observeRounds({});
+      Signal::unlisten("retrievalReadWave");
+    });
+    oneapi::tbb::task_group_context context(oneapi::tbb::task_group_context::isolated);
+    oneapi::tbb::task_group group(context);
+    EXPECT_EQ(oneapi::tbb::canceled, group.run_and_wait([&] {
+      context.cancel_group_execution();
+      resume();
+    }));
+    ASSERT_EQ(2u, req->responses.size());
+    auto& final = *req->responses.back();
+    EXPECT_TRUE(final.last);
+    EXPECT_FALSE(final.proto.more);
+    // The reference can still issue work claimed before the stop.
+    if (!stop) { EXPECT_GT(counts->sourceReads(), sourceBefore); }
+    ASSERT_FALSE(rounds.empty());
+    EXPECT_EQ((std::vector{PartKind::COLUMN_INDEX, PartKind::TERM_OFFSETS}), rounds.front());
+    if (stop) {
+      EXPECT_EQ(1u, rounds.size());
+      EXPECT_EQ("request_cancelled", errorCode(final.proto));
+      EXPECT_EQ("request cancelled", errorMessage(final.proto));
+      EXPECT_TRUE(final.proto.ops.empty());
+    } else {
+      EXPECT_FALSE(hasError(final.proto));
+      ASSERT_EQ(2u, rounds.size());
+      EXPECT_EQ((std::vector{PartKind::TERM_BLOCKS}), rounds.back());
+      const auto* page = final.proto.ops.at("q")->docList();
+      ASSERT_EQ(1, page->row_count);
+      EXPECT_EQ(1, page->offset);
+      EXPECT_EQ(std::format("s1d{:05}{:064x}", HIT, HIT), std::get<api::ColStr>(page->columns.at("id").kind).v.front());
+    }
+  }
+}
+
+
+TEST_F(EmitDocsTest, resumedBatchesBindTheRequestAndRestoreTheResumer) {
+  CollectionHelper helper;
+  indexDocs(helper, 5);
+  auto* arena = createArena();
+  auto* paused = arenaCreate<PausingReq>(*arena, helper.getSearchEngine(), *arena);
+  auto req = LocalReqHandle(paused);
+  req->collection(helper.collection().getId().name);
+  addDocsOp(*req.get(), "q", 5);
+  std::atomic<int> loads = 0;
+  Signal::listen("emitDocsColumnsWait", [&](void* request, void*, void*) -> void* {
+    EXPECT_EQ(req.get(), request);
+    EXPECT_EQ(&req->readScope, currentReadScope());
+    EXPECT_EQ(&req->control, currentReadFrame.caller);
+    ++loads;
+    return nullptr;
+  });
+  helper.getSearchEngine().dispatch(*req.get(), -1, SearchEngine::Receiver::MAY_EXECUTE);
+  int before = loads;
+  auto resume = std::move(paused->resume);
+  ASSERT_TRUE(resume);
+  std::thread resumer([&] {
+    OperationReadScope unrelated;
+    RequestControl control;
+    ReadFrameBinding binding({&unrelated.scope, &control});
+    resume();
+    EXPECT_EQ(&unrelated.scope, currentReadScope());
+    EXPECT_EQ(&control, currentReadFrame.caller);
+  });
+  resumer.join();
+  EXPECT_GT(loads, before);
+  ASSERT_EQ(3u, req->responses.size());
+  EXPECT_TRUE(req->responses.back()->last);
+}
+
+TEST_F(EmitDocsTest, aStreamWithoutAClientStopsTheRequest) {
+  CollectionHelper helper;
+  indexDocs(helper, 5);
+  auto* arena = createArena();
+  auto* gone = arenaCreate<PausingReq>(*arena, helper.getSearchEngine(), *arena);
+  auto req = LocalReqHandle(gone);
+  gone->answer = SearchRequest::ReplyStatus::CANCEL;
+  req->collection(helper.collection().getId().name);
+  addDocsOp(*req.get(), "q", 5);
+  req->execute(-2);
+  ASSERT_EQ(2u, req->responses.size());
+  const auto& final = req->responses.back()->proto;
+  ASSERT_TRUE(final.error);
+  EXPECT_EQ("request_cancelled", final.error->code);
+  EXPECT_TRUE(final.ops.empty());
+}
+
+TEST_F(EmitDocsTest, inlineResumeCanDestroyTheRequestWithNoBoundPointer) {
+  CollectionHelper helper;
+  indexDocs(helper, 7);
+  auto builder = localReq(helper.getSearchEngine());
+  builder->collection(helper.collection().getId().name);
+  addDocsOp(*builder.get(), "q", 7);
+  struct State {
+    std::function<void()> resume;
+    ReadFrame resumer;
+    bool parked = false;
+    bool destroyed = false;
+    int replies = 0;
+  } state;
+  class DeletingRequest final : public SearchRequest {
+    State& state;
+  public:
+    DeletingRequest(SearchEngine& engine, const ReqProto& proto, google::protobuf::Arena& arena, State& state)
+        : SearchRequest(engine, proto, arena), state(state) {}
+    ~DeletingRequest() override {
+      EXPECT_EQ(state.resumer.scope, currentReadScope());
+      EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
+      state.destroyed = true;
+    }
+    ReplyStatus reply(SearchResponse& response) override {
+      bool last = response.last;
+      ++state.replies;
+      if (state.parked) {
+        EXPECT_EQ(state.resumer.scope, currentReadScope());
+        EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
+      }
+      replyCallback(response);
+      return last ? ReplyStatus::OK : ReplyStatus::PAUSE;
+    }
+    void resumeWhenDrained(std::function<void()> resume) override {
+      if (state.parked) {
+        EXPECT_EQ(state.resumer.scope, currentReadScope());
+        EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
+        resume();
+      } else {
+        state.parked = true;
+        state.resume = std::move(resume);
+      }
+    }
+  };
+  auto* arena = createArena();
+  auto* req = arenaCreate<DeletingRequest>(*arena, helper.getSearchEngine(), builder->rawRequest(), *arena, state);
+  helper.getSearchEngine().submit(*req, -2);
+  ASSERT_TRUE(state.resume);
+  ASSERT_FALSE(state.destroyed);
+  OperationReadScope resumerReads;
+  RequestControl resumerControl;
+  state.resumer = {&resumerReads.scope, &resumerControl};
+  ReadFrameBinding binding(state.resumer);
+  auto resume = std::move(state.resume);
+  resume();
+  EXPECT_TRUE(state.destroyed);
+  EXPECT_EQ(4, state.replies);
+  EXPECT_EQ(state.resumer.scope, currentReadScope());
+  EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
+}
+
+TEST_F(EmitDocsTest, synchronousBodyDoneRestoresTheCallerBeforeDeleting) {
+  CollectionHelper helper;
+  indexDocs(helper, 1);
+  auto builder = localReq(helper.getSearchEngine());
+  builder->collection(helper.collection().getId().name);
+  addDocsOp(*builder.get(), "q", 1);
+  OperationReadScope ambient;
+  RequestControl caller;
+  ReadFrame sentinel(&ambient.scope, &caller);
+  bool destroyed = false;
+  class DeletingRequest final : public SearchRequest {
+    ReadFrame sentinel;
+    bool& destroyed;
+  public:
+    DeletingRequest(SearchEngine& engine, const ReqProto& proto, google::protobuf::Arena& arena,
+                    ReadFrame sentinel, bool& destroyed)
+        : SearchRequest(engine, proto, arena), sentinel(sentinel), destroyed(destroyed) {}
+    ~DeletingRequest() override {
+      EXPECT_EQ(sentinel.scope, currentReadScope());
+      EXPECT_EQ(sentinel.caller, currentReadFrame.caller);
+      destroyed = true;
+    }
+    ReplyStatus reply(SearchResponse& response) override {
+      if (response.last) {
+        EXPECT_FALSE(response.proto.error);
+        EXPECT_EQ(sentinel.scope, currentReadScope());
+        EXPECT_EQ(sentinel.caller, currentReadFrame.caller);
+      }
+      replyCallback(response);
+      return ReplyStatus::OK;
+    }
+  };
+  ReadFrameBinding binding(sentinel);
+  auto* arena = createArena();
+  auto* req = arenaCreate<DeletingRequest>(*arena, helper.getSearchEngine(), builder->rawRequest(),
+                                           *arena, sentinel, destroyed);
+  helper.getSearchEngine().submit(*req, -2);
+  EXPECT_TRUE(destroyed);
+  EXPECT_EQ(sentinel.scope, currentReadScope());
+  EXPECT_EQ(sentinel.caller, currentReadFrame.caller);
+}
 
 // A col_val column (a type with no typed arm) follows the same placement as
 // typed columns: an unset slot is missing, ROWS scatters the set values,

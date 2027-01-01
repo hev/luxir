@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "luxir/store/ReadAdvice.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +13,8 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include "StrColReader.h"
-#include "luxir/store/OutputStream.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -22,7 +24,7 @@ namespace luxir {
 ///
 /// Touching a cold mmap page is a synchronous major fault, so a loop over N
 /// cold rows waits for N serial device reads (CPU prefetch never faults).
-/// Advising the rows ahead of the loop (InputFile::prefetch) submits the
+/// Advising the rows ahead of the loop (direct-image advice) submits the
 /// reads early, so the device serves many at once, and reads only the rows'
 /// pages, where a fault on a file mapping reads a read-around window (128 KiB
 /// by default) that a sparse loop mostly never uses.
@@ -94,6 +96,9 @@ private:
   size_t runStart = 0;
   size_t runEnd = 0;
   size_t batchBytes = 0;
+  bool cached;
+  PartKind kind;
+  ReadRound* advisory = nullptr;  // Non-owning, only during a cached advice batch.
 
   static size_t pageSize() {
     static const size_t size = (size_t)sysconf(_SC_PAGESIZE);
@@ -131,6 +136,18 @@ private:
   // Issues the advice that queue() adds and returns the pages it read.
   template <class Queue>
   int64_t adviseBatch(Queue&& queue) {
+    if (cached) {
+      try {
+        OperationReadScope reads;
+        ReadRound round(reads.scope);
+        advisory = &round;
+        auto reset = scope_guard([&] { advisory = nullptr; runStart = runEnd = 0; });
+        queue();
+        flush();
+        round.submit();
+      } catch (...) { /* Speculative reads never fail the consumer. */ }
+      return 0;
+    }
     long faults, before, after;
     sample(faults, before);
     queue();
@@ -145,11 +162,21 @@ private:
   // On: turn off when a batch of `units` units read fewer than 1/OFF_RATIO
   // of their worth of pages.
   void checkCold(int64_t coldPages, int64_t units) {
-    if (!gate.blind && coldPages * OFF_RATIO < units) gate.on = false;
+    if (!cached && !gate.blind && coldPages * OFF_RATIO < units) gate.on = false;
   }
 
   void flush() {
-    if (runEnd > runStart) file->prefetch(runStart, runEnd - runStart);
+    if (runEnd > runStart) {
+      if (!cached) {
+        auto part = ReadPart::wholeFile(*file, kind);
+        auto end = std::min((uint64_t)runEnd, part.whole().extent().length());
+        if (end > runStart) ReadAdvice::direct(part.subrange(runStart, end - runStart));
+      }
+      else if (advisory) {
+        auto part = ReadPart(*file, base, (uint64_t)rows * stride, kind);
+        advisory->advise(part.subrange(runStart - base, runEnd - runStart));
+      }
+    }
     runStart = runEnd = 0;
   }
 
@@ -157,18 +184,20 @@ private:
   void scanStep(int64_t rank, Eligible& eligible);
 
 public:
-  RowReadAhead(Gate& gate, InputFile* file, size_t base, size_t stride, int64_t rows)
-    : gate(gate), file(file), base(base), stride(stride), rows(rows) {
+  RowReadAhead(Gate& gate, InputFile* file, size_t base, size_t stride, int64_t rows, PartKind kind = PartKind::COLUMN)
+    : gate(gate), file(file), base(base), stride(stride), rows(rows),
+      cached(file && !ReadAdvice::isDirect(*file)), kind(kind) {
 #ifndef RUSAGE_THREAD
-    due = NEVER;
+    if (!cached) due = NEVER;
 #endif
+    if (cached) gate.on = true;  // Source I/O runs elsewhere and does not register as this thread's faults.
     if (!enabled || file == nullptr || stride == 0 || rows <= 0) due = NEVER;
   }
 
   /// A fixed-size column's values.
   RowReadAhead(Gate& gate, StrColReader& col)
     : RowReadAhead(gate, col.valuesFile(), col.valuesOffset(),
-                   col.isFixedSize() ? (size_t)col.fixedValueSize() : 0, col.numValues()) {}
+                   col.isFixedSize() ? (size_t)col.fixedValueSize() : 0, col.numValues(), col.valuesKind()) {}
 
   // A shared gate counts the units consumed after the last step.
   ~RowReadAhead() { gate.units += std::max<int64_t>(0, count - last); }
@@ -178,13 +207,18 @@ public:
 
   bool active() const { return gate.on; }
 
+  /// No advice from here on (the caller reads ahead by other means).
+  void disable() { due = NEVER; }
+
   /// Queues rows [first, end) for advice (clamped to the column).  Ranges in
   /// ascending order within mergeGap bytes coalesce into one prefetch.
   void queueRows(int64_t first, int64_t end, size_t mergeGap = 0) {
     first = std::max<int64_t>(first, 0);
     end = std::min(end, rows);
     if (first >= end) return;
-    size_t mask = pageSize() - 1;
+    // A cached image reads whole chunks: rounded up to a page, a row that ends in a chunk's last page
+    // would bring in the next chunk with its view slack.
+    size_t mask = cached ? 0 : pageSize() - 1;
     size_t start = (base + (size_t)first * stride) & ~mask;
     size_t stop = (base + (size_t)end * stride + mask) & ~mask;
     if (runEnd != 0 && start <= runEnd + mergeGap && stop >= runStart) {
@@ -202,7 +236,8 @@ public:
   /// Turns advice on when any of the rows was not resident (and reads them).
   /// Pass rows away from the column's ends: their pages may be shared with
   /// neighbouring data.  The gate's fault baseline is left alone, so faults
-  /// since the last check still count at the next one.
+  /// since the last check still count at the next one.  A cold probe makes
+  /// the next step advise at once.
   void probe(std::initializer_list<int64_t> ranks) {
     if (due == NEVER || gate.on) return;
     long faults, before, after;
@@ -212,7 +247,10 @@ public:
       flush();
     }
     sample(faults, after);
-    if (after > before) gate.on = true;
+    if (after > before) {
+      gate.on = true;
+      due = 0;
+    }
   }
 
   /// Every row of a sequential scan is read.

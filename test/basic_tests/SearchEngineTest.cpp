@@ -3,9 +3,12 @@
 
 
 #include <gtest/gtest.h>
+#include <glaze/glaze.hpp>
+#include <glaze/json/generic.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -14,15 +17,23 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <stop_token>
 #include <thread>
 #include <tuple>
 #include <vector>
+#include <oneapi/tbb/global_control.h>
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
+#include "test/TaskSpawnCounter.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/RequestControl.h"
+#include "luxir/query/AllQuery.h"
 #include "luxir/query/BooleanWeight.h"
+#include "luxir/query/ParseContext.h"
+#include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/reader/DocsEnum.h"
@@ -32,11 +43,29 @@
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/GRPCServer.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 
 using namespace luxir;
 using namespace luxir::test;
 
 namespace {
+void evictFilterValues(FilterCache& cache) {
+  size_t budget = cache.configuration().maxBytes;
+  cache.resize(1);
+  cache.resize(budget);
+}
+
+void seedWholeMembership(CollectionHelper& helper, const api::Query& wire) {
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  req->schema = req->reader->schema();
+  ParseView view(*req->schema, nullptr, &req->reader, req.get());
+  ParseContext context(req->requestPool, *req->schema, req->arena,
+      CoerceContext{}, "q", nullptr, &view);
+  auto* query = ProtobufQueryParser(context).parse(wire);
+  publishWholeMembershipForTests(*req->reader, *query);
+}
+
 class WholeMembershipPlanGuard {
   bool saved;
 
@@ -463,10 +492,30 @@ void expectSameScoreMap(const std::map<std::string, float>& expected,
   }
 }
 
+// Composition promises the exhaustive scores themselves, not just close ones.
+void expectBitIdenticalScoreMap(const std::map<std::string, float>& expected,
+                                const std::map<std::string, float>& actual) {
+  ASSERT_EQ(expected.size(), actual.size());
+  for (const auto& [id, expectedScore] : expected) {
+    auto found = actual.find(id);
+    ASSERT_NE(found, actual.end()) << id;
+    EXPECT_EQ(std::bit_cast<uint32_t>(expectedScore),
+              std::bit_cast<uint32_t>(found->second)) << id;
+  }
+}
+
 // FieldFacet.missing has no fluent OpCursor setter; reach through the raw op.
 OpCursor& facetMissing(OpCursor& cur) {
   std::get<luxir::api::FieldFacet>(cur.rawOp().kind).missing = true;
   return cur;
+}
+
+void selectFacetValue(OpCursor& cursor, std::string_view value) {
+  auto* sequence = api::build::allocMessage<api::Val>(cursor.mr());
+  auto& strings = sequence->kind.emplace<api::ArrStr>();
+  auto* selected = api::build::allocArray(strings.v, 1, cursor.mr());
+  selected[0] = api::build::arenaStr(cursor.mr(), value);
+  std::get<api::FieldFacet>(cursor.rawOp().kind).selected = sequence;
 }
 
 enum class FilteredCountShape {
@@ -531,6 +580,7 @@ struct WholeCountRun {
   int64_t weightSkips = 0;
   int64_t contextsCreated = 0;
   int64_t contextsOmitted = 0;
+  int64_t cardinalityCounts = 0;
 };
 
 using WholeCountQueryBuilder =
@@ -571,6 +621,7 @@ WholeCountRun runWholeCount(
     SkipStats::cacheFirstMembershipWeightSkips,
     SkipStats::queryContextsCreated,
     SkipStats::cacheFirstQueryContextsOmitted,
+    SkipStats::wholeMembershipCardinalityCounts,
   };
 }
 
@@ -633,6 +684,8 @@ struct WholeTopKRun {
   int64_t cacheFirstRankingWeights = 0;
   int64_t contextsCreated = 0;
   int64_t contextsOmitted = 0;
+  int64_t localCounts = 0;
+  int64_t cardinalityCounts = 0;
 };
 
 WholeTopKRun runWholeTopK(
@@ -670,6 +723,8 @@ WholeTopKRun runWholeTopK(
     SkipStats::cacheFirstTopKRankingWeights,
     SkipStats::queryContextsCreated,
     SkipStats::cacheFirstQueryContextsOmitted,
+    SkipStats::wholeTopKCountLocalCounts,
+    SkipStats::wholeMembershipCardinalityCounts,
   };
 }
 
@@ -767,7 +822,6 @@ struct WholeFieldSortRun {
   int64_t hits = 0;
   int64_t builds = 0;
   int64_t bypasses = 0;
-  int64_t routingBypasses = 0;
   int64_t constants = 0;
   int64_t fallbackSuppliers = 0;
   int64_t cachedBestFirst = 0;
@@ -860,7 +914,6 @@ WholeFieldSortRun runWholeFieldSort(
     SkipStats::wholeFieldSortHits,
     SkipStats::wholeFieldSortBuilds,
     SkipStats::wholeFieldSortBypasses,
-    SkipStats::wholeFieldSortRoutingBypasses,
     SkipStats::wholeFieldSortConstant,
     SkipStats::wholeFieldSortFallbackSuppliers,
     SkipStats::wholeFieldSortBestFirstActivations,
@@ -1736,7 +1789,7 @@ TEST_F(SearchEngineTest, wholeMembershipCachesPureCountQueryFamilies) {
                 req->errorMsg().find("query boost product must be finite"));
       EXPECT_EQ(0, SkipStats::cacheFirstMembershipWeightSkips);
     }
-    if (name == "duplicate terms") {
+    if (name == "duplicate terms") {  // whose boosts add up to more than a float holds
       auto req = localReq(helper.getSearchEngine());
       req->collection(collection);
       auto& topDocs = req->topDocs("q").countLimit().limit(0);
@@ -1751,11 +1804,7 @@ TEST_F(SearchEngineTest, wholeMembershipCachesPureCountQueryFamilies) {
 
       SkipStatsGuard stats;
       req->execute(false);
-      EXPECT_FALSE(req->ok());
-      EXPECT_NE(std::string::npos,
-                req->errorMsg().find(
-                    "summed duplicate-clause boost must be finite"));
-      EXPECT_EQ(0, SkipStats::cacheFirstMembershipWeightSkips);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
     }
   }
 
@@ -1772,7 +1821,7 @@ TEST_F(SearchEngineTest, wholeMembershipCachesPureCountQueryFamilies) {
 }
 
 TEST_F(SearchEngineTest,
-       wholeCountCachesBelowMinimumSegmentsAndOmitsWeightAndContext) {
+       wholeCountFactsIncludeSmallSegmentsAndOmitWeightAndContext) {
   LuxirConfig nodeConfig;
   nodeConfig.queryCacheBytes = 0;
   LuxirNode enabledNode(nodeConfig);
@@ -1848,9 +1897,9 @@ TEST_F(SearchEngineTest,
   EXPECT_EQ(0, cold.contextsOmitted);
   EXPECT_EQ(0, build.contextsOmitted);
   EXPECT_EQ(1, hit.contextsOmitted);
-  EXPECT_EQ(2, build.builds);
-  EXPECT_EQ(2, hit.hits);
-  EXPECT_EQ(2u, cache->counters().builds);
+  EXPECT_EQ(0, build.builds);
+  EXPECT_EQ(2, hit.cardinalityCounts);
+  EXPECT_EQ(0u, cache->counters().builds);
 }
 
 TEST_F(SearchEngineTest,
@@ -2168,7 +2217,7 @@ TEST_F(SearchEngineTest, wholeCountGatesSegmentsAndComposesDeletesOnce) {
   EXPECT_EQ(1, hit.hits);
 
   WholeCountQueryBuilder empty = [](auto& mr) {
-    return qb::phraseWords(mr, "body_w", {"not", "present"});
+    return qb::phraseWords(mr, "body_w", {"alpha", "beta"});
   };
   WholeCountRun emptyBypass = runWholeCount(
       helper.getSearchEngine(), collection, empty);
@@ -2180,11 +2229,11 @@ TEST_F(SearchEngineTest, wholeCountGatesSegmentsAndComposesDeletesOnce) {
   EXPECT_EQ(0, emptyBuild.found);
   EXPECT_EQ(0, emptyHit.found);
   EXPECT_EQ(2, emptyBypass.bypasses);
-  EXPECT_EQ(2, emptyBuild.builds);
-  EXPECT_EQ(2, emptyHit.hits);
+  EXPECT_EQ(1, emptyBuild.builds);
+  EXPECT_EQ(1, emptyHit.hits);
 }
 
-TEST_F(SearchEngineTest, wholeCountIsInertWithCacheOffOrPrepare) {
+TEST_F(SearchEngineTest, wholeCountKeepsCacheOffInertAndCachesCanonicalPreparedSources) {
   constexpr std::string_view cacheOffCollection = "whole_count_cache_off";
   CollectionHelper cacheOff(cacheOffCollection);
   auto disabled = std::make_shared<FilterCache>(
@@ -2218,15 +2267,20 @@ TEST_F(SearchEngineTest, wholeCountIsInertWithCacheOffOrPrepare) {
       FilterCacheConfig{.minSegmentDocs = 0});
   prepared.getIndexWriter()->snapshots.readers.filterCache = preparedCache;
   ASSERT_TRUE(prepared.indexAll(docs, UpdateMessage::COMMIT).success);
-  for (int round = 0; round < 3; round++) {
-    WholeCountRun run = runWholeCount(
-        prepared.getSearchEngine(), preparedCollection, query,
-        false, true);
-    EXPECT_EQ(8, run.found);
-    EXPECT_EQ(0, run.hits + run.builds + run.bypasses + run.constants
-                     + run.fallbackSuppliers);
-  }
-  EXPECT_EQ(0u, preparedCache->entryCountForTest());
+  WholeCountRun bypass = runWholeCount(
+      prepared.getSearchEngine(), preparedCollection, query, false, true);
+  WholeCountRun build = runWholeCount(
+      prepared.getSearchEngine(), preparedCollection, query, false, true);
+  WholeCountRun hit = runWholeCount(
+      prepared.getSearchEngine(), preparedCollection, query, false, true);
+  EXPECT_EQ(8, bypass.found);
+  EXPECT_EQ(8, build.found);
+  EXPECT_EQ(8, hit.found);
+  EXPECT_EQ(1, bypass.bypasses);
+  EXPECT_EQ(1, bypass.fallbackSuppliers);
+  EXPECT_EQ(1, build.builds);
+  EXPECT_EQ(1, hit.hits);
+  EXPECT_EQ(1u, preparedCache->entryCountForTest());
 }
 
 TEST_F(SearchEngineTest, fuzzyWholeCountSeparatesCoreGenerations) {
@@ -2250,8 +2304,8 @@ TEST_F(SearchEngineTest, fuzzyWholeCountSeparatesCoreGenerations) {
       helper.getSearchEngine(), collection, fuzzy);
   EXPECT_EQ(2, oldBypass.found);
   EXPECT_EQ(1, oldBypass.bypasses);
-  EXPECT_EQ(1, oldBuild.builds);
-  EXPECT_EQ(1, oldHit.hits);
+  EXPECT_EQ(0, oldBuild.builds);
+  EXPECT_EQ(1, oldHit.cardinalityCounts);
 
   ASSERT_TRUE(helper.indexAll(
       {flatdoc("id", "f3", "body_w", "colors"),
@@ -2271,20 +2325,21 @@ TEST_F(SearchEngineTest, fuzzyWholeCountSeparatesCoreGenerations) {
   // segment has a single live expansion clause, so the rewritten
   // disjunction's count is a constant df there and never touches the cache.
   EXPECT_EQ(1, newBypass.bypasses);
-  EXPECT_EQ(1, newBuild.builds);
-  EXPECT_EQ(1, newHit.hits);
+  EXPECT_EQ(0, newBuild.builds);
+  EXPECT_EQ(0, newHit.hits);
+  EXPECT_EQ(2, newHit.cardinalityCounts);
   EXPECT_EQ(1, newBypass.constants);
   EXPECT_EQ(1, newBuild.constants);
-  EXPECT_EQ(1, newHit.constants);
+  EXPECT_EQ(0, newHit.constants);
 }
 
 TEST_F(SearchEngineTest, wholeCountBackoffBypassFallsBackOnce) {
   constexpr std::string_view collection = "whole_count_backoff";
   CollectionHelper helper(collection);
   FilterCacheConfig config{
-      .lowWatermarkBytes = 1,
       .minSegmentDocs = 0,
       .admissionThreshold = 1,
+      .maxMetadataBytes = 64 * 1024,
   };
   auto cache = std::make_shared<FilterCache>(config);
   helper.getIndexWriter()->snapshots.readers.filterCache = cache;
@@ -2301,23 +2356,11 @@ TEST_F(SearchEngineTest, wholeCountBackoffBypassFallsBackOnce) {
   TermQuery beta("body_w", "beta");
   std::array<Query*, 2> required{&alpha, &beta};
   BooleanQuery query(required, {}, {}, {});
-  MemPool pool;
-  auto schema = helper.collection().getSchema();
-  Query::Context context(
-      pool, *reader, {}, nullptr,
-      FilterKeyContext{.schemaGen = schema->gen_, .timeZone = {}});
-  auto* weight = query.createWeight(context, 0);
-  auto* use = context.getFilterUse(
-      query, FilterCache::AdmissionLane::WHOLE);
-  QueryPrep::WholeMembershipPlan plan(
-      *weight, use, context.filterUses);
-  auto built = resolveWholeMembershipForTests(plan, *reader, reader->segments()[0], nullptr);
-  ASSERT_TRUE(built.available);
-  EXPECT_EQ(8, built.count);
-  cache->sweep();
-  ASSERT_EQ(1u, cache->counters().capacityDeadBuilds);
+  publishWholeMembershipForTests(*reader, query);
+  evictFilterValues(*cache);
+  ASSERT_EQ(1u, cache->counters().unrepaidEvictions);
 
-  uint64_t thrashSkips = cache->counters().thrashBuildSkips;
+  uint64_t thrashSkips = cache->counters().populationDeferred;
   WholeCountRun fallback = runWholeCount(
       helper.getSearchEngine(), collection, [](auto& mr) {
         return qb::boolean(
@@ -2325,10 +2368,11 @@ TEST_F(SearchEngineTest, wholeCountBackoffBypassFallsBackOnce) {
                  qb::match(mr, "body_w", "beta")});
       });
   EXPECT_EQ(8, fallback.found);
-  EXPECT_EQ(1, fallback.bypasses);
-  EXPECT_EQ(1, fallback.fallbackSuppliers);
+  EXPECT_EQ(0, fallback.bypasses);
+  EXPECT_EQ(0, fallback.fallbackSuppliers);
+  EXPECT_EQ(1, fallback.cardinalityCounts);
   EXPECT_EQ(0, fallback.builds + fallback.hits);
-  EXPECT_EQ(thrashSkips + 1, cache->counters().thrashBuildSkips);
+  EXPECT_EQ(thrashSkips, cache->counters().populationDeferred);
 }
 
 TEST_F(SearchEngineTest, wholeTopKCountFamiliesMatchCacheOffAtAllDepths) {
@@ -2441,6 +2485,7 @@ TEST_F(SearchEngineTest, wholeTopKCountFamiliesMatchCacheOffAtAllDepths) {
     expectSameWholeTopK(offA, build);
     expectSameWholeTopK(offA, hit);
     EXPECT_EQ(1, bypass.bypasses);
+    EXPECT_EQ(0, bypass.localCounts + offA.localCounts);
     EXPECT_EQ(1, bypass.fallbackSuppliers);
     EXPECT_EQ(1, bypass.contextsCreated);
     EXPECT_EQ(0, bypass.contextsOmitted);
@@ -2643,20 +2688,130 @@ TEST_F(SearchEngineTest, wholeTopKCountHandlesEmptyAndNonemptySegments) {
   expectSameWholeTopK(bypass, build);
   expectSameWholeTopK(build, hit);
   EXPECT_EQ(2, bypass.bypasses);
-  EXPECT_EQ(2, build.builds);
-  EXPECT_EQ(2, hit.hits);
+  EXPECT_EQ(0, build.builds);
+  EXPECT_EQ(1, build.localCounts);
+  EXPECT_EQ(0, hit.hits);
+  EXPECT_EQ(2, hit.cardinalityCounts);
   EXPECT_EQ(1, bypass.constants);
-  EXPECT_EQ(0, build.constants);
+  EXPECT_EQ(1, build.constants);
   EXPECT_EQ(0, hit.constants);
+}
+
+TEST_F(SearchEngineTest, priorCardinalityKeepsCountsAndScoreBitsAtEveryRankingDepth) {
+  constexpr std::string_view collection = "whole_cardinality";
+  CollectionHelper helper(collection);
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
+      .minSegmentDocs = 0, .maxMetadataBytes = 64 * 1024});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 256; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        doc % 3 ? "carda" : doc % 2 ? "carda cardb" : "carda cardb cardb"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (bool constant : {false, true}) for (int64_t depth : {0, 10, 1000}) {
+    SCOPED_TRACE(::testing::Message() << constant << '/' << depth);
+    auto count = [&]() {
+      return runWholeCount(helper.getSearchEngine(), collection, [&](auto& mr) {
+        return wholeTopKQuery(mr, WholeTopKFamily::INTERSECTION, "card", constant);
+      });
+    };
+    auto ranked = [&]() {
+      return runWholeTopK(helper.getSearchEngine(), collection, WholeTopKFamily::INTERSECTION, "card", depth, constant);
+    };
+    cache->resize(0);
+    auto offCount = count();
+    auto offRanked = depth ? ranked() : WholeTopKRun{};
+    cache->resize(1024 * 1024); cache->resetAdmission();
+    auto wire = localReq(helper.getSearchEngine());
+    seedWholeMembership(helper, wholeTopKQuery(wire->mr,
+        WholeTopKFamily::INTERSECTION, "card", constant));
+    evictFilterValues(*cache);
+    auto before = cache->counters();
+    if (depth) {
+      auto result = ranked();
+      expectSameWholeTopK(offRanked, result);
+      expectBitIdenticalScoreMap(offRanked.scores, result.scores);
+      EXPECT_EQ(1, result.cardinalityCounts);
+      EXPECT_EQ(constant ? 1 : 0, result.bypasses);
+      EXPECT_EQ(0, result.localCounts + result.fallbackSuppliers + result.hits + result.builds);
+    } else {
+      auto result = count();
+      EXPECT_EQ(offCount.found, result.found);
+      EXPECT_EQ(1, result.cardinalityCounts);
+      EXPECT_EQ(0, result.bypasses);
+      EXPECT_EQ(0, result.fallbackSuppliers + result.hits + result.builds);
+    }
+    auto after = cache->counters();
+    EXPECT_EQ(before.builds, after.builds);
+    EXPECT_EQ(before.hits, after.hits);
+    EXPECT_EQ(before.assumedCredits, after.assumedCredits);
+    EXPECT_EQ(before.assumedCharges + (constant && depth > 0 ? 1 : 0), after.assumedCharges);
+    EXPECT_EQ(before.outstandingDebtNanos, after.outstandingDebtNanos);
+    EXPECT_EQ(0u, after.residentBytes);
+  }
+}
+
+TEST_F(SearchEngineTest, localWholeMembershipCombinesHitsBypassAndAnEmptySegment) {
+  CollectionHelper helper("local_whole_segments");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
+      .minSegmentDocs = 0, .admissionThreshold = 1, .maxMetadataBytes = 64 * 1024});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  for (int segment = 0; segment < 4; segment++) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 128; doc++) {
+      docs.push_back(flatdoc("id", std::to_string(segment) + "_" + std::to_string(doc),
+          "body_w", segment == 3 ? "other" : doc % 2 ? "mixsega" : "mixsega mixsegb"));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteById("2_0", UpdateMessage::COMMIT).success);
+  SearchOverridesGuard local(QueryPrep::disableWholeMembershipBypassReuseForTests);
+  QueryPrep::disableWholeMembershipBypassReuseForTests = true;
+  cache->resize(0);
+  auto off = runWholeTopK(helper.getSearchEngine(), "local_whole_segments",
+      WholeTopKFamily::INTERSECTION, "mixseg", 10);
+  cache->resize(1024 * 1024); cache->resetAdmission();
+  QueryPrep::disableWholeMembershipBypassReuseForTests = false;
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(4u, reader->segments().size());
+  TermQuery a("body_w", "mixsega"), b("body_w", "mixsegb");
+  std::array<Query*, 2> required{&a, &b};
+  BooleanQuery query(required, {}, {}, {});
+  auto seed = [&](std::initializer_list<size_t> ords) {
+    MemPool pool;
+    Query::Context context(pool, *reader, {}, nullptr,
+        FilterKeyContext{.schemaGen = reader->schema()->gen_, .timeZone = {}});
+    auto* weight = query.createWeight(context, 0);
+    auto* use = context.getFilterUse(query, FilterCache::AdmissionLane::WHOLE);
+    for (size_t ord : ords) {
+      auto claim = use->probe(ord);
+      ASSERT_EQ(FilterCache::Probe::Kind::BUILD, claim.kind());
+      use->publishRaw(ord, claim,
+          QueryPrep::materializeRawFilter(*weight, nullptr, reader->segments()[ord]), 1'000'000);
+    }
+  };
+  seed({1, 2});
+  evictFilterValues(*cache);
+  seed({0, 3});
+  auto mixed = runWholeTopK(helper.getSearchEngine(), "local_whole_segments",
+      WholeTopKFamily::INTERSECTION, "mixseg", 10);
+  expectSameWholeTopK(off, mixed);
+  EXPECT_EQ(191, mixed.found);
+  EXPECT_EQ(0, mixed.hits);
+  EXPECT_EQ(4, mixed.bypasses);
+  EXPECT_EQ(3, mixed.cardinalityCounts);
+  EXPECT_EQ(1, mixed.localCounts);
+  EXPECT_EQ(0, mixed.builds + mixed.fallbackSuppliers);
 }
 
 TEST_F(SearchEngineTest, wholeTopKCountBackoffBypassKeepsLandedFallback) {
   constexpr std::string_view collection = "whole_topk_count_backoff";
   CollectionHelper helper(collection);
   auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
-      .lowWatermarkBytes = 1,
       .minSegmentDocs = 0,
       .admissionThreshold = 1,
+      .maxMetadataBytes = 64 * 1024,
   });
   helper.getIndexWriter()->snapshots.readers.filterCache = cache;
   std::vector<Doc> docs;
@@ -2672,29 +2827,87 @@ TEST_F(SearchEngineTest, wholeTopKCountBackoffBypassKeepsLandedFallback) {
   TermQuery b("body_w", "s3backb");
   std::array<Query*, 2> required{&a, &b};
   BooleanQuery query(required, {}, {}, {});
-  MemPool pool;
-  auto schema = helper.collection().getSchema();
-  Query::Context context(
-      pool, *reader, {}, nullptr,
-      FilterKeyContext{.schemaGen = schema->gen_, .timeZone = {}});
-  auto* weight = query.createWeight(context, 0);
-  auto* use = context.getFilterUse(
-      query, FilterCache::AdmissionLane::WHOLE);
-  QueryPrep::WholeMembershipPlan plan(
-      *weight, use, context.filterUses);
-  ASSERT_TRUE(resolveWholeMembershipForTests(plan, *reader, reader->segments()[0], nullptr).available);
-  cache->sweep();
-  ASSERT_EQ(1u, cache->counters().capacityDeadBuilds);
+  publishWholeMembershipForTests(*reader, query);
+  evictFilterValues(*cache);
+  ASSERT_EQ(1u, cache->counters().unrepaidEvictions);
 
-  uint64_t thrashSkips = cache->counters().thrashBuildSkips;
+  uint64_t thrashSkips = cache->counters().populationDeferred;
   WholeTopKRun fallback = runWholeTopK(
       helper.getSearchEngine(), collection, WholeTopKFamily::INTERSECTION,
       "s3back", 10);
   EXPECT_EQ(16, fallback.found);
-  EXPECT_EQ(1, fallback.bypasses);
-  EXPECT_EQ(1, fallback.fallbackSuppliers);
+  EXPECT_EQ(0, fallback.bypasses);
+  EXPECT_EQ(0, fallback.localCounts);
+  EXPECT_EQ(1, fallback.cardinalityCounts);
+  EXPECT_EQ(0, fallback.fallbackSuppliers);
   EXPECT_EQ(0, fallback.builds + fallback.hits);
-  EXPECT_EQ(thrashSkips + 1, cache->counters().thrashBuildSkips);
+  EXPECT_EQ(thrashSkips, cache->counters().populationDeferred);
+}
+
+TEST_F(SearchEngineTest, wholeFieldSortFundsItsOwnMembershipFromSegmentTime) {
+  for (bool deleted : {false, true}) for (std::string_view sort : {"sort_i", "sort_s"}) for (bool verify : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << deleted << '/' << sort);
+    std::string collection = deleted ? "observed_sort_deleted" : "observed_sort";
+    collection += sort;
+    collection += verify ? "_phrase" : "_terms";
+    CollectionHelper helper(collection);
+    auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
+        .minSegmentDocs = 0, .admissionThreshold = 2});
+    helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+    std::vector<Doc> docs;
+    for (int i = 0; i < 256; i++) {
+      docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+          i % 2 ? "other" : "observea observeb", "sort_s", std::to_string(255 - i), "sort_i", (int64_t)(255 - i)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    if (deleted) {
+      ASSERT_TRUE(helper.deleteByIds({"0"}, UpdateMessage::COMMIT).success);
+    }
+    auto run = [&] {
+      return runWholeFieldSort(helper.getSearchEngine(), collection,
+          "observe", sort, qb::ASC, 7, true, false, false, false, verify);
+    };
+    WholeFieldSortRun off;
+    {
+      WholeMembershipPlanGuard disable(true);
+      off = run();
+    }
+    auto first = run();
+    expectSameWholeFieldSort(off, first);
+    EXPECT_EQ(1, first.bypasses);
+    EXPECT_EQ(0u, cache->entryCountForTest());
+    auto beforeAbsent = cache->counters();
+    auto absent = run();
+    expectSameWholeFieldSort(off, absent);
+    EXPECT_EQ(1, absent.bypasses);
+    EXPECT_EQ(0, absent.builds);
+    EXPECT_EQ(beforeAbsent.observedCharges + 1, cache->counters().observedCharges);
+    EXPECT_EQ(beforeAbsent.assumedCharges, cache->counters().assumedCharges);
+    auto ghosts = cache->dump(100, nullptr, true);
+    ASSERT_EQ(1u, ghosts.size());
+    ASSERT_EQ(1u, ghosts[0].values.size());
+    EXPECT_EQ(1u, ghosts[0].values[0].absentCount);
+    EXPECT_EQ("absent", ghosts[0].values[0].productionSource);
+    auto build = run();
+    expectSameWholeFieldSort(off, build);
+    EXPECT_EQ(1, build.builds);
+    auto before = cache->counters();
+    auto hit = run();
+    expectSameWholeFieldSort(off, hit);
+    EXPECT_EQ(1, hit.hits);
+    EXPECT_EQ(1, hit.weightSkips);
+    EXPECT_EQ(1, hit.contextsOmitted);
+    EXPECT_EQ(0, hit.contextsCreated);
+    auto after = cache->counters();
+    EXPECT_EQ(before.assumedCredits, after.assumedCredits);
+    EXPECT_LE(before.observedCredits, after.observedCredits);
+    EXPECT_GE(before.observedCredits + 1, after.observedCredits);
+    auto entries = cache->dump(100, nullptr, true);
+    ASSERT_EQ(1u, entries.size());
+    EXPECT_EQ(1u, entries[0].values[0].absentCount);
+    EXPECT_EQ(1u, entries[0].values[0].servedCount);
+    EXPECT_EQ(128, entries[0].values[0].rawCardinality);
+  }
 }
 
 TEST_F(SearchEngineTest,
@@ -2742,8 +2955,7 @@ TEST_F(SearchEngineTest,
         testCase.key, testCase.sort, testCase.direction,
         7, true, false, true);
     expectSameWholeFieldSort(offA, offB);
-    EXPECT_EQ(0, offA.hits + offA.builds + offA.bypasses
-                     + offA.routingBypasses + offA.constants
+    EXPECT_EQ(0, offA.hits + offA.builds + offA.bypasses + offA.constants
                      + offA.fallbackSuppliers);
     EXPECT_EQ(0, offA.weightSkips + offA.contextsOmitted);
     EXPECT_EQ(1, offA.contextsCreated);
@@ -2752,6 +2964,12 @@ TEST_F(SearchEngineTest,
         enabled.getSearchEngine(), enabledCollection,
         testCase.key, testCase.sort, testCase.direction,
         7, true, false, true);
+    auto absent = runWholeFieldSort(
+        enabled.getSearchEngine(), enabledCollection,
+        testCase.key, testCase.sort, testCase.direction,
+        7, true, false, true);
+    expectSameWholeFieldSort(offA, absent);
+    EXPECT_EQ(2, absent.bypasses);
     WholeFieldSortRun build = runWholeFieldSort(
         enabled.getSearchEngine(), enabledCollection,
         testCase.key, testCase.sort, testCase.direction,
@@ -2769,35 +2987,19 @@ TEST_F(SearchEngineTest,
                      + build.weightSkips + build.contextsOmitted);
     ASSERT_TRUE(hit.found.has_value());
     EXPECT_EQ(testCase.found, *hit.found);
-    if (testCase.bestFirst) {
-      EXPECT_EQ(2, bypass.bypasses);
-      EXPECT_EQ(2, bypass.fallbackSuppliers);
-      EXPECT_EQ(2, build.builds);
-      EXPECT_EQ(2, hit.hits);
-      EXPECT_EQ(1, hit.weightSkips);
-      EXPECT_EQ(0, hit.contextsCreated);
-      EXPECT_EQ(1, hit.contextsOmitted);
-      EXPECT_EQ(0, bypass.routingBypasses + build.routingBypasses
-                       + hit.routingBypasses);
-      EXPECT_EQ(2, build.cachedBestFirst);
-      EXPECT_EQ(2, hit.cachedBestFirst);
-      EXPECT_EQ(0, build.ladderFallbacks + hit.ladderFallbacks);
-    } else {
-      // Definite docs-only shapes without a viable best-first plan never
-      // probe the cache; every request keeps the ordinary supplier route.
-      EXPECT_EQ(2, bypass.routingBypasses);
-      EXPECT_EQ(2, build.routingBypasses);
-      EXPECT_EQ(2, hit.routingBypasses);
-      EXPECT_EQ(0, bypass.bypasses + build.builds + hit.hits);
-      EXPECT_EQ(0, bypass.fallbackSuppliers + build.fallbackSuppliers
-                       + hit.fallbackSuppliers);
-      EXPECT_EQ(0, build.cachedBestFirst + hit.cachedBestFirst);
-      EXPECT_EQ(0, build.ladderFallbacks + hit.ladderFallbacks);
-      EXPECT_EQ(0, hit.weightSkips + hit.contextsOmitted);
-      EXPECT_EQ(1, hit.contextsCreated);
-    }
+    EXPECT_EQ(2, bypass.bypasses);
+    EXPECT_EQ(2, bypass.fallbackSuppliers);
+    EXPECT_EQ(2, build.builds);
+    EXPECT_EQ(2, hit.hits);
+    EXPECT_EQ(1, hit.weightSkips);
+    EXPECT_EQ(0, hit.contextsCreated);
+    EXPECT_EQ(1, hit.contextsOmitted);
+    EXPECT_EQ(testCase.bestFirst ? 2 : 0, build.cachedBestFirst);
+    EXPECT_EQ(testCase.bestFirst ? 2 : 0, hit.cachedBestFirst);
+    EXPECT_EQ(testCase.bestFirst ? 0 : 2, hit.ladderFallbacks);
   }
 }
+
 
 TEST_F(SearchEngineTest, wholeFieldSortDroppedOptionalSingletonServesResident) {
   constexpr std::string_view enabledCollection = "whole_field_sort_mandopt";
@@ -2812,10 +3014,7 @@ TEST_F(SearchEngineTest, wholeFieldSortDroppedOptionalSingletonServesResident) {
   indexWholeFieldSortDocs(enabled);
   indexWholeFieldSortDocs(disabled);
 
-  // '+a b' and filter(a)-with-optional-b drop the optional clause for
-  // unscored requests, so membership is the lone required clause and the
-  // flat-conjunction veto must not fire: the resident route serves them like
-  // any single-clause shape.
+  // Unscored optional decoration does not change required membership.
   struct Serving {
     WholeFieldSortQueryShape shape;
     std::string_view key;
@@ -2830,173 +3029,31 @@ TEST_F(SearchEngineTest, wholeFieldSortDroppedOptionalSingletonServesResident) {
         disabled.getSearchEngine(), disabledCollection,
         testCase.key, "sort_i", qb::ASC, 7, true, false, true,
         false, false, false, testCase.shape);
-    EXPECT_EQ(0, off.hits + off.builds + off.bypasses + off.routingBypasses);
+    EXPECT_EQ(0, off.hits + off.builds + off.bypasses);
 
-    if (testCase.shape == WholeFieldSortQueryShape::FILTER_SINGLETON) {
-      // The landed router takes one direct round on the first sighting of a
-      // filter-singleton key before its cache ladder starts; the resident
-      // classification is already NOT_FLAT on that round.
-      WholeFieldSortRun first = runWholeFieldSort(
-          enabled.getSearchEngine(), enabledCollection,
-          testCase.key, "sort_i", qb::ASC, 7, true, false, true,
-          false, false, false, testCase.shape);
-      expectSameWholeFieldSort(off, first);
-      EXPECT_EQ(2, first.routingBypasses);
-    }
-
-    WholeFieldSortRun bypass = runWholeFieldSort(
+    auto wire = localReq(enabled.getSearchEngine());
+    auto a = qb::match(wire->mr, "body_w", std::string(testCase.key) + "a");
+    auto b = qb::match(wire->mr, "body_w", std::string(testCase.key) + "b");
+    auto query = testCase.shape == WholeFieldSortQueryShape::FILTER_SINGLETON
+        ? qb::boolean(wire->mr, {}, {b}, {}, {a}) : qb::boolean(wire->mr, {a}, {b});
+    seedWholeMembership(enabled, query);
+    auto hit = runWholeFieldSort(
         enabled.getSearchEngine(), enabledCollection,
         testCase.key, "sort_i", qb::ASC, 7, true, false, true,
         false, false, false, testCase.shape);
-    WholeFieldSortRun build = runWholeFieldSort(
-        enabled.getSearchEngine(), enabledCollection,
-        testCase.key, "sort_i", qb::ASC, 7, true, false, true,
-        false, false, false, testCase.shape);
-    WholeFieldSortRun hit = runWholeFieldSort(
-        enabled.getSearchEngine(), enabledCollection,
-        testCase.key, "sort_i", qb::ASC, 7, true, false, true,
-        false, false, false, testCase.shape);
-    expectSameWholeFieldSort(off, bypass);
-    expectSameWholeFieldSort(off, build);
     expectSameWholeFieldSort(off, hit);
     ASSERT_TRUE(hit.found.has_value());
     EXPECT_EQ(254, *hit.found);
-    EXPECT_EQ(2, bypass.bypasses);
-    EXPECT_EQ(2, build.builds);
     EXPECT_EQ(2, hit.hits);
-    EXPECT_EQ(2, build.cachedBestFirst);
     EXPECT_EQ(2, hit.cachedBestFirst);
-    EXPECT_EQ(0, bypass.routingBypasses + build.routingBypasses
-                     + hit.routingBypasses);
-    EXPECT_EQ(0, bypass.weightSkips + bypass.contextsOmitted
-                     + build.weightSkips + build.contextsOmitted);
-    EXPECT_EQ(1, bypass.contextsCreated);
-    EXPECT_EQ(1, build.contextsCreated);
     EXPECT_EQ(1, hit.weightSkips);
     EXPECT_EQ(0, hit.contextsCreated);
     EXPECT_EQ(1, hit.contextsOmitted);
   }
-
-  // A genuine literal conjunction keeps the veto, with or without a
-  // droppable optional beside it: the residue is still a conjunction.
-  for (auto shape : {WholeFieldSortQueryShape::STANDARD,
-                     WholeFieldSortQueryShape::CONJ_OPT}) {
-    SCOPED_TRACE((int)shape);
-    WholeFieldSortRun off = runWholeFieldSort(
-        disabled.getSearchEngine(), disabledCollection,
-        "s4gate", "sort_i", qb::ASC, 7, true, false, false,
-        false, false, false, shape);
-    for (int round = 0; round < 3; round++) {
-      WholeFieldSortRun routed = runWholeFieldSort(
-          enabled.getSearchEngine(), enabledCollection,
-          "s4gate", "sort_i", qb::ASC, 7, true, false, false,
-          false, false, false, shape);
-      expectSameWholeFieldSort(off, routed);
-      EXPECT_EQ(2, routed.routingBypasses);
-      EXPECT_EQ(0, routed.hits + routed.builds + routed.bypasses
-                       + routed.fallbackSuppliers + routed.cachedBestFirst);
-      EXPECT_EQ(0, routed.weightSkips + routed.contextsOmitted);
-      EXPECT_EQ(1, routed.contextsCreated);
-    }
-  }
 }
 
-TEST_F(SearchEngineTest, wholeFieldSortRoutesBeforeCacheTrafficByShape) {
-  constexpr std::string_view enabledCollection = "whole_field_sort_gate";
-  constexpr std::string_view disabledCollection =
-      "whole_field_sort_gate_off";
-  CollectionHelper enabled(enabledCollection);
-  CollectionHelper disabled(disabledCollection);
-  auto cache = std::make_shared<FilterCache>(
-      FilterCacheConfig{.minSegmentDocs = 0});
-  enabled.getIndexWriter()->snapshots.readers.filterCache = cache;
-  disabled.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(
-      FilterCacheConfig{.maxBytes = 0, .minSegmentDocs = 0});
-  indexWholeFieldSortDocs(enabled);
-  indexWholeFieldSortDocs(disabled);
 
-  auto offDocsOnly = runWholeFieldSort(
-      disabled.getSearchEngine(), disabledCollection,
-      "s4gate", "sort_s", qb::DESC);
-  auto countersBefore = cache->counters();
-  for (int round = 0; round < 3; round++) {
-    auto routed = runWholeFieldSort(
-        enabled.getSearchEngine(), enabledCollection,
-        "s4gate", "sort_s", qb::DESC);
-    expectSameWholeFieldSort(offDocsOnly, routed);
-    EXPECT_EQ(2, routed.routingBypasses);
-    EXPECT_EQ(0, routed.hits + routed.builds + routed.bypasses
-                     + routed.fallbackSuppliers + routed.cachedBestFirst
-                     + routed.ladderFallbacks);
-    EXPECT_EQ(0, routed.weightSkips + routed.contextsOmitted);
-    EXPECT_EQ(1, routed.contextsCreated);
-  }
-  auto countersAfter = cache->counters();
-  EXPECT_EQ(countersBefore.hits, countersAfter.hits);
-  EXPECT_EQ(countersBefore.misses, countersAfter.misses);
-  EXPECT_EQ(countersBefore.admissions, countersAfter.admissions);
-  EXPECT_EQ(countersBefore.buildAttempts, countersAfter.buildAttempts);
-
-  auto offTwoPhase = runWholeFieldSort(
-      disabled.getSearchEngine(), disabledCollection,
-      "s4phrase", "sort_s", qb::DESC, 7, true,
-      false, false, false, true);
-  auto bypass = runWholeFieldSort(
-      enabled.getSearchEngine(), enabledCollection,
-      "s4phrase", "sort_s", qb::DESC, 7, true,
-      false, false, false, true);
-  auto build = runWholeFieldSort(
-      enabled.getSearchEngine(), enabledCollection,
-      "s4phrase", "sort_s", qb::DESC, 7, true,
-      false, false, false, true);
-  auto hit = runWholeFieldSort(
-      enabled.getSearchEngine(), enabledCollection,
-      "s4phrase", "sort_s", qb::DESC, 7, true,
-      false, false, false, true);
-  expectSameWholeFieldSort(offTwoPhase, bypass);
-  expectSameWholeFieldSort(offTwoPhase, build);
-  expectSameWholeFieldSort(offTwoPhase, hit);
-  EXPECT_EQ(2, bypass.bypasses);
-  EXPECT_EQ(2, build.builds);
-  EXPECT_EQ(2, hit.hits);
-  EXPECT_EQ(0, bypass.weightSkips + bypass.contextsOmitted
-                   + build.weightSkips + build.contextsOmitted);
-  EXPECT_EQ(1, bypass.contextsCreated);
-  EXPECT_EQ(1, build.contextsCreated);
-  EXPECT_EQ(1, hit.weightSkips);
-  EXPECT_EQ(0, hit.contextsCreated);
-  EXPECT_EQ(1, hit.contextsOmitted);
-  EXPECT_EQ(0, bypass.routingBypasses + build.routingBypasses
-                   + hit.routingBypasses);
-  EXPECT_EQ(2, build.ladderFallbacks);
-  EXPECT_EQ(2, hit.ladderFallbacks);
-  EXPECT_EQ(offTwoPhase.phraseVerifies, build.phraseVerifies);
-  EXPECT_EQ(0, hit.phraseVerifies);
-
-  auto offPartial = runWholeFieldSort(
-      disabled.getSearchEngine(), disabledCollection,
-      "s4phrase", "sort_s", qb::DESC, 7, true,
-      false, false, false, false, true);
-  for (int round = 0; round < 3; round++) {
-    auto routed = runWholeFieldSort(
-        enabled.getSearchEngine(), enabledCollection,
-        "s4phrase", "sort_s", qb::DESC, 7, true,
-        false, false, false, false, true);
-    expectSameWholeFieldSort(offPartial, routed);
-    EXPECT_EQ(2, routed.routingBypasses);
-    EXPECT_EQ(0, routed.hits + routed.builds + routed.bypasses
-                     + routed.cachedBestFirst + routed.ladderFallbacks);
-  }
-}
-
-// Serving and building are separate FIELD_SORT decisions. A flat literal
-// conjunction never builds for a field sort (numeric sort: the flat veto;
-// string sort: docs-only without verification work), yet once a count over
-// the same query has made its whole membership resident, both sorts serve it
-// without constructing the main Weight: the numeric sort through the
-// exact-domain driver, the string sort through the ladder over it. Without
-// the resident value they keep the query route and leave the cache untouched.
-TEST_F(SearchEngineTest, wholeFieldSortServesResidentMembershipItNeverBuilds) {
+TEST_F(SearchEngineTest, wholeFieldSortServesSeededMembershipAndObservesAfterClear) {
   constexpr std::string_view enabledCollection = "whole_field_sort_resident";
   constexpr std::string_view disabledCollection =
       "whole_field_sort_resident_off";
@@ -3024,9 +3081,8 @@ TEST_F(SearchEngineTest, wholeFieldSortServesResidentMembershipItNeverBuilds) {
     return qb::boolean(mr, {qb::match(mr, "body_w", "s4residenta"),
                             qb::match(mr, "body_w", "s4residentb")});
   };
-  runWholeCount(enabled.getSearchEngine(), enabledCollection, conjunction);
-  ASSERT_EQ(2, runWholeCount(enabled.getSearchEngine(), enabledCollection,
-                             conjunction).builds);
+  auto wire = localReq(enabled.getSearchEngine());
+  seedWholeMembership(enabled, conjunction(wire->mr));
 
   for (size_t sort = 0; sort < sorts.size(); sort++) {
     SCOPED_TRACE(sorts[sort].first);
@@ -3040,8 +3096,7 @@ TEST_F(SearchEngineTest, wholeFieldSortServesResidentMembershipItNeverBuilds) {
     EXPECT_EQ(2, resident.hits);
     EXPECT_EQ(sort == 0 ? 2 : 0, resident.cachedBestFirst);
     EXPECT_EQ(sort == 0 ? 0 : 2, resident.ladderFallbacks);
-    EXPECT_EQ(0, resident.builds + resident.bypasses
-                     + resident.routingBypasses);
+    EXPECT_EQ(0, resident.builds + resident.bypasses);
     EXPECT_EQ(1, resident.weightSkips);
     EXPECT_EQ(0, resident.contextsCreated);
     EXPECT_EQ(1, resident.contextsOmitted);
@@ -3052,28 +3107,17 @@ TEST_F(SearchEngineTest, wholeFieldSortServesResidentMembershipItNeverBuilds) {
 
   cache->clear();
   auto before = cache->counters();
-  for (int round = 0; round < 3; round++) {
-    for (size_t sort = 0; sort < sorts.size(); sort++) {
-      SCOPED_TRACE(sorts[sort].first);
-      WholeFieldSortRun off = sortRun(disabled, disabledCollection, sort);
-      WholeFieldSortRun routed = sortRun(enabled, enabledCollection, sort);
-      expectSameWholeFieldSort(off, routed);
-      EXPECT_EQ(2, routed.routingBypasses);
-      EXPECT_EQ(0, routed.hits + routed.builds + routed.bypasses
-                       + routed.fallbackSuppliers);
-      EXPECT_EQ(0, routed.weightSkips + routed.contextsOmitted);
-      EXPECT_EQ(1, routed.contextsCreated);
-    }
-  }
-  auto after = cache->counters();
-  EXPECT_EQ(0u, cache->entryCountForTest());
-  EXPECT_EQ(before.hits, after.hits);
-  EXPECT_EQ(before.admissions, after.admissions);
-  EXPECT_EQ(before.buildAttempts, after.buildAttempts);
+  auto ordinary = sortRun(enabled, enabledCollection, 0);
+  expectSameWholeFieldSort(sortRun(disabled, disabledCollection, 0), ordinary);
+  EXPECT_EQ(2, ordinary.bypasses);
+  EXPECT_EQ(0, ordinary.hits + ordinary.builds + ordinary.weightSkips);
+  EXPECT_EQ(before.observedCharges + 2, cache->counters().observedCharges);
+  EXPECT_EQ(before.buildAttempts, cache->counters().buildAttempts);
 }
 
+
 TEST_F(SearchEngineTest,
-       wholeFieldSortMultiTermConjunctionKeepsWeightRouter) {
+       wholeFieldSortMultiTermConjunctionEarnsMembership) {
   constexpr std::string_view enabledCollection =
       "whole_field_sort_multiterm";
   constexpr std::string_view disabledCollection =
@@ -3097,14 +3141,17 @@ TEST_F(SearchEngineTest,
       disabled.getSearchEngine(), disabledCollection);
   WholeFieldSortRun bypass = run(
       enabled.getSearchEngine(), enabledCollection);
+  // Its prefix part can be resident first, which makes the whole cheaper to
+  // build, so the request that builds is not a fixed one.
   WholeFieldSortRun build = run(
       enabled.getSearchEngine(), enabledCollection);
+  for (int32_t i = 0; i < 4 && build.builds == 0; i++) {
+    expectSameWholeFieldSort(off, build);
+    build = run(enabled.getSearchEngine(), enabledCollection);
+  }
   WholeFieldSortRun hit = run(
       enabled.getSearchEngine(), enabledCollection);
 
-  // The multiterm child is classified only after segment expansion, so the
-  // Weight-bearing router plans the bypass and build rounds. The resident
-  // value then serves before any Weight exists.
   expectSameWholeFieldSort(off, bypass);
   expectSameWholeFieldSort(off, build);
   expectSameWholeFieldSort(off, hit);
@@ -3164,7 +3211,8 @@ TEST_F(SearchEngineTest, wholeFieldSortPartialResidencyKeepsOrdinaryPath) {
       "s4part", "sort_i", qb::ASC, 7, true, false, true);
   expectSameWholeFieldSort(off, partial);
   EXPECT_EQ(1, partial.hits);
-  EXPECT_EQ(1, partial.builds);
+  EXPECT_EQ(1, partial.bypasses);
+  EXPECT_EQ(0, partial.builds);
   EXPECT_EQ(0, partial.weightSkips + partial.contextsOmitted);
   EXPECT_EQ(1, partial.contextsCreated);
 }
@@ -3189,6 +3237,9 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
   auto economicBypass = runWholeFieldSort(
       enabled.getSearchEngine(), enabledCollection,
       "s4econ", "sort_i", qb::ASC, 127, true);
+  runWholeFieldSort(
+      enabled.getSearchEngine(), enabledCollection,
+      "s4econ", "sort_i", qb::ASC, 127, true);
   auto economicBuild = runWholeFieldSort(
       enabled.getSearchEngine(), enabledCollection,
       "s4econ", "sort_i", qb::ASC, 127, true);
@@ -3198,18 +3249,16 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
   expectSameWholeFieldSort(offEconomic, economicBypass);
   expectSameWholeFieldSort(offEconomic, economicBuild);
   expectSameWholeFieldSort(offEconomic, economicHit);
-  EXPECT_EQ(2, economicBypass.routingBypasses);
-  EXPECT_EQ(2, economicBuild.routingBypasses);
-  EXPECT_EQ(2, economicHit.routingBypasses);
-  EXPECT_EQ(0, economicBypass.bypasses + economicBuild.builds
-                   + economicHit.hits);
-  EXPECT_EQ(0, economicBuild.cachedBestFirst + economicHit.cachedBestFirst);
-  EXPECT_EQ(0, economicBuild.ladderFallbacks
-                   + economicHit.ladderFallbacks);
-  EXPECT_GT(economicBuild.bulk + economicHit.bulk, 0);
+  EXPECT_EQ(2, economicBypass.bypasses);
+  EXPECT_EQ(2, economicBuild.builds);
+  EXPECT_EQ(2, economicHit.hits);
 
   auto offExpression = runWholeFieldSort(
       disabled.getSearchEngine(), disabledCollection,
+      "s4expr", "add(sort_i,0)", qb::DESC, 9, true,
+      false, true);
+  runWholeFieldSort(
+      enabled.getSearchEngine(), enabledCollection,
       "s4expr", "add(sort_i,0)", qb::DESC, 9, true,
       false, true);
   runWholeFieldSort(
@@ -3226,17 +3275,18 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
       false, true);
   expectSameWholeFieldSort(offExpression, expressionBuild);
   expectSameWholeFieldSort(offExpression, expressionHit);
-  EXPECT_EQ(2, expressionBuild.routingBypasses);
-  EXPECT_EQ(2, expressionHit.routingBypasses);
-  EXPECT_EQ(0, expressionBuild.builds + expressionHit.hits);
-  EXPECT_EQ(0, expressionBuild.cachedBestFirst
-                   + expressionHit.cachedBestFirst);
-  EXPECT_EQ(0, expressionBuild.ladderFallbacks
-                   + expressionHit.ladderFallbacks);
+  EXPECT_EQ(2, expressionBuild.builds);
+  EXPECT_EQ(2, expressionHit.hits);
+  EXPECT_EQ(0, expressionHit.cachedBestFirst);
+  EXPECT_EQ(2, expressionHit.ladderFallbacks);
   EXPECT_EQ(offExpression.found, expressionHit.found);
 
   auto offNoCount = runWholeFieldSort(
       disabled.getSearchEngine(), disabledCollection,
+      "s4nocount", "sort_i", qb::ASC, 7, false,
+      false, true);
+  runWholeFieldSort(
+      enabled.getSearchEngine(), enabledCollection,
       "s4nocount", "sort_i", qb::ASC, 7, false,
       false, true);
   runWholeFieldSort(
@@ -3270,8 +3320,7 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
           enabled.getSearchEngine(), enabledCollection,
           key, sort, direction, 7, false, getScores, true);
       expectSameWholeFieldSort(off, actual);
-      EXPECT_EQ(0, actual.hits + actual.builds + actual.bypasses
-                       + actual.routingBypasses + actual.constants
+      EXPECT_EQ(0, actual.hits + actual.builds + actual.bypasses + actual.constants
                        + actual.fallbackSuppliers);
     }
   }
@@ -3286,8 +3335,7 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
         "s4subop", "sort_i", qb::ASC, 7, true,
         false, true, true);
     expectSameWholeFieldSort(offSubOp, actual);
-    EXPECT_EQ(0, actual.hits + actual.builds + actual.bypasses
-                     + actual.routingBypasses + actual.constants
+    EXPECT_EQ(0, actual.hits + actual.builds + actual.bypasses + actual.constants
                      + actual.fallbackSuppliers);
   }
 
@@ -3311,15 +3359,55 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
   // Every clause of the disjunction is dead, so the membership count is a
   // constant zero per segment. The constant preempts cache routing entirely
   // and the sort itself serves through the ladder.
-  EXPECT_EQ(0, emptyBypass.routingBypasses + emptyBuild.routingBypasses
-                   + emptyHit.routingBypasses);
   EXPECT_EQ(2, emptyBypass.constants);
   EXPECT_EQ(2, emptyBuild.constants);
   EXPECT_EQ(2, emptyHit.constants);
   EXPECT_EQ(0, emptyBypass.bypasses + emptyBuild.builds + emptyHit.hits);
   EXPECT_EQ(0, emptyBuild.cachedBestFirst + emptyHit.cachedBestFirst);
-  EXPECT_EQ(2, emptyBuild.ladderFallbacks);
-  EXPECT_EQ(2, emptyHit.ladderFallbacks);
+  // Cached storage serves the empty sort without the ladder.
+  EXPECT_EQ(cachedStorage() ? 0 : 2, emptyBuild.ladderFallbacks);
+  EXPECT_EQ(cachedStorage() ? 0 : 2, emptyHit.ladderFallbacks);
+}
+
+TEST_F(SearchEngineTest, uncacheableFieldSortKeepsItsOrdinarySource) {
+  CollectionHelper helper("uncacheable_field_sort");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 8; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w", "alpha", "sort_i", (int64_t)i));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](bool disabled) {
+    WholeMembershipPlanGuard guard(disabled);
+    auto makeRequest = [&] {
+      auto req = localReq(helper.getSearchEngine());
+      req->collection("uncacheable_field_sort");
+      auto& top = req->topDocs("q").exprQuery("rescore(body_w:alpha,sort_i,min_score=4)")
+          .countLimit().fields({"id"}).limit(3);
+      qb::sort(top, "sort_i", qb::ASC);
+      req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
+      req->schema = req->reader->schema();
+      return req;
+    };
+    auto inspection = makeRequest();
+    auto* root = ProtobufSearchParser(*inspection).parse();
+    ReadFrameBinding inspectionReads(ReadFrame::independent(&inspection->readScope));
+    inspection->materialize();
+    auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
+    ASSERT_NE(nullptr, op);
+    EXPECT_FALSE(op->weight->needsPrepare());
+    EXPECT_FALSE(op->wholeMembershipPlan.hasCacheUse());
+    auto req = makeRequest();
+    req->execute(false); EXPECT_OK(req);
+    EXPECT_EQ(4, req->getMatchCount("q"));
+    EXPECT_EQ((std::vector<std::string>{"4", "5", "6"}), resultIds(*req, "q"));
+  };
+  run(true);
+  run(false);
+  run(false);
+  EXPECT_EQ(0u, cache->entryCountForTest());
+  EXPECT_EQ(0u, cache->counters().buildAttempts);
 }
 
 TEST_F(SearchEngineTest, wholeFieldSortConstantFactFallsBackWithoutCacheUse) {
@@ -3365,9 +3453,9 @@ TEST_F(SearchEngineTest, wholeFieldSortBackoffBypassKeepsLandedFallback) {
   constexpr std::string_view collection = "whole_field_sort_backoff";
   CollectionHelper helper(collection);
   auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
-      .lowWatermarkBytes = 1,
       .minSegmentDocs = 0,
       .admissionThreshold = 1,
+      .maxMetadataBytes = 64 * 1024,
   });
   helper.getIndexWriter()->snapshots.readers.filterCache = cache;
   std::vector<Doc> docs;
@@ -3388,22 +3476,11 @@ TEST_F(SearchEngineTest, wholeFieldSortBackoffBypassKeepsLandedFallback) {
   PhraseQuery phrase("body_w", phraseTerms, phrasePositions);
   std::array<Query*, 2> required{&phrase, &a};
   BooleanQuery query(required, {}, {}, {});
-  MemPool pool;
-  auto schema = helper.collection().getSchema();
-  Query::Context context(
-      pool, *reader, {}, nullptr,
-      FilterKeyContext{.schemaGen = schema->gen_, .timeZone = {}});
-  auto* weight = query.createWeight(context, 0);
-  auto* use = context.getFilterUse(
-      query, FilterCache::AdmissionLane::WHOLE);
-  QueryPrep::WholeMembershipPlan plan(
-      *weight, use, context.filterUses);
-  ASSERT_TRUE(resolveWholeMembershipForTests(plan,
-      *reader, reader->segments()[0], nullptr).available);
-  cache->sweep();
-  ASSERT_EQ(1u, cache->counters().capacityDeadBuilds);
+  publishWholeMembershipForTests(*reader, query);
+  evictFilterValues(*cache);
+  ASSERT_EQ(1u, cache->counters().unrepaidEvictions);
 
-  uint64_t thrashSkips = cache->counters().thrashBuildSkips;
+  uint64_t thrashSkips = cache->counters().populationDeferred;
   WholeFieldSortRun fallback = runWholeFieldSort(
       helper.getSearchEngine(), collection,
       "s4backoff", "sort_i", qb::ASC, 9, true,
@@ -3414,7 +3491,7 @@ TEST_F(SearchEngineTest, wholeFieldSortBackoffBypassKeepsLandedFallback) {
   EXPECT_EQ(1, fallback.fallbackSuppliers);
   EXPECT_EQ(0, fallback.builds + fallback.hits
                    + fallback.cachedBestFirst);
-  EXPECT_EQ(thrashSkips + 1, cache->counters().thrashBuildSkips);
+  EXPECT_EQ(thrashSkips + 1, cache->counters().populationDeferred);
 }
 
 TEST_F(SearchEngineTest, wholeFieldSortHitComposesFusionDomainOnce) {
@@ -4200,6 +4277,38 @@ TEST_F(SearchEngineTest, routedMultiValueFilterComposesWithAnyOfQuery) {
             resultFacetMap(*req, "q", "tags"));
 }
 
+TEST_F(SearchEngineTest, domainDrivenMembershipPollsCancellation) {
+  CollectionHelper h;
+  CollectionHelper::UpdateBuilder update;
+  for (int32_t i = 0; i < 1024; i++) update.add(flatdoc("body_w", "a"));
+  ASSERT_TRUE(h.submit(update.commit()).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments().front();
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  AllQuery all;
+  auto* supplier = all.createWeight(context, 0)->scorerSupplier(pool, segment);
+  ASSERT_NE(nullptr, supplier);
+  std::vector<int32_t> docs;
+  RAMBitDocSet bits(segment.maxDoc());
+  for (int32_t doc = 0; doc < 512; doc++) {
+    docs.push_back(doc);
+    bits.mutableBits().set(doc);
+  }
+  ArrDocSet array(std::move(docs));
+  std::stop_source stop;
+  RequestControl control;
+  control.setStopToken(stop.get_token());
+  stop.request_stop();
+  ReadFrameBinding binding({nullptr, &control});
+  for (DocSet* domain : std::array<DocSet*, 2>{&array, &bits}) {
+    ASSERT_LT(domain->card(), supplier->cost());
+    EXPECT_THROW(QueryPrep::materialize(supplier, pool, segment, domain,
+                     QueryPrep::MaterializeMode::DOMAIN_DRIVEN), RequestInterrupted);
+  }
+}
+
 TEST_F(SearchEngineTest, routedFiltersSupportExpressionSort) {
   CollectionHelper helper;
   helper.indexAll(std::array{
@@ -4361,6 +4470,163 @@ TEST_F(SearchEngineTest, routedSharedBitSetIsFrozenForSiblingConsumers) {
             resultFacetMap(*req, "q", "colors"));
 }
 
+TEST_F(SearchEngineTest, selectedFacetsAgreeWithSharedMatchCapture) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  std::mt19937 random(0x51ec7ed);
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 128; doc++) {
+      std::string body = "filler";
+      if (doc < 16 || random() % 2 == 0) body += " alpha";
+      if (doc < 16 || random() % 3 == 0) body += " beta";
+      if (random() % 3 == 0) body += " alpha filler";
+      docs.push_back(flatdoc("id", std::to_string(segment * 128 + doc),
+          "body_w", body, "brand_s", random() % 2 == 0 ? "acme" : "beta",
+          "color_s", random() % 2 == 0 ? "red" : "blue", "price_i", (int32_t)(random() % 32)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteById("0", UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("145", UpdateMessage::COMMIT).success);
+  ASSERT_EQ(3u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  SearchOverridesGuard guard(DomainVariantPlan::forcedOfferForTests,
+                             DomainVariantPlan::disableSharedMatchMaterializationForTests);
+  std::atomic<int> captures = 0;
+  auto cleaner = scope_guard([] { Signal::unlisten("searchTopDocsCapturePlanned"); });
+  Signal::listen("searchTopDocsCapturePlanned", [&](void*, void*, void*) -> void* {
+    captures++;
+    return nullptr;
+  });
+  for (const char* query : {"body_w:(alpha OR beta)", "body_w:(+alpha +beta)", "body_w:alpha"}) {
+    SCOPED_TRACE(query);
+    for (bool twoSelections : {false, true}) {
+      for (auto [limit, fieldSort] : std::array{std::pair{7, false}, std::pair{7, true}, std::pair{0, false}}) {
+        SCOPED_TRACE(::testing::Message() << "limit=" << limit << " fieldSort=" << fieldSort
+                                         << " twoSelections=" << twoSelections);
+        auto run = [&](bool capture, bool natural = false) {
+          DomainVariantPlan::forcedOfferForTests = natural ? std::nullopt
+              : std::optional{DomainVariantPlan::Offer::SHARED_M};
+          DomainVariantPlan::disableSharedMatchMaterializationForTests = capture;
+          captures = 0;
+          TaskSpawnCounter spawns;
+          auto req = localReq(luxirNode->getSearchEngine());
+          auto& top = req->collection("main").topDocs("q").exprQuery(query)
+              .countLimit().fields({"id"}).limit(limit);
+          if (fieldSort) qb::sort(top, "price_i", qb::ASC);
+          if (limit > 0 && !fieldSort) top.getScores();
+          selectFacetValue(top.facet("brands", "brand_s").limit(-1), "acme");
+          auto& colors = top.facet("colors", "color_s").limit(-1);
+          if (twoSelections) selectFacetValue(colors, "red");
+          req->execute(natural ? -1 : -2);
+          if (natural) {
+            EXPECT_GT(spawns.count(), 0);
+          } else {
+            EXPECT_EQ(capture ? 3 : 0, captures.load());
+          }
+          return req;
+        };
+        auto captured = run(true);
+        ASSERT_TRUE(captured->ok()) << captured->errorMsg();
+        for (bool natural : {false, true}) {
+          auto actual = run(false, natural);
+          ASSERT_TRUE(actual->ok()) << actual->errorMsg();
+          EXPECT_EQ(captured->getMatchCount(), actual->getMatchCount());
+          EXPECT_EQ(resultIds(*captured, "q"), resultIds(*actual, "q"));
+          expectBitIdenticalScoreMap(resultScoreMap(*captured, "q"), resultScoreMap(*actual, "q"));
+          for (const char* facet : {"brands", "colors"}) {
+            EXPECT_EQ(resultFacetMap(*captured, "q", facet), resultFacetMap(*actual, "q", facet));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(SearchEngineTest, sharedMatchesUseEstimatedYield) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 1024; doc++) {
+    const char* body = doc < 31 ? "alpha" : doc == 31 ? "alpha beta"
+        : doc < 63 ? "beta" : "filler";
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body,
+        "brand_s", doc % 2 == 0 ? "beta" : "acme"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  SearchOverridesGuard guard(DomainVariantPlan::forcedOfferForTests);
+  DomainVariantPlan::forcedOfferForTests = DomainVariantPlan::Offer::SHARED_M;
+  int captures = 0;
+  auto cleaner = scope_guard([] { Signal::unlisten("searchTopDocsCapturePlanned"); });
+  Signal::listen("searchTopDocsCapturePlanned", [&](void*, void*, void*) -> void* {
+    captures++;
+    return nullptr;
+  });
+  auto run = [&](std::string_view query, int64_t expected) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").exprQuery(query).countLimit().limit(7);
+    selectFacetValue(top.facet("brands", "brand_s").limit(-1), "acme");
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(expected, req->getMatchCount());
+  };
+  run("body_w:(alpha OR beta)", 31);
+  EXPECT_EQ(0, captures);
+  // Each term has df 32, but the conjunction estimates one match out of 1024.
+  run("body_w:(+alpha +beta)", 1);
+  EXPECT_EQ(1, captures);
+}
+
+// A filter cached by another request once a list has planned to capture its matches.
+TEST_F(SearchEngineTest, capturedMatchesSurviveALateCacheFill) {
+  CollectionHelper helper;
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
+      .maxEntryBytes = 1 << 20, .minSegmentDocs = 0, .maxMetadataBytes = 1 << 20});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < 16; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "keep_s", doc % 4 == 0 ? "no" : "yes",
+        "color_s", doc % 2 == 0 ? "red" : "blue"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard guard(DomainVariantPlan::disableSharedMatchMaterializationForTests);
+  DomainVariantPlan::disableSharedMatchMaterializationForTests = true;
+
+  auto run = [&](bool twoDomains) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().limit(0);
+    top.rawQuery() = qb::boolean(top.mr(), {}, {}, {}, {qb::match(top.mr(), "keep_s", "yes")});
+    top.facet("colors", "color_s").limit(-1);
+    if (twoDomains) {
+      auto& domain = top.facet("reds", "color_s").limit(-1).rawOp().domain.emplace();
+      qb::setSpan(domain.filter, top.mr(), std::vector{qb::match(top.mr(), "color_s", "red")});
+    }
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(12, req->getMatchCount());
+    EXPECT_EQ((std::map<std::string, int64_t>{{"blue", 8}, {"red", 4}}), resultFacetMap(*req, "q", "colors"));
+    if (twoDomains) {
+      EXPECT_EQ((std::map<std::string, int64_t>{{"red", 4}}), resultFacetMap(*req, "q", "reds"));
+    }
+  };
+  // Built once, then without room until the capture is planned.
+  for (int i = 0; i < 3; i++) run(false);
+  cache->resize(1);
+  ASSERT_EQ(0u, cache->bytesUsed());
+  int captures = 0;
+  auto cleaner = scope_guard([] { Signal::unlisten("searchTopDocsCapturePlanned"); });
+  Signal::listen("searchTopDocsCapturePlanned", [&](void*, void*, void*) -> void* {
+    captures++;
+    cache->resize(64 << 20);
+    std::thread([&] { for (int i = 0; i < 100 && cache->bytesUsed() == 0; i++) run(false); }).join();
+    EXPECT_GT(cache->bytesUsed(), 0u);
+    return nullptr;
+  });
+  run(true);
+  EXPECT_EQ(1, captures);
+}
+
 TEST_F(SearchEngineTest, routedNestedTopDocsRespectsInheritedLiveDomain) {
   CollectionHelper helper;
   helper.indexAll(std::array{
@@ -4399,6 +4665,7 @@ TEST_F(SearchEngineTest, routedNestedTopDocsRespectsInheritedLiveDomain) {
 }
 
 TEST_F(SearchEngineTest, routedDomainArtifactsUseRequestMemoryBreaker) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "term reads reach a 1 byte limit first";
   CollectionHelper helper;
   helper.indexAll(std::array{
     flatdoc("id", "1", "brand_s", "acme"),
@@ -4721,6 +4988,8 @@ TEST_F(SearchEngineTest, structurallyEqualDomainsShareVariant) {
   req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ProtobufSearchParser parser(*req);
   auto* root = parser.parse();
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
+  req->materialize();
   auto* parsed = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(nullptr, parsed);
   EXPECT_EQ(2u, parsed->domainVariants.variantCount());
@@ -4729,6 +4998,37 @@ TEST_F(SearchEngineTest, structurallyEqualDomainsShareVariant) {
   ASSERT_EQ(1u, parsed->domainVariants.sourceCount());
   EXPECT_FALSE(parsed->domainVariants.sourceWeight(0)->needsScores());
   EXPECT_FALSE(parsed->domainVariants.sourceWeight(0)->allowsPruning());
+}
+
+TEST_F(SearchEngineTest, uncacheableSiblingDomainsKeepTheirMinScores) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll(std::array{
+    flatdoc("id", "1", "tag_s", "x", "brand_s", "low", "rank_i", 1),
+    flatdoc("id", "2", "tag_s", "x", "brand_s", "high", "rank_i", 3),
+    flatdoc("id", "3", "tag_s", "b", "brand_s", "other", "rank_i", 4),
+  }, UpdateMessage::COMMIT).success);
+
+  for (bool reset : {false, true}) {
+    SCOPED_TRACE(reset);
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").allQuery().limit(0);
+    auto addChild = [&](std::string_view name, float minScore) {
+      auto& child = top.facet(name, "brand_s").limit(-1);
+      auto query = qb::rescore(top.mr(), qb::match(top.mr(), "tag_s", "x"), "rank_i");
+      std::get<api::RescoreQuery>(query.kind).min_score = minScore;
+      if (reset) setResetDomain(child, query);
+      else appendDomainFilter(child, query);
+    };
+    addChild("low", 0.5f);
+    addChild("high", 2.0f);
+    req->execute();
+
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ((std::map<std::string, int64_t>{{"high", 1}, {"low", 1}}),
+              resultFacetMap(*req, "q", "low"));
+    EXPECT_EQ((std::map<std::string, int64_t>{{"high", 1}}),
+              resultFacetMap(*req, "q", "high"));
+  }
 }
 
 TEST_F(SearchEngineTest, topDocsFilters) {
@@ -5415,7 +5715,7 @@ TEST_F(SearchEngineTest, sparseFilteredTopKRerouteAdmitsConjunctionShapes) {
 }
 
 TEST_F(SearchEngineTest,
-       wholeTopKCountHitPreservesFoldedSparseRankingDisposition) {
+       wholeTopKCountFactPreservesFoldedSparseRankingDisposition) {
   constexpr std::string_view collection =
       "whole_topk_count_sparse_reroute";
   CollectionHelper helper(collection);
@@ -5430,34 +5730,32 @@ TEST_F(SearchEngineTest,
   SparseFilteredTopKResult bypass = runSparseFilteredTopK(
       engine, collection, FilteredCountShape::INTERSECTION,
       "between", 100, true);
-  SparseFilteredTopKResult build = runSparseFilteredTopK(
-      engine, collection, FilteredCountShape::INTERSECTION,
-      "between", 100, true);
+  auto wire = localReq(engine);
+  auto body = filteredCountBody(wire->mr, FilteredCountShape::INTERSECTION);
+  auto query = qb::boolean(wire->mr, {body}, {}, {},
+      {qb::match(wire->mr, "filter_w", "between")});
+  seedWholeMembership(helper, query);
   SparseFilteredTopKResult hit = runSparseFilteredTopK(
       engine, collection, FilteredCountShape::INTERSECTION,
       "between", 100, true);
 
   EXPECT_EQ(countFree.ids, bypass.ids);
-  EXPECT_EQ(countFree.ids, build.ids);
   EXPECT_EQ(countFree.ids, hit.ids);
   expectSameScoreMap(countFree.scores, bypass.scores);
-  expectSameScoreMap(countFree.scores, build.scores);
   expectSameScoreMap(countFree.scores, hit.scores);
   EXPECT_EQ(1, countFree.reroutes);
   EXPECT_EQ(1, bypass.reroutes);
-  EXPECT_EQ(1, build.reroutes);
   EXPECT_EQ(1, hit.reroutes);
   EXPECT_EQ(0, countFree.wholeHits + countFree.wholeBuilds
                    + countFree.wholeBypasses);
   EXPECT_EQ(1, bypass.wholeBypasses);
   EXPECT_EQ(1, bypass.wholeFallbackSuppliers);
-  EXPECT_EQ(1, build.wholeBuilds);
-  EXPECT_EQ(1, hit.wholeHits);
+  EXPECT_EQ(0, hit.wholeHits);
   EXPECT_EQ(0, hit.wholeFallbackSuppliers);
 }
 
 TEST_F(SearchEngineTest,
-       wholeTopKCountHitUsesCountFreeMaxScoreRankingAccounting) {
+       wholeTopKCountFactUsesCountFreeMaxScoreRankingAccounting) {
   constexpr std::string_view collection = "whole_topk_count_max_score";
   CollectionHelper helper(collection);
   helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(
@@ -5478,9 +5776,8 @@ TEST_F(SearchEngineTest,
   WholeTopKRun bypass = runWholeTopK(
       helper.getSearchEngine(), collection, WholeTopKFamily::UNION,
       "s3max", 10);
-  WholeTopKRun build = runWholeTopK(
-      helper.getSearchEngine(), collection, WholeTopKFamily::UNION,
-      "s3max", 10);
+  auto wire = localReq(helper.getSearchEngine());
+  seedWholeMembership(helper, wholeTopKQuery(wire->mr, WholeTopKFamily::UNION, "s3max", false));
   WholeTopKRun hit = runWholeTopK(
       helper.getSearchEngine(), collection, WholeTopKFamily::UNION,
       "s3max", 10);
@@ -5488,11 +5785,11 @@ TEST_F(SearchEngineTest,
       helper.getSearchEngine(), collection, WholeTopKFamily::UNION,
       "s3max", 10, false, false);
 
-  expectSameWholeTopK(bypass, build);
-  expectSameWholeTopK(build, hit);
+  expectSameWholeTopK(bypass, hit);
   EXPECT_EQ(countFree.ids, hit.ids);
   expectSameScoreMap(countFree.scores, hit.scores);
-  EXPECT_EQ(1, hit.hits);
+  EXPECT_EQ(0, hit.hits);
+  EXPECT_EQ(1, hit.cardinalityCounts);
   EXPECT_EQ(0, countFree.hits + countFree.builds
                    + countFree.bypasses + countFree.constants);
   EXPECT_GT(countFree.maxScoreOuterWindows, 0);
@@ -5529,6 +5826,46 @@ TEST_F(SearchEngineTest,
   EXPECT_EQ(1, routed.unionReroutes);
   EXPECT_GT(routed.disjunctionBatchScoreWindows, 0);
   EXPECT_EQ(0, pruned.reroutes);
+}
+
+// The reroute's filter cost counts only the segments the query can match:
+// a segment where the term is outside the dictionary bounds adds nothing,
+// however dense the filter is there. A query no segment can match is not
+// rerouted.
+TEST_F(SearchEngineTest, sparseFilteredTopKCostSkipsPrunedSegments) {
+  constexpr std::string_view collection = "sparse_filtered_topk_pruned";
+  CollectionHelper helper(collection);
+  indexSparseFilteredTopKDocs(helper);  // half "dense", no "zulu"
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 16; doc++) {
+    docs.push_back(flatdoc("id", "zulu_" + std::to_string(doc), "body_w", "zulu",
+                           "filter_w", doc % 8 == 0 ? "dense" : "other"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](std::string_view term) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    req->collection(collection);
+    req->topDocs("q").getScores().fields({"id"}).limit(10).matchQuery("body_w", term).matchFilter("filter_w", "dense");
+    SkipStatsGuard statsGuard;
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return std::tuple(resultIds(*req, "q"), SkipStats::sparseFilteredTopKReroutes,
+                      SkipStats::sparseFilteredTopKShapeRejects);
+  };
+  std::vector<std::string> expected;
+  {
+    SparseFilteredTopKRerouteGuard guard(true);
+    expected = std::get<0>(run("zulu"));
+  }
+  SparseFilteredTopKRerouteGuard guard(false);
+  auto [ids, reroutes, shapeRejects] = run("zulu");
+  EXPECT_EQ(2u, ids.size());
+  EXPECT_EQ(expected, ids);
+  EXPECT_EQ(1, reroutes);
+  auto [none, noneReroutes, noneRejects] = run("zzzz");
+  EXPECT_TRUE(none.empty());
+  EXPECT_EQ(0, noneReroutes);
+  EXPECT_EQ(1, noneRejects);
 }
 
 TEST_F(SearchEngineTest, sparseFilteredTopKRerouteUsesFamilyDensityKnees) {
@@ -5850,8 +6187,111 @@ TEST_F(SearchEngineTest, exactCountTopKRoutesAtFilterUnionCostBoundary) {
   EXPECT_EQ(1, equalCosts.wholeBypasses);
 }
 
+// Text queries leave minShouldMatch unset; an exact count must still
+// compose with a pruned ranking instead of scoring every match.
+TEST_F(SearchEngineTest, exactCountComposesForUnfilteredTextQueries) {
+  constexpr std::string_view collection = "exact_composition_text";
+  CollectionHelper helper(collection);
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < 3000; doc++) {
+    std::string body = "filler";
+    if ((doc % 2) == 0) body += " alpha";
+    if ((doc % 3) == 0) body += " beta";
+    if ((doc % 5) == 0) body += " alpha beta";
+    if ((doc % 11) == 0) body += " beta beta gamma";
+    std::string title = (doc % 7) == 0 ? "alpha title" : "title";
+    docs.push_back(flatdoc("id", "text_" + std::to_string(doc),
+                           "body_w", body, "title_w", title));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  struct Result {
+    int64_t count;
+    std::vector<std::string> ids;
+    std::map<std::string, float> scores;
+    int64_t compositions;
+  };
+  auto run = [&](auto makeQuery, bool disableComposition) {
+    // A resident membership from an earlier run would answer the count.
+    WholeMembershipPlanGuard wholeGuard(true);
+    TopKCountCompositionGuard compositionGuard(
+        disableComposition,
+        TopDocsReq::kExactCountTopKMinCandidateDensityInverse);
+    auto req = localReq(luxirNode->getSearchEngine());
+    req->collection(collection);
+    auto& cur = req->topDocs("q").countLimit().getScores()
+        .fields({"id"}).limit(10);
+    cur.rawQuery() = makeQuery(cur.mr());
+    SkipStatsGuard statsGuard;
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return Result{req->getMatchCount("q"), resultIds(*req, "q"),
+                  resultScoreMap(*req, "q"),
+                  SkipStats::exactCountTopKCompositions};
+  };
+  auto check = [&](std::string_view name, auto makeQuery) {
+    SCOPED_TRACE(name);
+    Result composed = run(makeQuery, false);
+    Result exhaustive = run(makeQuery, true);
+    EXPECT_GT(composed.compositions, 0);
+    EXPECT_EQ(0, exhaustive.compositions);
+    EXPECT_EQ(exhaustive.count, composed.count);
+    EXPECT_EQ(exhaustive.ids, composed.ids);
+    expectBitIdenticalScoreMap(exhaustive.scores, composed.scores);
+  };
+
+  check("match", [](auto& mr) {
+    return qb::match(mr, "body_w", "alpha beta gamma");
+  });
+  check("boolean", [](auto& mr) {
+    return qb::boolean(mr, {},
+        {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta")});
+  });
+  check("multi_match", [](auto& mr) {
+    return qb::multiMatch(mr, "alpha beta gamma alpha",
+                          {{"body_w", {}}, {"title_w", 2.0f}});
+  });
+  check("phrase", [](auto& mr) {
+    return qb::phraseText(mr, "body_w", "alpha beta");
+  });
+  for (std::string_view program : {"add(score,1)", "sub(100,score)", "mul(score,score)"}) {
+    check(program, [program](auto& mr) {
+      return qb::rescore(mr, qb::phraseWords(mr, "body_w", {"alpha", "beta"}), program);
+    });
+  }
+}
+
+// Here the order in which a union adds up decides between two hits. A clause
+// given twice is one plain term, and a clause without matches changes nothing,
+// so the ranking adds the largest first, on a repeat as well.
+TEST_F(SearchEngineTest, exactCountOfUnionKeepsItsWinnerBesideSparseFilter) {
+  constexpr std::string_view collection = "exact_composition_sum_order";
+  CollectionHelper helper(collection);
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 5000; doc++) {
+    auto word = [&](std::string_view w, int from, int to) { return doc >= from && doc < to ? w : "pad"; };
+    docs.push_back(flatdoc("id", std::to_string(doc),
+                           "body_w", std::format("{} {} {}", word("alpha", 0, 37), word("beta", 1, 38), word("gamma", 0, 37)),
+                           "filter_w", doc < 2 || (doc >= 1024 && doc < 1135) ? "keep" : "other"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  for (int times = 0; times < 2; times++) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection(collection).topDocs("q").withStats().fields({"id"}).limit(1);
+    auto& mr = top.mr();
+    auto gamma = qb::boost(mr, qb::match(mr, "body_w", "gamma"), 1 << 24);
+    top.rawQuery() = qb::boolean(mr, {}, {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta"), gamma, gamma,
+                                          qb::multiMatch(mr, "absent", {{"body_w", 2.0f}})},
+                                 {}, {qb::match(mr, "filter_w", "keep")}, 1);
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(2, req->getMatchCount("q"));
+    EXPECT_EQ(std::vector<std::string>{"0"}, resultIds(*req, "q"));
+  }
+}
+
 TEST_F(SearchEngineTest,
-       exactCompositionIneligibleConstantRankingDeclinesBeforeBuild) {
+       exactCompositionFilteredUnionWithTiedScoresMatchesExhaustive) {
   constexpr std::string_view collection =
       "exact_composition_constant_ranking";
   constexpr int32_t nDocs = DocsEnumMeta::L1_DOCS + 257;
@@ -5921,9 +6361,9 @@ TEST_F(SearchEngineTest,
     unused(id);
     EXPECT_EQ(score, candidateScore);
   }
-  EXPECT_GT(planned.fallbacks, 0)
-      << planned.profitabilityRejects << " " << planned.sparseRejects
-      << " " << planned.compositions;
+  EXPECT_GT(planned.compositions, 0)
+      << planned.fallbacks << " " << planned.profitabilityRejects
+      << " " << planned.sparseRejects;
   EXPECT_EQ(0, planned.exactCompositionRejects);
 }
 
@@ -6767,10 +7207,14 @@ TEST_F(SearchEngineTest, filteredConstantTopKLimitOnly) {
               req->execute(parallel);
               ASSERT_OK(req);
               if (parallel == 1) {
-                EXPECT_EQ(!count ? 3 : 0,
+                // The first segment fills the page, which settles the others;
+                // a collapsed page keeps reading.
+                EXPECT_EQ(count ? 0 : collapsed ? 3 : 1,
                           SkipStats::constantLimitOnlyCollections);
+                EXPECT_EQ(!count && !collapsed ? 2 : 0,
+                          SkipStats::constantSettledSegments);
                 if (!passive && !count) {
-                  EXPECT_EQ(!pull && !collapsed ? 3 : 0,
+                  EXPECT_EQ(!pull && !collapsed ? 1 : 0,
                             SkipStats::constantWindowCaptures);
                 }
               }
@@ -7096,11 +7540,11 @@ TEST_F(SearchEngineTest, filteredNumericCountRetiresNumericIsland) {
   EXPECT_EQ(0, planned.island);
   EXPECT_EQ(0, planned.numericGeoIsland);
   EXPECT_GT(planned.denseWindows, 0);
-  // The range covers a docid run: zones emit it as whole words, below the
-  // cost of decoding its points.
-  EXPECT_EQ(0, planned.pointsArms);
+  // CONTIG points emit word runs and settle the unaligned boundary without
+  // testing values from a crossing column leaf.
+  EXPECT_GT(planned.pointsArms, 0);
   EXPECT_EQ(0, planned.complementArms);
-  EXPECT_GT(planned.zoneArms, 0);
+  EXPECT_EQ(0, planned.zoneArms);
   EXPECT_EQ(0, planned.sparseVerifyArms);
   EXPECT_EQ(oracle.pointsArms, planned.pointsArms);
   EXPECT_EQ(oracle.complementArms, planned.complementArms);
@@ -7590,8 +8034,8 @@ TEST_F(SearchEngineTest, offsetCachedFieldSortPlannerDepth) {
   // the domain, so its plan must use offset + limit even though limit stays
   // 1.
   BestFirstGuard bestFirst(false, false);
-  for (int round = 0; round < 3; round++) {
-    int32_t offset = round == 2 ? 49 : 0;
+  for (int round = 0; round < 4; round++) {
+    int32_t offset = round == 3 ? 49 : 0;
     auto req = localReq(helper.getSearchEngine());
     auto& q = req->collection("main").topDocs("q").fields({"id"})
         .limit(1).offset(offset).countLimit();
@@ -7604,14 +8048,931 @@ TEST_F(SearchEngineTest, offsetCachedFieldSortPlannerDepth) {
     EXPECT_EQ(2048, req->docList()->found.value_or(-1));
     EXPECT_EQ((std::vector<std::string>{members[(size_t)offset].second}),
               resultIds(*req, "q"));
-    if (round > 0) {
+    if (round > 1) {
       EXPECT_EQ(1, SkipStats::cacheFirstFieldSortWeightSkips);
       EXPECT_EQ(1, SkipStats::wholeFieldSortHits);
       EXPECT_EQ(1, SkipStats::wholeFieldSortBestFirstActivations);
       EXPECT_EQ(0, SkipStats::wholeFieldSortLadderFallbacks);
-      EXPECT_EQ(round == 1 ? 1 : 0, SkipStats::fieldSortBestFirstActivations);
-      EXPECT_EQ(round == 1 ? 0 : 1, SkipStats::fieldSortDocOrderSweeps
+      EXPECT_EQ(round == 2 ? 1 : 0, SkipStats::fieldSortBestFirstActivations);
+      EXPECT_EQ(round == 2 ? 0 : 1, SkipStats::fieldSortDocOrderSweeps
                                         + SkipStats::fieldSortDomainScans);
     }
   }
+}
+
+TEST_F(SearchEngineTest, forcedCountCompositionKeepsCanonicalScores) {
+  SearchOverridesGuard defaultPlan(TopDocsReq::disableProvedDensityCompositionForTests);
+  TopDocsReq::disableProvedDensityCompositionForTests = true;
+  CollectionHelper helper("forced_count_composition");
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 1600; doc++) {
+      std::string body = "pad";
+      if (doc % 2) body += " alpha alpha";
+      if (doc % 3) body += " beta";
+      if (doc % 5) body += " gamma gamma gamma";
+      if (doc % 7) body += " delta";
+      if (doc % 11 == 0) body += " excluded";
+      if (doc % 13 == 0) body += " alpha beta";
+      docs.push_back(flatdoc("id", std::to_string(segment) + "_" + std::to_string(doc), "body_w", body));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteById("1_1", UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  reader->filterCache()->resize(0);
+  WholeMembershipPlanGuard whole(true);
+  SearchOverridesGuard guard(TopDocsReq::forceExactCountTopKCompositionForTests);
+  struct Result {
+    int64_t count;
+    std::vector<std::string> ids;
+    std::map<std::string, float> scores;
+    int64_t forced;
+    int64_t rejected;
+    int64_t compositions;
+    int64_t profitabilityRejects;
+  };
+  auto run = [&](auto makeQuery, bool forced, bool prepared = false) {
+    TopDocsReq::forceExactCountTopKCompositionForTests = forced;
+    auto req = localReq(helper.getSearchEngine());
+    req->testForcePrepare = prepared;
+    auto& top = req->topDocs("q").countLimit().getScores().fields({"id"}).limit(10);
+    top.rawQuery() = makeQuery(req->mr);
+    SkipStatsGuard stats;
+    req->execute(reader, false);
+    EXPECT_OK(req);
+    return Result{req->getMatchCount("q"), resultIds(*req, "q"), resultScoreMap(*req, "q"),
+        SkipStats::forcedExactCountTopKCompositions,
+        SkipStats::forcedExactCountTopKCertificateRejects + SkipStats::forcedExactCountTopKCapabilityRejects,
+        SkipStats::exactCountTopKCompositions, SkipStats::exactCountTopKProfitabilityRejects};
+  };
+  auto check = [&](auto makeQuery, bool accepted = true, bool prepared = false) {
+    auto off = run(makeQuery, false, prepared);
+    auto on = run(makeQuery, true, prepared);
+    EXPECT_EQ(0, off.forced);
+    EXPECT_EQ(off.count, on.count);
+    EXPECT_EQ(off.ids, on.ids);
+    expectBitIdenticalScoreMap(off.scores, on.scores);
+    if (accepted) { EXPECT_GT(on.forced, 0); }
+    else { EXPECT_EQ(0, on.forced); EXPECT_GT(on.rejected, 0); }
+  };
+  for (int clauses : {2, 3, 4}) for (bool filtered : {false, true}) {
+    SCOPED_TRACE(clauses);
+    SCOPED_TRACE(filtered);
+    check([&](auto& mr) {
+      std::array<std::string_view, 4> terms{"alpha", "beta", "gamma", "delta"};
+      std::vector<api::Query> required;
+      for (int i = 0; i < clauses; i++) required.push_back(
+          qb::boost(mr, qb::match(mr, "body_w", terms[(size_t)i]), 1.3f + (float)i * 0.7f));
+      std::vector<api::Query> filters;
+      if (filtered) filters.push_back(qb::match(mr, "body_w", "excluded"));
+      return qb::boolean(mr, required, {}, {}, filters);
+    });
+  }
+  check([](auto& mr) {
+    return qb::boolean(mr, {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta")},
+        {}, {qb::match(mr, "body_w", "excluded")});
+  });
+  for (int minMatch : {0, 1}) {
+    SCOPED_TRACE(minMatch);
+    check([&](auto& mr) {
+      return qb::boolean(mr, {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta")},
+          {qb::match(mr, "body_w", "gamma"), qb::match(mr, "body_w", "delta")}, {}, {}, minMatch);
+    });
+  }
+  check([](auto& mr) {
+    return qb::boolean(mr, {qb::boolean(mr,
+        {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta")}),
+        qb::match(mr, "body_w", "gamma")});
+  });
+  check([](auto& mr) {
+    return qb::boolean(mr, {qb::phraseWords(mr, "body_w", {"alpha", "beta"}),
+        qb::match(mr, "body_w", "gamma")});
+  });
+  check([](auto& mr) {
+    auto query = qb::phraseWords(mr, "body_w", {"alpha", "beta"});
+    std::get<api::PhraseQuery>(query.kind).slop = 2;
+    return query;
+  }, false);
+  check([](auto& mr) {
+    return qb::boolean(mr, {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta")});
+  }, false, true);
+
+  {
+    SearchOverridesGuard screen(TopDocsReq::exactCountTopKMinCandidateDensityInverseForTests);
+    for (int inverse : {0, 128}) for (bool phrase : {false, true}) {
+      TopDocsReq::exactCountTopKMinCandidateDensityInverseForTests = inverse;
+      auto make = [&](auto& mr) {
+        return phrase ? qb::phraseWords(mr, "body_w", {"alpha", "beta"})
+            : qb::match(mr, "body_w", "alpha beta gamma");
+      };
+      auto off = run(make, false), on = run(make, true);
+      EXPECT_EQ(0, on.forced + on.rejected);
+      EXPECT_EQ(off.compositions, on.compositions);
+      EXPECT_EQ(off.profitabilityRejects, on.profitabilityRejects);
+      EXPECT_EQ(off.count, on.count);
+      EXPECT_EQ(off.ids, on.ids);
+      expectBitIdenticalScoreMap(off.scores, on.scores);
+    }
+  }
+
+  TopDocsReq::forceExactCountTopKCompositionForTests = true;
+  {
+    auto nested = localReq(helper.getSearchEngine());
+    auto& outer = nested->topDocs("outer").matchQuery("id", "0_1").countLimit().limit(0);
+    outer.topDocs("inner").exprQuery("body_w:(+alpha +beta)")
+        .countLimit().getScores().fields({"id"}).limit(10);
+    SkipStatsGuard stats;
+    nested->execute(reader, false);
+    EXPECT_OK(nested);
+    EXPECT_EQ(0, SkipStats::forcedExactCountTopKCompositions);
+    EXPECT_GT(SkipStats::forcedExactCountTopKCapabilityRejects, 0);
+  }
+
+  TopDocsReq::forceExactCountTopKCompositionForTests = false;
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = reader;
+  req->schema = helper.collection().getSchema();
+  req->topDocs("q").exprQuery("body_w:(+alpha +beta)").countLimit().getScores().limit(10);
+  auto* root = ProtobufSearchParser(*req).parse();
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
+  req->materialize();
+  auto* top = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(nullptr, top->countWeight);
+  EXPECT_EQ(nullptr, top->rankingWeight);
+  EXPECT_FALSE(top->forcedExactCountTopKComposition);
+}
+
+TEST_F(SearchEngineTest, forcedCompositionYieldsToWholeMembershipOutcomes) {
+  CollectionHelper helper("forced_whole_precedence");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
+      .maxBytes = 1024 * 1024, .maxEntryBytes = 1024 * 1024, .minSegmentDocs = 0, .admissionThreshold = 2, .maxMetadataBytes = 64 * 1024});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < 1000; doc++) docs.push_back(flatdoc(
+      "id", std::to_string(doc), "body_w", doc % 2 ? "facta factb" : "facta"));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  WholeMembershipPlanGuard whole(false);
+  SearchOverridesGuard force(TopDocsReq::forceExactCountTopKCompositionForTests);
+  TopDocsReq::forceExactCountTopKCompositionForTests = true;
+  auto run = [&]() {
+    return runWholeTopK(helper.getSearchEngine(), "forced_whole_precedence",
+        WholeTopKFamily::INTERSECTION, "fact", 10);
+  };
+  auto first = run();
+  EXPECT_EQ(1, first.bypasses);
+  EXPECT_GT(first.compositions, 0);
+  auto learned = run();
+  EXPECT_EQ(0, learned.builds + learned.compositions);
+  EXPECT_EQ(1, learned.localCounts);
+  expectSameWholeTopK(first, learned);
+  EXPECT_EQ(0u, cache->counters().residentBytes);
+  auto wire = localReq(helper.getSearchEngine());
+  seedWholeMembership(helper, wholeTopKQuery(wire->mr, WholeTopKFamily::INTERSECTION, "fact", false));
+  EXPECT_EQ(1, run().cardinalityCounts);
+  cache->resize(1);
+  ASSERT_EQ(0u, cache->counters().residentBytes);
+  auto remembered = run();
+  EXPECT_EQ(0, remembered.bypasses);
+  EXPECT_EQ(0, remembered.hits);
+  EXPECT_EQ(0, remembered.builds);
+  EXPECT_EQ(1, remembered.cardinalityCounts);
+  EXPECT_EQ(0, remembered.compositions);
+  cache->resize(1024 * 1024);
+  {
+    SearchOverridesGuard facts(QueryPrep::disableCanonicalCountFactsForTests);
+    QueryPrep::disableCanonicalCountFactsForTests = true;
+    EXPECT_EQ(1, run().bypasses);
+    EXPECT_EQ(1, run().builds);
+  }
+  auto hit = run();
+  EXPECT_EQ(0, hit.hits);
+  EXPECT_EQ(1, hit.cardinalityCounts);
+  EXPECT_EQ(0, hit.compositions);
+  expectSameWholeTopK(first, hit);
+  ASSERT_TRUE(helper.deleteById("1", UpdateMessage::COMMIT).success);
+  cache->resize(1);
+  auto local = run();
+  EXPECT_EQ(499, local.found);
+  EXPECT_EQ(1, local.localCounts);
+  EXPECT_EQ(0, local.compositions);
+
+}
+
+TEST_F(SearchEngineTest, provedDensitySelectsSegmentsBeforeConstructingCompanions) {
+  CollectionHelper helper("proved_density");
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 64; doc++) {
+      std::string body = "pad";
+      if (doc < 48 - segment) body += " wide";
+      if (doc < 40) body += " excluded";
+      if (doc < 32) body += " a";
+      if (doc >= 24 + segment) body += " b";
+      if (doc % 2) body += " c";
+      if (doc % 5 == 0) body += " helen";
+      if (doc % 7 == 0) body += " ambassador";
+      if (doc % 3 == 0) body += " troy";
+      if (doc % 4 == 0) body += " italy";
+      docs.push_back(flatdoc("id", std::to_string(segment) + "_" + std::to_string(doc), "body_w", body));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  reader->filterCache()->resize(0);
+  WholeMembershipPlanGuard whole(true);
+  SearchOverridesGuard switches(TopDocsReq::disableProvedDensityCompositionForTests,
+      TopDocsReq::forceExactCountTopKCompositionForTests, TopDocsReq::provedDensityCompositionInverseForTests);
+  TopDocsReq::provedDensityCompositionInverseForTests = 8;
+  TopDocsReq::forceExactCountTopKCompositionForTests = false;
+  auto make = [&](std::string_view query, bool filtered = false) {
+    auto req = localReq(helper.getSearchEngine());
+    req->schema = reader->schema(); req->reader = reader;
+    auto& top = req->topDocs("q").exprQuery(std::string("body_w:(") + std::string(query) + ")")
+        .countLimit().getScores().fields({"id"}).limit(10);
+    if (filtered) top.matchFilter("body_w", "c");
+    return req;
+  };
+  auto inspect = [&](std::string_view query, bool companions) {
+    auto req = make(query);
+    auto* root = ProtobufSearchParser(*req).parse();
+    ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
+    req->materialize();
+    auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
+    EXPECT_EQ(companions, op->countWeight != nullptr);
+    EXPECT_EQ(companions, op->rankingWeight != nullptr);
+    if (companions && !op->forcedExactCountTopKComposition) {
+      EXPECT_EQ(1, op->provedDensitySegments[0]);
+      EXPECT_EQ(0, op->provedDensitySegments[1]);
+    }
+  };
+  auto run = [&](std::string_view query, bool disabled, int proved, int forced, int suppliers) {
+    TopDocsReq::disableProvedDensityCompositionForTests = disabled;
+    auto req = make(query);
+    SkipStatsGuard stats;
+    req->execute(reader, false); EXPECT_OK(req);
+    EXPECT_EQ(proved, SkipStats::provedDensityCompositions);
+    EXPECT_EQ(forced, SkipStats::forcedExactCountTopKCompositions);
+    EXPECT_EQ(suppliers, SkipStats::exactCountTopKCountSuppliers);
+    return std::tuple{req->getMatchCount("q"), resultIds(*req, "q"), resultScoreMap(*req, "q")};
+  };
+  for (auto query : {"+wide -excluded", "+a +b c^2.3"}) {
+    SCOPED_TRACE(query);
+    TopDocsReq::disableProvedDensityCompositionForTests = false;
+    inspect(query, true);
+    auto base = run(query, true, 0, 0, 0);
+    auto selected = run(query, false, 1, 0, 1);
+    EXPECT_EQ(std::get<0>(base), std::get<0>(selected));
+    EXPECT_EQ(std::get<1>(base), std::get<1>(selected));
+    expectBitIdenticalScoreMap(std::get<2>(base), std::get<2>(selected));
+    TopDocsReq::forceExactCountTopKCompositionForTests = true;
+    auto forced = run(query, true, 0, 2, 2);
+    expectBitIdenticalScoreMap(std::get<2>(base), std::get<2>(forced));
+    EXPECT_EQ(std::get<1>(base), std::get<1>(forced));
+    EXPECT_EQ(std::get<0>(base), std::get<0>(forced));
+    TopDocsReq::forceExactCountTopKCompositionForTests = false;
+    inspect(query, false);
+    TopDocsReq::disableProvedDensityCompositionForTests = false;
+    TopDocsReq::provedDensityCompositionInverseForTests = 1;
+    inspect(query, false);
+    TopDocsReq::provedDensityCompositionInverseForTests = 8;
+  }
+  for (auto query : {"+(helen wide) troy", "+(ambassador wide) italy"}) {
+    SCOPED_TRACE(query);
+    inspect(query, false);
+    run(query, false, 0, 0, 0);
+    TopDocsReq::forceExactCountTopKCompositionForTests = true;
+    run(query, true, 0, 0, 0);
+    TopDocsReq::forceExactCountTopKCompositionForTests = false;
+    TopDocsReq::disableProvedDensityCompositionForTests = false;
+  }
+  {
+    SearchOverridesGuard fold(disableTopDocsFilterFold);
+    disableTopDocsFilterFold = true;
+    auto req = make("+wide -excluded", true);
+    auto* root = ProtobufSearchParser(*req).parse();
+    ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
+    req->materialize();
+    auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
+    EXPECT_EQ(nullptr, op->countWeight);
+    EXPECT_EQ(nullptr, op->rankingWeight);
+    EXPECT_TRUE(op->provedDensitySegments.empty());
+  }
+  auto refused = make("+wide \"wide excluded\"~2");
+  SkipStatsGuard stats;
+  refused->execute(reader, false); EXPECT_OK(refused);
+  EXPECT_EQ(2, SkipStats::provedDensityCompositionCertificateRejects);
+  EXPECT_EQ(0, SkipStats::exactCountTopKCountSuppliers);
+}
+
+TEST_F(SearchEngineTest, scalarCountsLeaveFieldSortToFundMembershipAndKeepEvictedCounts) {
+  for (bool topKFirst : {false, true}) {
+    SCOPED_TRACE(topKFirst);
+    std::string collection = topKFirst ? "topk_count_sort_fact" : "count_sort_fact";
+    CollectionHelper helper(collection);
+    auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .maxMetadataBytes = 64 * 1024});
+    helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 128; doc++) {
+      docs.push_back(flatdoc("id", std::to_string(doc), "sort_i", (int64_t)(127 - doc),
+          "body_w", doc % 2 ? "other" : "countsorta countsortb"));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto count = [&] {
+      return runWholeCount(helper.getSearchEngine(), collection, [](auto& mr) {
+        return qb::boolean(mr, {qb::match(mr, "body_w", "countsorta"),
+                               qb::match(mr, "body_w", "countsortb")});
+      });
+    };
+    WholeFieldSortRun off;
+    {
+      WholeMembershipPlanGuard disable(true);
+      off = runWholeFieldSort(helper.getSearchEngine(), collection,
+          "countsort", "sort_i", qb::ASC);
+    }
+    EXPECT_EQ(1, count().bypasses);
+    if (topKFirst) {
+      auto built = runWholeTopK(helper.getSearchEngine(), collection,
+          WholeTopKFamily::INTERSECTION, "countsort", 10);
+      EXPECT_EQ(0, built.builds);
+      EXPECT_EQ(1, built.localCounts);
+    } else {
+      EXPECT_EQ(0, count().builds);
+    }
+    EXPECT_EQ(0u, cache->counters().buildAttempts);
+    auto resident = count();
+    EXPECT_EQ(64, resident.found);
+    EXPECT_EQ(0, resident.hits);
+    EXPECT_EQ(1, resident.cardinalityCounts);
+    EXPECT_EQ(1, resident.weightSkips);
+    EXPECT_EQ(1, resident.contextsOmitted);
+    auto absent = runWholeFieldSort(helper.getSearchEngine(), collection,
+        "countsort", "sort_i", qb::ASC);
+    expectSameWholeFieldSort(off, absent);
+    EXPECT_EQ(1, absent.bypasses);
+    EXPECT_EQ(0, absent.builds);
+    auto build = runWholeFieldSort(helper.getSearchEngine(), collection,
+        "countsort", "sort_i", qb::ASC);
+    expectSameWholeFieldSort(off, build);
+    EXPECT_EQ(1, build.builds);
+    auto sorted = runWholeFieldSort(helper.getSearchEngine(), collection,
+        "countsort", "sort_i", qb::ASC);
+    expectSameWholeFieldSort(off, sorted);
+    EXPECT_EQ(1, sorted.hits);
+    EXPECT_EQ(1, sorted.weightSkips);
+    EXPECT_EQ(0, sorted.builds);
+    evictFilterValues(*cache);
+    auto before = cache->counters();
+    auto remembered = count();
+    EXPECT_EQ(64, remembered.found);
+    EXPECT_EQ(1, remembered.cardinalityCounts);
+    EXPECT_EQ(0, remembered.fallbackSuppliers + remembered.builds + remembered.hits);
+    auto after = cache->counters();
+    EXPECT_EQ(before.buildAttempts, after.buildAttempts);
+    EXPECT_EQ(before.assumedCharges, after.assumedCharges);
+    EXPECT_EQ(before.assumedCredits, after.assumedCredits);
+    EXPECT_EQ(before.hits, after.hits);
+  }
+}
+
+TEST_F(SearchEngineTest, countFactsPreflightNeedsEveryDeleteFreeSegment) {
+  CollectionHelper helper("count_preflight");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  auto add = [&](int segment) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 32; i++) {
+      docs.push_back(flatdoc("id", std::to_string(segment) + "_" + std::to_string(i),
+          "body_w", i % 6 == 0 ? "alpha beta" : i % 2 == 0 ? "alpha" : "beta"));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  };
+  auto run = [&] {
+    return runWholeCount(helper.getSearchEngine(), "count_preflight", [](auto& mr) {
+      return qb::boolean(mr, {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta")});
+    });
+  };
+  add(0);
+  run(); run();
+  auto known = run();
+  EXPECT_EQ(6, known.found);
+  EXPECT_EQ(1, known.weightSkips);
+  EXPECT_EQ(1, known.contextsOmitted);
+  EXPECT_EQ(0, known.hits + known.builds + known.fallbackSuppliers);
+  add(1);
+  auto partial = run();
+  EXPECT_EQ(12, partial.found);
+  EXPECT_EQ(0, partial.weightSkips);
+  EXPECT_EQ(1, partial.fallbackSuppliers);
+  EXPECT_EQ(1, run().weightSkips);
+  EXPECT_EQ(0u, cache->counters().buildAttempts);
+  ASSERT_TRUE(helper.deleteById("1_0", UpdateMessage::COMMIT).success);
+  auto deleted = run();
+  EXPECT_EQ(11, deleted.found);
+  EXPECT_EQ(0, deleted.weightSkips);
+  EXPECT_EQ(1, deleted.builds);
+}
+
+TEST_F(SearchEngineTest, boundedNumberConsumersNeverFinanceWholeMembership) {
+  CollectionHelper helper("bounded_scalar");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 96; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+        i % 6 == 0 ? "bounda boundb boundb" : i % 2 == 0 ? "bounda" : "boundb"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](int limit, bool nested = false, bool constant = false) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("bounded_scalar");
+    auto& top = nested ? req->topDocs("outer").allQuery().limit(0).topDocs("q") : req->topDocs("q");
+    top.countLimit(constant ? -1 : 8).limit(limit).fields({"id"}).getScores();
+    top.rawQuery() = wholeTopKQuery(req->mr, WholeTopKFamily::INTERSECTION, "bound", constant);
+    SkipStatsGuard stats;
+    req->execute(false); EXPECT_OK(req);
+    EXPECT_EQ(0, SkipStats::canonicalCountFactsRecorded);
+    const auto* result = nested ? (*req->docList("outer")->ops.find("q"))->docList() : req->docList("q");
+    std::vector<std::pair<std::string, uint32_t>> ranked;
+    if (limit) {
+      const auto& ids = std::get<api::ColStr>(result->columns.at("id").kind).v;
+      const auto& scores = std::get<api::ColFloat>(result->columns.at("_score_").kind).v;
+      for (size_t i = 0; i < ids.size(); i++) ranked.emplace_back(ids[i], std::bit_cast<uint32_t>(scores[i]));
+    }
+    return std::pair{*result->found, ranked};
+  };
+  decltype(run(0)) countOff;
+  decltype(run(10)) rankedOff, nestedOff;
+  {
+    WholeMembershipPlanGuard disabled(true);
+    countOff = run(0);
+    rankedOff = run(10);
+    nestedOff = run(10, true);
+  }
+  for (int i = 0; i < 3; i++) {
+    EXPECT_EQ(countOff, run(0));
+    EXPECT_EQ(rankedOff, run(10));
+    EXPECT_EQ(nestedOff, run(10, true));
+  }
+  EXPECT_EQ(0u, cache->counters().buildAttempts);
+  for (const auto& row : cache->dump(100, nullptr, true)) for (const auto& value : row.values) {
+    EXPECT_EQ(-1, value.rawCardinality);
+    EXPECT_EQ(0, value.owed);
+  }
+  auto wire = localReq(helper.getSearchEngine());
+  seedWholeMembership(helper, wholeTopKQuery(wire->mr, WholeTopKFamily::INTERSECTION, "bound", false));
+  auto before = cache->counters();
+  auto seeded = run(10);
+  auto seededNested = run(10, true);
+  EXPECT_EQ(rankedOff.second, seeded.second);
+  EXPECT_EQ(nestedOff.second, seededNested.second);
+  EXPECT_EQ(16, seeded.first);
+  EXPECT_EQ(16, seededNested.first);
+  EXPECT_EQ(before.buildAttempts, cache->counters().buildAttempts);
+  EXPECT_EQ(before.hits, cache->counters().hits);
+  EXPECT_EQ(before.assumedCharges, cache->counters().assumedCharges);
+  EXPECT_EQ(before.assumedCredits, cache->counters().assumedCredits);
+  run(10, false, true);
+  EXPECT_EQ(before.assumedCredits + 1, cache->counters().assumedCredits);
+}
+
+TEST_F(SearchEngineTest, scalarPreflightCreditsOnlySegmentsThatNeedMembership) {
+  CollectionHelper helper("scalar_hit_credit");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  for (int seg = 0; seg < 3; seg++) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 96; doc++) {
+      std::string body = "pad";
+      if (doc % 2 == 0) body += " alpha";
+      if (doc % 3 == 0) body += " beta";
+      docs.push_back(flatdoc("id", std::to_string(seg) + "_" + std::to_string(doc), "body_w", body));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteById("2_0", UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  auto run = [&](int limit, int64_t countLimit = -1) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("scalar_hit_credit").topDocs("q")
+        .exprQuery("body_w:(+alpha +beta)").countLimit(countLimit).limit(limit);
+    if (limit) top.getScores().fields({"id"});
+    req->execute(false); EXPECT_OK(req);
+    if (countLimit < 0) {
+      EXPECT_EQ(47, req->getMatchCount("q"));
+    }
+    return std::pair{resultIds(*req, "q"), resultScoreMap(*req, "q")};
+  };
+  std::pair<std::vector<std::string>, std::map<std::string, float>> off;
+  {
+    WholeMembershipPlanGuard disabled(true);
+    off = run(10);
+  }
+  run(0); run(0);
+  auto wire = localReq(helper.getSearchEngine());
+  seedWholeMembership(helper, qb::boolean(wire->mr,
+      {qb::match(wire->mr, "body_w", "alpha"), qb::match(wire->mr, "body_w", "beta")}));
+  ASSERT_EQ(3u, cache->counters().builds);
+  uint64_t deletedPrice = 0;
+  for (const auto& entry : cache->dump(100, nullptr)) for (const auto& value : entry.values) {
+    for (const auto& segment : reader->segments()) {
+      if (segment.segInfo.seg_id == value.segId && segment.hasDeletes()) {
+        deletedPrice = (uint64_t)value.productionNanos;
+      }
+    }
+  }
+  for (int limit : {0, 10}) {
+    SkipStatsGuard stats;
+    auto before = cache->counters();
+    auto result = run(limit);
+    if (limit) {
+      EXPECT_EQ(off.first, result.first);
+      expectBitIdenticalScoreMap(off.second, result.second);
+    } else {
+      EXPECT_EQ(0, SkipStats::cacheFirstMembershipWeightSkips);
+    }
+    EXPECT_EQ(before.hits + 1, cache->counters().hits);
+    EXPECT_EQ(before.assumedCredits + 1, cache->counters().assumedCredits);
+    EXPECT_EQ(before.observedCredits, cache->counters().observedCredits);
+    EXPECT_EQ(before.estimatedSavedNanos + deletedPrice, cache->counters().estimatedSavedNanos);
+  }
+  auto before = cache->counters();
+  auto ranked = run(10, 0);
+  EXPECT_EQ(off.first, ranked.first);
+  expectBitIdenticalScoreMap(off.second, ranked.second);
+  EXPECT_EQ(before.hits, cache->counters().hits);
+  EXPECT_EQ(before.assumedCredits, cache->counters().assumedCredits);
+  auto bounded = run(10, 5);
+  EXPECT_EQ(off.first, bounded.first);
+  expectBitIdenticalScoreMap(off.second, bounded.second);
+  // A mixed reader retains weights; a bounded root keeps its ordinary route.
+  EXPECT_EQ(before.assumedCredits, cache->counters().assumedCredits);
+}
+
+TEST_F(SearchEngineTest, trackedCountFirstLearnsWithoutMembership) {
+  CollectionHelper helper("scalar_counts");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 96; doc++) {
+    std::string body = "pad";
+    if (doc % 2 == 0) body += " alpha";
+    if (doc % 3 == 0) body += " beta";
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard switches(QueryPrep::disableCanonicalCountFactsForTests);
+  auto run = [&](int limit, bool facts, int recorded, int read, int counted = 0) {
+    QueryPrep::disableCanonicalCountFactsForTests = !facts;
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("scalar_counts");
+    req->topDocs("q").exprQuery("body_w:(+alpha +beta)").countLimit().getScores()
+        .fields({"id"}).limit(limit);
+    SkipStatsGuard stats;
+    req->execute(false); EXPECT_OK(req);
+    EXPECT_EQ(16, req->getMatchCount("q"));
+    EXPECT_EQ(recorded, SkipStats::canonicalCountFactsRecorded);
+    EXPECT_EQ(read, SkipStats::canonicalCountFactsRead);
+    EXPECT_EQ(counted, SkipStats::wholeTopKCountLocalCounts);
+    if (read) {
+      EXPECT_EQ(0, SkipStats::wholeCountFallbackSuppliers + SkipStats::wholeTopKCountFallbackSuppliers);
+      EXPECT_EQ(0, SkipStats::wholeCountHits + SkipStats::wholeTopKCountHits);
+    }
+    return std::pair{resultIds(*req, "q"), resultScoreMap(*req, "q")};
+  };
+  for (int64_t countLimit : {0, 8}) {
+    auto req = localReq(helper.getSearchEngine()); req->collection("scalar_counts");
+    req->topDocs("q").exprQuery("body_w:(+alpha +beta)")
+        .countLimit(countLimit).getScores().limit(10);
+    SkipStatsGuard stats;
+    req->execute(false); EXPECT_OK(req);
+    EXPECT_EQ(0, SkipStats::canonicalCountFactsRecorded + SkipStats::canonicalCountFactsRead);
+  }
+  auto first = run(10, true, 0, 0);
+  // The tracked request counts apart from ranking and keeps no set.
+  auto counted = run(10, true, 1, 0, 1);
+  EXPECT_EQ(first.first, counted.first);
+  expectBitIdenticalScoreMap(first.second, counted.second);
+  auto known = run(10, true, 0, 1);
+  EXPECT_EQ(first.first, known.first);
+  expectBitIdenticalScoreMap(first.second, known.second);
+  run(0, true, 0, 1);
+  EXPECT_EQ(0u, cache->counters().buildAttempts);
+  EXPECT_EQ(0u, cache->counters().assumedCharges);
+  EXPECT_EQ(0u, cache->counters().assumedCredits);
+  EXPECT_EQ(0u, cache->bytesUsed());
+  // A membership demand for the same key still buys its set.
+  QueryPrep::disableCanonicalCountFactsForTests = true;
+  run(10, false, 0, 0);
+  EXPECT_EQ(1u, cache->counters().buildAttempts);
+  auto before = cache->counters();
+  auto resident = run(10, true, 0, 1);
+  expectBitIdenticalScoreMap(first.second, resident.second);
+  auto after = cache->counters();
+  EXPECT_EQ(before.buildAttempts, after.buildAttempts);
+  EXPECT_EQ(before.hits, after.hits);
+  EXPECT_EQ(before.assumedCredits, after.assumedCredits);
+}
+
+TEST_F(SearchEngineTest, countStagesRecordFactsPerCanonicalSegment) {
+  CollectionHelper helper("composed_scalar_facts");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  for (int seg = 0; seg < 3; seg++) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 96; doc++) {
+      std::string body = "pad";
+      if (doc % 2 == 0) body += " alpha";
+      if (doc % 3 == 0) body += " beta";
+      docs.push_back(flatdoc("id", std::to_string(seg) + "_" + std::to_string(doc), "body_w", body));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteById("2_0", UpdateMessage::COMMIT).success);
+  SearchOverridesGuard forced(TopDocsReq::forceExactCountTopKCompositionForTests);
+  TopDocsReq::forceExactCountTopKCompositionForTests = true;
+  auto run = [&](int records, int reads, int compositions) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("composed_scalar_facts");
+    req->topDocs("q").exprQuery("body_w:(+alpha +beta)").countLimit().getScores().fields({"id"}).limit(10);
+    SkipStatsGuard stats;
+    req->execute(false); EXPECT_OK(req);
+    EXPECT_EQ(47, req->getMatchCount("q"));
+    EXPECT_EQ(records, SkipStats::canonicalCountFactsRecorded);
+    EXPECT_EQ(reads, SkipStats::canonicalCountFactsRead);
+    EXPECT_EQ(compositions, SkipStats::forcedExactCountTopKCompositions);
+    return std::pair{resultIds(*req, "q"), resultScoreMap(*req, "q")};
+  };
+  cache->resize(0);
+  auto off = run(0, 0, 3);
+  cache->resize(1024 * 1024);
+  auto first = run(2, 0, 0);
+  auto known = run(0, 2, 0);
+  EXPECT_EQ(off.first, first.first);
+  EXPECT_EQ(off.first, known.first);
+  expectBitIdenticalScoreMap(off.second, first.second);
+  expectBitIdenticalScoreMap(off.second, known.second);
+  EXPECT_EQ(1u, cache->counters().buildAttempts);
+  EXPECT_EQ(1u, cache->counters().builds);
+}
+
+TEST_F(SearchEngineTest, scalarFactsKeepTheExistingKnownCountRankingFormation) {
+  CollectionHelper helper("scalar_rank_formation");
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.maxEntryBytes = 1024 * 1024, .minSegmentDocs = 0, .maxMetadataBytes = 64 * 1024});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 96; doc++) {
+    std::string body = "pad";
+    if (doc % 2 == 0) body += " alpha";
+    if (doc % 3 == 0) body += " beta beta";
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard switches(QueryPrep::disableCanonicalCountFactsForTests,
+      TopDocsReq::forceExactCountTopKCompositionForTests);
+  TopDocsReq::forceExactCountTopKCompositionForTests = true;
+  auto run = [&](bool facts, int refused, int reads) {
+    QueryPrep::disableCanonicalCountFactsForTests = !facts;
+    auto req = localReq(helper.getSearchEngine()); req->collection("scalar_rank_formation");
+    req->topDocs("q").exprQuery("body_w:(+(alpha beta) pad)")
+        .countLimit().getScores().fields({"id"}).limit(10);
+    SkipStatsGuard stats;
+    req->execute(false); EXPECT_OK(req);
+    EXPECT_EQ(64, req->getMatchCount("q"));
+    EXPECT_EQ(refused, SkipStats::forcedExactCountTopKCertificateRejects);
+    EXPECT_EQ(reads, SkipStats::canonicalCountFactsRead);
+    return std::pair{resultIds(*req, "q"), resultScoreMap(*req, "q")};
+  };
+  run(false, 1, 0);
+  run(false, 0, 0);
+  EXPECT_EQ(1u, cache->counters().builds);
+  cache->resize(1);
+  auto oldKnown = run(false, 0, 0);
+  auto fact = run(true, 0, 1);
+  EXPECT_EQ(oldKnown.first, fact.first);
+  expectBitIdenticalScoreMap(oldKnown.second, fact.second);
+  EXPECT_EQ(1u, cache->counters().builds);
+}
+
+// max_parallel picks where work runs, never what it returns: adaptive (0,
+// with a 1 ns grain so it publishes) and every sibling (-1) must render the
+// same response as serial inline (-2). (1 differs from -2 only in which thread
+// runs the request.) Each row states whether 0 can publish, so a row cannot
+// pass on another row's or another mode's spawns.
+TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
+  CollectionHelper helper("max_parallel");
+  helper.getIndexWriter()->setMergeFactor(100);
+  SchemaBuilder schema;
+  auto& vector = schema.field("v_v");
+  vector.type = api::FieldDef::FieldClass::VECTOR;
+  vector.column = true;
+  vector.dims = 2;
+  vector.metric = api::VectorMetric::L2;
+  schema.set(helper.collection());
+  const char* words[] = {"alpha", "alpha beta", "beta gamma", "alpha gamma beta", "gamma"};
+  for (int seg = 0; seg < 5; seg++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 80; i++) {
+      int64_t n = seg * 80 + i;
+      docs.push_back(flatdoc("id", std::to_string(n), "body_w", words[(n * 7) % 5],
+          "cat_s", "c" + std::to_string(n % 6), "key_s", "k" + std::to_string(n % 13), "n_i", n,
+          "v_v", std::vector<float>{(float)(n % 17), (float)(n % 11)}));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_EQ(5u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  struct Run { std::string rendered; int64_t spawns; };
+  auto run = [&](std::string_view body, int32_t maxParallel, size_t docs) {
+    TaskSpawnCounter spawns;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->collection("max_parallel").execute(maxParallel);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(1u, req->responses.size());
+    if (!req->ok() || req->responses.size() != 1) return Run{"", spawns.count()};
+    EXPECT_EQ(docs, req->getDocs().size());
+    glz::generic_sorted_u64 json;
+    EXPECT_FALSE(glz::read_json(json, renderSearchResponseBody(req->responses[0]->proto)));
+    return Run{glz::write_json(json).value(), spawns.count()};
+  };
+  struct Case { std::string_view body; bool adaptive; size_t docs; std::vector<std::string_view> shows; };
+  // count_limit 0 keeps score-ranked lists on the shared-bound (PRUNED) path,
+  // independent of the filter cache. An exact count fans out too when scores
+  // rank the list; field sorts, collapse and diversify stay serial under 0.
+  // kNN scan units fan out.
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  for (const Case& c : std::initializer_list<Case>{
+      {R"j({"query":"body_w:alpha","get_scores":true,"count_limit":0,"fields":["id"],"limit":15})j", true, 15, {"_score_"}},
+      {R"j({"query":"body_w:alpha body_w:gamma","get_scores":true,"count_limit":0,"fields":["id"],"limit":15})j", true, 15, {"_score_"}},
+      {R"j({"query":"body_w:alpha AND body_w:beta","get_scores":true,"count_limit":0,"fields":["id"],"limit":15})j", true, 15, {"_score_"}},
+      {R"j({"query":"body_w:\"alpha beta\"","get_scores":true,"count_limit":0,"fields":["id"],"limit":15})j", true, 15, {"_score_"}},
+      {R"j({"query":"body_w:beta","limit":0,"count_limit":-1,"ops":{
+          "cats":{"field_facet":{"field":"cat_s","limit":-1}},
+          "ranges":{"range_facet":{"field":"n_i","start":0,"end":400,"gap":50}},
+          "total":{"expr_op":"sum(n_i)"}}})j", true, 0, {"\"found\":240",
+          "\"cats\":{\"buckets\":[{\"count\":41,\"val\":\"c3\"}",
+          "\"ranges\":{\"buckets\":[{\"count\":30,\"val\":[0,50]}", "\"total\":48040"}},
+      {R"j({"query":"body_w:alpha","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":240"}},
+      {R"j({"query":"body_w:\"alpha beta\"","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":80"}},
+      {R"j({"query":"body_w:alpha body_w:gamma","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":400"}},
+      {R"j({"query":"body_w:beta AND NOT body_w:gamma","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":80"}},
+      {R"j({"query":"n_i:[30 TO 350]","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":321"}},
+      {R"j({"query":"n_i:[30 TO 350]","sort":"n_i desc","count_limit":-1,"fields":["id","n_i"],"limit":15})j", false, 15, {"\"found\":321"}},
+      {R"j({"query":"body_w:gamma","collapse":"key_s","sort":"n_i asc","count_limit":-1,"fields":["id"],"limit":8})j", false, 8, {"\"found\":"}},
+      {R"j({"query":"body_w:alpha body_w:gamma","diversify":{"field":"key_s","max_per_key":1},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":8})j", false, 8, {"\"found\":13,\"found_groups\":13"}},
+      {R"j({"query":"body_w:\"alpha beta\"","diversify":{"field":"key_s","max_per_key":1},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":8})j", false, 8, {"\"found\":13,\"found_groups\":13"}},
+      {R"j({"query":{"knn":{"field":"v_v","query":[3,4],"k":12}},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":12})j", true, 12, {"_score_"}}}) {
+    SCOPED_TRACE(c.body);
+    auto serial = run(c.body, -2, c.docs);
+    EXPECT_EQ(0, serial.spawns);
+    for (auto shows : c.shows) EXPECT_NE(std::string::npos, serial.rendered.find(shows)) << shows << " in " << serial.rendered;
+    auto adaptive = run(c.body, 0, c.docs);
+    EXPECT_EQ(c.adaptive, adaptive.spawns > 0) << adaptive.spawns;
+    EXPECT_EQ(serial.rendered, adaptive.rendered);
+    auto every = run(c.body, -1, c.docs);
+    EXPECT_GT(every.spawns, 0);
+    EXPECT_EQ(serial.rendered, every.rendered);
+  }
+}
+
+// A large segment's counts, domains and metrics are taken in document ranges.
+// No mode may change a result, and counts must equal the unsplit ones.
+TEST_F(SearchEngineTest, segmentRangesNeverChangeResults) {
+  SearchOverridesGuard guard(segmentPartDocs);
+  CollectionHelper helper("segment_ranges");
+  // Remembered counts and sets would answer the repeated requests.
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+  std::mt19937 rng(7);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 30001; i++) {
+    std::string body = "all";
+    if (rng() % 2) body += " aa";
+    if (rng() % 3 == 0) body += " bb";
+    if (rng() % 3 == 0) body += " aa bb";
+    if (i > 29500) body += " tail";
+    if (i % 41 == 0) body += " few";  // so few that their set is an array
+    double price = std::exp((double)(rng() % 1000) / 90.0);
+    if (rng() % 5 == 0) {  // no values
+      docs.push_back(flatdoc("id", std::to_string(i), "body_t", body, "n_i", (int64_t)(rng() % 100000)));
+    } else {
+      docs.push_back(flatdoc("id", std::to_string(i), "body_t", body, "n_i", (int64_t)(rng() % 100000),
+          "price_d", price, "m_is", std::vector<int64_t>{(int64_t)(rng() % 50), (int64_t)(rng() % 9000)}));
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  struct Run { std::string rendered; int64_t spawns; };
+  auto run = [&](std::string_view body, int32_t maxParallel) {
+    TaskSpawnCounter spawns;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->collection("segment_ranges").execute(maxParallel);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (!req->ok() || req->responses.size() != 1) return Run{"", spawns.count()};
+    glz::generic_sorted_u64 json;
+    EXPECT_FALSE(glz::read_json(json, renderSearchResponseBody(req->responses[0]->proto)));
+    return Run{glz::write_json(json).value(), spawns.count()};
+  };
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  // Whether a request is split (-1 publishes ranges of the only segment), and
+  // whether its result may round differently from an unsplit fold.
+  struct Case { std::string_view body; bool split; bool rounds; int32_t partDocs = 4096; };
+  auto check = [&] {
+    for (const Case& c : std::initializer_list<Case>{
+        {R"j({"query":"body_t:aa body_t:bb","limit":0,"count_limit":-1})j", true, false},
+        {R"j({"query":"body_t:aa AND body_t:bb","limit":0,"count_limit":-1})j", true, false},
+        {R"j({"query":"body_t:\"aa bb\"","limit":0,"count_limit":-1})j", true, false},
+        {R"j({"query":"body_t:\"bb aa\"","limit":5,"count_limit":-1,"get_scores":true,"fields":["id"]})j", true, false},
+        {R"j({"query":"body_t:aa body_t:bb","limit":5,"count_limit":-1,"get_scores":true,"fields":["id"]})j", true, false},
+        {R"j({"query":"body_t:tail body_t:zz","limit":0,"count_limit":-1})j", false, false},
+        {R"j({"query":"body_t:aa body_t:bb","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"},
+            "m":{"expr_op":"max(max(m_is))"},"c":{"expr_op":"sum(count(m_is))"},"f":{"field_facet":{"field":"m_is","limit":3}}}})j", true, false},
+        {R"j({"query":"body_t:\"aa bb\"","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"},
+            "lo":{"expr_op":"min(price_d)"}}})j", true, false},
+        {R"j({"query":"body_t:tail","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"}}})j", false, false},
+        {R"j({"query":"*:*","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i * 2)"},"m":{"expr_op":"sum(max(m_is))"},
+            "u":{"expr_op":"cardinality(n_i)"}}})j", true, false},
+        {R"j({"query":"*:*","limit":0,"count_limit":-1,"ops":{"s":{"expr_op":"sum(price_d)"},"a":{"expr_op":"avg(price_d * n_i)"},
+            "n":{"expr_op":"sum(n_i)"}}})j", true, true},
+        {R"j({"query":"*:*","limit":0,"count_limit":-1,"ops":{"bad":{"expr_op":"sum(exp(price_d))"},"n":{"expr_op":"sum(n_i)"}}})j", true, false},
+        {R"j({"query":"body_t:aa","limit":0,"count_limit":-1,"ops":{"s":{"expr_op":"sum(price_d)"},"a":{"expr_op":"avg(price_d * n_i)"}}})j",
+            true, true},
+        {R"j({"query":"body_t:few","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"},"lo":{"expr_op":"min(price_d)"},
+            "m":{"expr_op":"sum(max(m_is))"}}})j", true, false, 64}}) {
+      SCOPED_TRACE(c.body);
+      segmentPartDocs = 1 << 17;
+      auto whole = run(c.body, -1);
+      segmentPartDocs = c.partDocs;
+      auto serial = run(c.body, -2);
+      auto every = run(c.body, -1);
+      EXPECT_EQ(0, serial.spawns);
+      EXPECT_EQ(c.split, every.spawns > whole.spawns) << every.spawns << " after " << whole.spawns;
+      EXPECT_NE("", serial.rendered);
+      EXPECT_EQ(serial.rendered, every.rendered);
+      EXPECT_EQ(serial.rendered, run(c.body, 0).rendered);
+      EXPECT_EQ(serial.rendered, run(c.body, 1).rendered);
+      if (!c.rounds) { EXPECT_EQ(whole.rendered, serial.rendered); }
+    }
+  };
+  check();
+  std::vector<std::string> gone;
+  for (int i = 0; i < 30001; i += 7) gone.push_back(std::to_string(i));
+  ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+  check();
+}
+
+// A failure elsewhere in the request drops the unstarted ranges of a split
+// count. What was counted by then must not be remembered for the query.
+TEST_F(SearchEngineTest, cancelledSplitCountIsNotRemembered) {
+  SearchOverridesGuard guard(segmentPartDocs);
+  segmentPartDocs = 4096;
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 8);
+  CollectionHelper helper("cancelled_count");
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  int n = 0;
+  for (int size : {30001, 50, 50}) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < size; i++, n++) {
+      docs.push_back(flatdoc("id", std::to_string(n), "body_t", std::string(i % 2 ? "aa" : "bb") + (i % 3 ? " cc" : " dd")));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  SkipStatsGuard stats;  // emits topDocsCollector
+  auto count = [&](int32_t maxParallel) -> int64_t {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("cancelled_count").topDocs("q").exprQuery("body_t:(aa cc)").countLimit().limit(0);
+    req->execute(maxParallel);
+    return req->ok() ? req->getMatchCount("q") : -1;
+  };
+  int64_t expected = count(1);  // The query is now known to the cache.
+  ASSERT_GT(expected, 0);
+
+  // The large segment starts its count only once another segment has failed.
+  std::atomic<bool> entered = false, cancelled = false;
+  Signal::listen("topDocsCollector", [&](void* payload, void*, void*) -> void* {
+    bool large = static_cast<SkipStats::CollectorSelection*>(payload)->maxDoc > 50;
+    if (large) entered = true;
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto ready = [&] { return large ? oneapi::tbb::is_current_task_group_canceling() : entered.load(); };
+    while (!ready() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    if (!large) throw RequestError("another segment failed");
+    cancelled = ready();
+    return nullptr;
+  });
+  int64_t failed = count(-1);
+  Signal::unlisten("topDocsCollector");
+  EXPECT_EQ(-1, failed);
+  EXPECT_TRUE(cancelled);
+  EXPECT_EQ(expected, count(1));
+  EXPECT_EQ(expected, count(0));
 }

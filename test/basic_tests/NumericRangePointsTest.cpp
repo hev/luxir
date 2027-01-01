@@ -4,26 +4,33 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
+#include <format>
+#include <random>
 #include <array>
 #include <cstdint>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
 
 #include "luxir/index/PointsWriter.h"
+#include "luxir/query/BooleanWeight.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/PointsReader.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
+
 
 namespace {
 
@@ -42,18 +49,10 @@ struct QueryState {
       : context(pool, reader), query(field, lo, hi),
         weight(static_cast<NumericPredicateQuery::Weight*>(
             query.createWeight(context, 0))) {}
-};
 
-struct ExactSetQueryState {
-  Query::Context context;
-  NumericPredicateQuery query;
-  NumericPredicateQuery::Weight* weight;
-
-  ExactSetQueryState(
-      MemPool& pool, IndexReader& reader, std::string_view field,
-      std::span<const int64_t> values,
-      std::span<const PointsReader::ValueRange> intervals)
-      : context(pool, reader), query(field, values, intervals),
+  QueryState(MemPool& pool, IndexReader& reader, std::string_view field,
+             std::span<const PointsReader::ValueRange> intervals)
+      : context(pool, reader), query(field, intervals, &pool),
         weight(static_cast<NumericPredicateQuery::Weight*>(
             query.createWeight(context, 0))) {}
 };
@@ -151,25 +150,16 @@ std::optional<int64_t> weightConstantCount(IndexReader& reader,
   });
 }
 
-std::optional<SegFieldInfo> tryFieldInfo(IndexReader::Segment& segment,
-                                         std::string_view field) {
-  MemPool pool;
-  auto* fields = segment.postingsReader().fieldInfo(field);
-  if (!fields) return std::nullopt;
-  const auto& info = *fields;
-  return {info};
-}
-
-SegFieldInfo fieldInfo(IndexReader::Segment& segment, std::string_view field) {
-  auto info = tryFieldInfo(segment, field);
+const DecodedFieldRecord& fieldInfo(IndexReader::Segment& segment, std::string_view field) {
+  const auto* info = segment.postingsReader().fieldInfo(field);
   if (!info) throw std::runtime_error("missing test field");
   return *info;
 }
 
 std::vector<PointsReader::Point> readPoints(IndexReader::Segment& segment,
                                              std::string_view field) {
-  SegFieldInfo info = fieldInfo(segment, field);
-  if (info.pointsMetaOff == 0) return {};
+  const auto& info = fieldInfo(segment, field);
+  if (!info.points()) return {};
   PointsReader points(segment.postingsReader(), info);
   points.validate();
   return points.readAll();
@@ -265,6 +255,368 @@ void expectShapeAndScorer(IndexReader& reader, std::string_view field,
 
 class NumericRangePointsTest : public LuxirTest {};
 
+TEST_F(NumericRangePointsTest, rejectedPointsBudgetDoesNotCacheTheLowerBound) {
+  constexpr int32_t N = 65536;
+  CollectionHelper helper;
+  const RangeField fields[] = {{"points"}};
+  setRangeSchema(helper, fields);
+  std::vector<int64_t> values(N);
+  std::iota(values.begin(), values.end(), 0);
+  SplitMix64 rng(0x5eed);
+  for (int32_t i = N; i > 1; i--) std::swap(values[(size_t)i - 1], values[(size_t)rng.rint(i)]);
+  auto writer = helper.getIndexWriter();
+  auto& inverter = writer->obtainInverter();
+  for (int64_t value : values) {
+    inverter.startDoc();
+    inverter.getIndexHandler("points").index(inverter, value);
+    inverter.finishDoc();
+  }
+  writer->releaseInverter(inverter, true);
+  helper.commit();
+  auto reader = writer->snapshots.readers.getReader();
+  MemPool pool;
+  QueryState state(pool, *reader, "points", N / 4, 3 * N / 4 - 1);
+  auto* supplier = state.weight->scorerSupplier(pool, reader->segments()[0]);
+  ASSERT_NE(nullptr, supplier);
+  // Tiny rejects by the lower bound. Medium needs the exact FOR price and
+  // still verifies. Large selects points; repeating exercises the exact cache.
+  for (int candidates : {100, N / 100, N / 10, N / 100}) {
+    auto context = supplier->makePlanContext(Query::Demand::fromLeadCost(candidates));
+    context.membershipConsumption = Query::MembershipConsumption::CANDIDATES;
+    auto shape = supplier->describeScorer(context);
+    EXPECT_EQ(candidates == N / 10 ? Query::ReportedTwoPhase::NO : Query::ReportedTwoPhase::YES,
+              shape.reportedTwoPhase);
+  }
+}
+
+TEST_F(NumericRangePointsTest, postingsWalkUsesTheZoneBudget) {
+  constexpr int32_t N = 8192;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  for (auto name : {"sorted", "collisions", "shuffled", "multi"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::INT;
+    field.index = api::FieldDef::IndexMode::MATCH;
+    field.multi = name == std::string_view("multi")
+        ? api::FieldDef::MultiMode::DEFAULT : api::FieldDef::MultiMode::SINGLE;
+  }
+  schema.set(helper.collection());
+  std::vector<int64_t> shuffled(N);
+  std::iota(shuffled.begin(), shuffled.end(), 0);
+  SplitMix64 rng(0x5eed);
+  for (int32_t i = N; i > 1; i--) std::swap(shuffled[(size_t)i - 1], shuffled[(size_t)rng.rint(i)]);
+  auto writer = helper.getIndexWriter();
+  auto& inverter = writer->obtainInverter();
+  for (int32_t doc = 0; doc < N; doc++) {
+    inverter.startDoc();
+    inverter.getIndexHandler("sorted").index(inverter, (int64_t)doc);
+    int64_t collision = doc >= N / 4 && doc < N / 4 + 16 ? N / 4 : doc;
+    inverter.getIndexHandler("collisions").index(inverter, collision * 1000);
+    inverter.getIndexHandler("shuffled").index(inverter, shuffled[(size_t)doc]);
+    const int64_t multi[] = {doc, doc + N};
+    inverter.getIndexHandler("multi").index(inverter, std::span<const int64_t>(multi));
+    inverter.finishDoc();
+  }
+  writer->releaseInverter(inverter, true);
+  helper.commit();
+  auto reader = writer->snapshots.readers.getReader();
+  for (std::string_view name : {"sorted", "collisions", "shuffled", "multi"}) {
+    int64_t scale = name == "collisions" ? 1000 : 1;
+    int64_t lo = N / 4 * scale, hi = (3 * N / 4 - 1) * scale;
+    auto& segment = reader->segments()[0];
+    const auto& columnInfo = *reader->field(name).at(segment.ord);
+    IntColReader column(segment.postingsReader(), columnInfo);
+    if (name == "shuffled") {
+      EXPECT_EQ(0, column.leafMeta().summarizeRange(lo, hi).insideLower);
+    }
+    EXPECT_EQ(name == "multi", column.multiValued());
+    for (bool forced : {false, true}) {
+      SkipStatsScope stats;
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      NumericPredicateQuery query(name, lo, hi);
+      if (forced) query.forcedArm = NumericPredicateQuery::ScorerArm::POSTINGS;
+      auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+      ASSERT_NE(nullptr, supplier);
+      if (forced) {
+        EXPECT_EQ(N / 2 - (name == "collisions" ? 15 : 0), SkipStats::numericPredicatePostingsTerms);
+      } else if (name == "multi") {
+        EXPECT_GT(SkipStats::numericPredicatePostingsTerms, 0);
+      } else {
+        EXPECT_EQ(0, SkipStats::numericPredicatePostingsTerms);
+      }
+      EXPECT_EQ(N / 2, collect(buildScorerForTests(pool, *supplier, INT64_MAX)).size());
+    }
+  }
+}
+
+TEST_F(NumericRangePointsTest, plansAndBuildsTheRequestedArm) {
+  using Arm = NumericPredicateQuery::ScorerArm;
+  constexpr int32_t N = 4096;
+  constexpr int32_t MATCHES = N * 9 / 10;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  for (auto name : {"points", "postings", "column", "multi", "crossing", "constant"}) {
+    auto& f = schema.field(name);
+    f.type = api::FieldDef::FieldClass::INT;
+    f.index = name == std::string_view("points") || name == std::string_view("multi")
+        ? api::FieldDef::IndexMode::RANGE
+        : name == std::string_view("postings") || name == std::string_view("constant")
+            ? api::FieldDef::IndexMode::MATCH : api::FieldDef::IndexMode::NONE;
+    f.multi = name == std::string_view("multi")
+        ? api::FieldDef::MultiMode::DEFAULT : api::FieldDef::MultiMode::SINGLE;
+  }
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  auto& inverter = writer->obtainInverter();
+  for (int32_t doc = 0; doc < N; doc++) {
+    inverter.startDoc();
+    for (auto name : {"points", "postings", "column"}) {
+      inverter.getIndexHandler(name).index(inverter, (int64_t)(doc < MATCHES));
+    }
+    const int64_t values[] = {0, 1};
+    inverter.getIndexHandler("multi").index(inverter, std::span<const int64_t>(values));
+    inverter.getIndexHandler("crossing").index(inverter, (int64_t)(doc % 3));
+    inverter.getIndexHandler("constant").index(inverter, (int64_t)1);
+    inverter.getIndexHandler("body_w").index(
+        inverter, std::string_view(doc % 100 == 0 ? "lead" : "all"));
+    inverter.finishDoc();
+  }
+  writer->releaseInverter(inverter, true);
+  helper.commit();
+  auto reader = writer->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+
+  for (auto arm : {Arm::POINTS, Arm::COMPLEMENT, Arm::SPARSE_VERIFY,
+                   Arm::POSTINGS, Arm::ZONE_MAP, Arm::SCAN}) {
+    auto counter = [&] {
+      switch (arm) {
+        case Arm::POINTS: return SkipStats::numericPredicatePointsArms;
+        case Arm::COMPLEMENT: return SkipStats::numericPredicateComplementArms;
+        case Arm::SPARSE_VERIFY: return SkipStats::numericPredicateSparseVerifyArms;
+        case Arm::POSTINGS: return SkipStats::numericPredicatePostingsArms;
+        case Arm::ZONE_MAP: return SkipStats::numericPredicateZoneArms;
+        case Arm::SCAN: return SkipStats::numericPredicateScanArms;
+      }
+      std::unreachable();
+    };
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    NumericPredicateQuery query(arm == Arm::POSTINGS ? "postings" : "points", 1, 1);
+    query.forcedArm = arm;
+    auto* weight = query.createWeight(context, 0);
+    auto* supplier = weight->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    EXPECT_EQ(Query::CountHow::ITERATE, weight->countShortcut(segment, nullptr).how);
+    for (auto consumption : {Query::MembershipConsumption::CANDIDATES,
+                             Query::MembershipConsumption::WINDOWS,
+                             Query::MembershipConsumption::EITHER}) {
+      for (int64_t candidates : {(int64_t)1, (int64_t)N}) {
+        auto planContext = supplier->makePlanContext(Query::Demand::fromLeadCost(candidates));
+        planContext.membershipConsumption = consumption;
+        SkipStatsScope stats;
+        auto* scorer = supplier->resolve(pool, planContext)->build(pool);
+        int32_t count = 0;
+        for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
+          EXPECT_EQ(count++, doc);
+        }
+        EXPECT_EQ(MATCHES, count);
+        EXPECT_EQ(1, counter());
+      }
+    }
+    for (bool constantCount : {false, true}) {
+      SkipStatsScope stats;
+      Query::ScorerSupplier::BulkScorerContext bulkContext;
+      bulkContext.requireConstantCount = constantCount;
+      auto plan = supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, bulkContext);
+      if (constantCount || arm == Arm::SPARSE_VERIFY) {
+        EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::NO, plan.available);
+        EXPECT_EQ(0, counter());
+      } else {
+        ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+        EXPECT_FALSE(plan.hasConstantCount());
+        auto* bulk = supplier->buildBulk(pool, plan);
+        int64_t count = 0;
+        for (int32_t cursor = 0; cursor < N;) {
+          cursor = bulk->countNextWindow(count, nullptr, nullptr, cursor, N);
+        }
+        EXPECT_EQ(MATCHES, count);
+        EXPECT_EQ(1, counter());
+      }
+    }
+    // Exercise the real parent planner, including its scalar-count probes.
+    TermQuery lead("body_w", "lead");
+    std::array<Query*, 1> required{&lead}, filters{&query};
+    BooleanQuery filtered(required, {}, {}, filters);
+    auto* parent = filtered.createWeight(context, 0)->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, parent);
+    SkipStatsScope stats;
+    auto bulkPlan = parent->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {});
+    int64_t count = 0;
+    if (bulkPlan.available == Query::ScorerSupplier::BulkAnswer::YES) {
+      auto* bulk = parent->buildBulk(pool, bulkPlan);
+      for (int32_t cursor = 0; cursor < N;) {
+        cursor = bulk->countNextWindow(count, nullptr, nullptr, cursor, N);
+      }
+    } else {
+      auto* scorer = buildScorerForTests(pool, *parent, INT64_MAX);
+      while (scorer->next() != PostingsReader::END) count++;
+    }
+    EXPECT_EQ((MATCHES + 99) / 100, count);
+    EXPECT_EQ(1, counter());
+  }
+
+  auto trySupplier = [&](std::string_view field, Arm arm) {
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    NumericPredicateQuery query(field, 1, 1);
+    query.forcedArm = arm;
+    query.createWeight(context, 0)->scorerSupplier(pool, segment);
+  };
+  for (auto [field, arm] : {std::pair{"column", Arm::POINTS}, {"points", Arm::POSTINGS},
+                           {"postings", Arm::POINTS}, {"multi", Arm::COMPLEMENT},
+                           {"crossing", Arm::ZONE_MAP}, {"missing", Arm::SCAN}}) {
+    EXPECT_THROW(trySupplier(field, arm), std::invalid_argument);
+  }
+  // All-match equality and a two-term union still execute postings.
+  for (auto field : {"constant", "postings"}) {
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    NumericPredicateQuery query(field, field == std::string_view("constant") ? 1 : 0, 1);
+    query.forcedArm = Arm::POSTINGS;
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    SkipStatsScope stats;
+    auto* scorer = buildScorerForTests(pool, *supplier, INT64_MAX);
+    int32_t count = 0;
+    while (scorer->next() != PostingsReader::END) count++;
+    EXPECT_EQ(N, count);
+    EXPECT_EQ(1, SkipStats::numericPredicatePostingsArms);
+  }
+}
+
+// A scan reads whole segments in windows, and leaves consumers that need less
+// of the column to its pull.
+TEST_F(NumericRangePointsTest, scanFillsWindowsForWholeSegments) {
+  constexpr int32_t N = 3 * IntColReader::BLOCK_SIZE + 77;
+  CollectionHelper helper;
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(
+      FilterCacheConfig{.maxBytes = 0});
+  auto writer = helper.getIndexWriter();
+  auto& inverter = writer->obtainInverter();
+  SplitMix64 rng(0x5ca9);
+  std::vector<std::vector<int64_t>> values(N), wide(N), pairs(N), gaps(N);
+  for (int32_t doc = 0; doc < N; doc++) {
+    values[(size_t)doc] = {rng.rint(1000)};
+    wide[(size_t)doc] = {rng.rint(1000) << 40};
+    pairs[(size_t)doc] = {rng.rint(1000), rng.rint(1000)};
+    if (rng.rint(10) != 0) gaps[(size_t)doc] = {rng.rint(1000)};
+    inverter.startDoc();
+    inverter.getIndexHandler("value_i").index(inverter, values[(size_t)doc][0]);
+    inverter.getIndexHandler("wide_i").index(inverter, wide[(size_t)doc][0]);
+    inverter.getIndexHandler("pairs_is").index(inverter, std::span<const int64_t>(pairs[(size_t)doc]));
+    if (!gaps[(size_t)doc].empty()) inverter.getIndexHandler("gaps_i").index(inverter, gaps[(size_t)doc][0]);
+    inverter.getIndexHandler("body_w").index(
+        inverter, std::string_view(doc % 200 == 0 ? "rare half" : doc % 2 == 0 ? "half" : "odd"));
+    inverter.finishDoc();
+  }
+  writer->releaseInverter(inverter, true);
+  helper.commit();
+  auto reader = writer->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+
+  RAMBitDocSet bits(N);
+  std::vector<int32_t> few;
+  for (int32_t doc = 0; doc < N; doc++) {
+    if (doc % 3 != 0) bits.mutableBits().set(doc);
+    if (doc % 500 == 7) few.push_back(doc);
+  }
+  ArrDocSet array(std::move(few));
+  for (auto [lo, hi] : {std::pair{100, 599}, {5, 994}, {500, 500}}) {
+    auto expected = oracle(values, lo, hi);
+    EXPECT_EQ(expected, materialized(*reader, "value_i", lo, hi));
+    EXPECT_EQ(oracle(wide, (int64_t)lo << 40, (int64_t)hi << 40),
+              materialized(*reader, "wide_i", (int64_t)lo << 40, (int64_t)hi << 40));
+    EXPECT_EQ(oracle(pairs, lo, hi), materialized(*reader, "pairs_is", lo, hi));
+    EXPECT_EQ(oracle(gaps, lo, hi), materialized(*reader, "gaps_i", lo, hi));
+    for (DocSet* domain : {(DocSet*)&bits, (DocSet*)&array}) {
+      auto kept = expected;
+      std::erase_if(kept, [&](int32_t doc) { return !domain->get(doc); });
+      EXPECT_EQ(kept, materialized(*reader, "value_i", lo, hi, domain));
+      MemPool pool;
+      QueryState state(pool, *reader, "value_i", lo, hi);
+      EXPECT_EQ((int64_t)kept.size(), QueryPrep::countSegment(
+          pool, state.weight->scorerSupplier(pool, segment), domain, N));
+    }
+  }
+
+  using Use = Query::ExecutionUse;
+  using Context = Query::ScorerSupplier::BulkScorerContext;
+  auto plans = [&](std::string_view field, Use use, const Context& bulkContext) {
+    MemPool pool;
+    QueryState state(pool, *reader, field, 100, 599);
+    return state.weight->scorerSupplier(pool, segment)->planBulk(use, bulkContext).available
+        == Query::ScorerSupplier::BulkAnswer::YES;
+  };
+  EXPECT_TRUE(plans("value_i", Use::COUNT_WINDOWS, {}));
+  EXPECT_FALSE(plans("value_i", Use::SCORED_WINDOWS, {}));
+  EXPECT_FALSE(plans("pairs_is", Use::COUNT_WINDOWS, {}));
+  EXPECT_FALSE(plans("gaps_i", Use::COUNT_WINDOWS, {}));
+  Context stops, rare, common;
+  stops.prefixSpan = N / 2;
+  rare.siblingCost = N / 200;
+  common.siblingCost = N / 8;
+  EXPECT_FALSE(plans("value_i", Use::COUNT_WINDOWS, stops));
+  EXPECT_FALSE(plans("value_i", Use::COUNT_WINDOWS, rare));
+  EXPECT_TRUE(plans("value_i", Use::COUNT_WINDOWS, common));
+
+  // A Boolean of filters reads each of them whole, so a rare one decides.
+  for (auto [name, step, bulk] : {std::tuple{"rare", 200, false}, {"half", 2, true}}) {
+    SCOPED_TRACE(name);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    TermQuery term("body_w", name);
+    NumericPredicateQuery range("value_i", 100, 599);
+    std::array<Query*, 2> filters{&term, &range};
+    BooleanQuery query({}, {}, {}, filters);
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    EXPECT_EQ(bulk, supplier->planBulk(Use::COUNT_WINDOWS, {}).available
+        == Query::ScorerSupplier::BulkAnswer::YES);
+    auto kept = oracle(values, 100, 599);
+    std::erase_if(kept, [step = step](int32_t doc) { return doc % step != 0; });
+    EXPECT_EQ((int64_t)kept.size(), QueryPrep::countSegment(pool, supplier, nullptr, N));
+  }
+}
+
+// Deletes rule out the counts known without reading, so the scan counts.
+TEST_F(NumericRangePointsTest, scanCountsWindowsUnderDeletes) {
+  constexpr int32_t N = IntColReader::BLOCK_SIZE + 77;
+  CollectionHelper helper;
+  SplitMix64 rng(0xde1e7e);
+  std::vector<Doc> docs;
+  std::vector<std::string> deleted;
+  int64_t expected = 0;
+  for (int32_t doc = 0; doc < N; doc++) {
+    int64_t value = rng.rint(1000);
+    docs.push_back(flatdoc("id", std::to_string(doc), "value_i", value));
+    if (doc % 7 == 3) deleted.push_back(std::to_string(doc));
+    else expected += 100 <= value && value <= 599;
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments()[0];
+  ASSERT_TRUE(segment.hasDeletes());
+  MemPool pool;
+  QueryState state(pool, *reader, "value_i", 100, 599);
+  SkipStatsScope stats;
+  EXPECT_EQ(expected, QueryPrep::countSegment(
+      pool, state.weight->scorerSupplier(pool, segment), segment.liveDocSet(), segment.maxDoc()));
+  EXPECT_EQ(1, SkipStats::numericPredicateScanArms);
+  EXPECT_EQ(1, SkipStats::scalarCountWindows);
+}
+
 TEST_F(NumericRangePointsTest, exactSetUsesCoalescedPointRunsForCostAndShape) {
   constexpr int32_t N = 1400;
   CollectionHelper helper;
@@ -283,12 +635,10 @@ TEST_F(NumericRangePointsTest, exactSetUsesCoalescedPointRunsForCostAndShape) {
   writer->commit();
   auto reader = writer->snapshots.readers.getReader();
 
-  const std::array<int64_t, 5> values{1022, 1023, 1024, 1025, 1300};
   const std::array<PointsReader::ValueRange, 2> intervals{{
       {1022, 1025}, {1300, 1300}}};
   MemPool pool;
-  ExactSetQueryState state(
-      pool, *reader, "point_set", values, intervals);
+  QueryState state(pool, *reader, "point_set", intervals);
   auto& segment = reader->segments()[0];
   auto* supplier = state.weight->scorerSupplier(pool, segment);
   ASSERT_NE(nullptr, supplier);
@@ -308,8 +658,7 @@ TEST_F(NumericRangePointsTest, exactSetUsesCoalescedPointRunsForCostAndShape) {
             collect(scorer));
 
   MemPool sparsePool;
-  ExactSetQueryState sparseState(
-      sparsePool, *reader, "point_set", values, intervals);
+  QueryState sparseState(sparsePool, *reader, "point_set", intervals);
   auto* sparseSupplier = sparseState.weight->scorerSupplier(sparsePool, segment);
   Query::PlanContext sparseContext;
   sparseContext.demand = Query::Demand::fromLeadCost(0);
@@ -333,11 +682,10 @@ TEST_F(NumericRangePointsTest, absentExactSetInsideEnvelopeIsStructurallyEmpty) 
       UpdateMessage::COMMIT).success);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
 
-  const std::array<int64_t, 2> values{5, 7};
   const std::array<PointsReader::ValueRange, 2> intervals{{
       {5, 5}, {7, 7}}};
   MemPool pool;
-  ExactSetQueryState state(pool, *reader, "set_gap", values, intervals);
+  QueryState state(pool, *reader, "set_gap", intervals);
   auto* supplier = state.weight->scorerSupplier(
       pool, reader->segments()[0]);
   ASSERT_NE(nullptr, supplier);
@@ -405,6 +753,32 @@ TEST_F(NumericRangePointsTest, randomizedOracleAcrossScorerAndBulkPaths) {
     }
   }
 
+  const std::array<PointsReader::ValueRange, 8> intervals = {{
+      {-4900, -3800}, {-3100, -1800}, {-1000, -400}, {-80, 15},
+      {90, 211}, {250, 750}, {1000, 1500}, {2500, 4700}}};
+  for (auto [field, values] : {std::pair{"point_single", &single}, {"point_multi", &multi}}) {
+    for (size_t count : {2, 4, 5, 8}) {
+      auto active = std::span(intervals).first(count);
+      std::vector<int32_t> expected;
+      for (auto interval : active) {
+        auto docs = oracle(*values, interval.lo, interval.hi);
+        expected.insert(expected.end(), docs.begin(), docs.end());
+      }
+      std::ranges::sort(expected);
+      expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+      MemPool pool;
+      QueryState state(pool, *reader, field, active);
+      auto& segment = reader->segments()[0];
+      EXPECT_EQ(expected, collect(state.weight->createPointsScorerForTests(pool, segment)));
+      if (values == &single) {
+        EXPECT_EQ(expected, collect(state.weight->createComplementScorerForTests(pool, segment)));
+      }
+      auto result = QueryPrep::materialize(*state.weight, nullptr, segment, nullptr);
+      EXPECT_EQ(expected, collectSet(*result, segment.maxDoc()));
+      EXPECT_EQ((int64_t)expected.size(), countForTests(state.weight, segment));
+    }
+  }
+
   // Shape coverage for count shortcuts: all-match counts every doc
   // with a value even multi-valued, a multi-valued partial range needs
   // execution, a restricted domain always does, and an absent column is
@@ -448,7 +822,7 @@ TEST_F(NumericRangePointsTest, bitsetLeavesMatchEveryQueryArm) {
   writer->commit();
   auto reader = writer->snapshots.readers.getReader();
   auto& segment = reader->segments()[0];
-  SegFieldInfo info = fieldInfo(segment, "bitset_point");
+  const auto& info = fieldInfo(segment, "bitset_point");
   PointsReader points(segment.postingsReader(), info);
   points.validate();
   ASSERT_EQ(2u, points.leafCount());
@@ -568,13 +942,14 @@ TEST_F(NumericRangePointsTest, allSelectionArmsAreReachable) {
              ExpectedScorerKind::SCAN, Query::MatchState::UNKNOWN);
 
   using Consumption = Query::MembershipConsumption;
-  for (int64_t hi : {4095, 26'000, N - 1}) {
+  for (int64_t hi : {4095, 26'000, N - 2}) {
     expectShapeAndScorer(*reader, "arm_sorted", 0, hi, 0,
                         ExpectedScorerKind::SPARSE_VERIFY);
-    // Producing every document is a complement fill, cheaper than zones.
+    // The aligned short prefix uses zones. Complements emit the remaining
+    // word runs without testing a crossing column leaf.
     expectShapeAndScorer(*reader, "arm_sorted", 0, hi, N,
-                        hi == N - 1 ? ExpectedScorerKind::POINTS_BIT
-                                    : ExpectedScorerKind::ZONE_MAP);
+                        hi == 4095 ? ExpectedScorerKind::ZONE_MAP
+                                   : ExpectedScorerKind::POINTS_BIT);
   }
   for (auto consumption : {Consumption::EITHER, Consumption::CANDIDATES}) {
     expectShapeAndScorer(*reader, "arm_sorted", 0, 4095,
@@ -586,11 +961,21 @@ TEST_F(NumericRangePointsTest, allSelectionArmsAreReachable) {
                                           : ExpectedScorerKind::POINTS_BIT,
         Query::MatchState::NONEMPTY, consumption);
   }
+  // A range covering the column matches its documents with a value.
+  for (auto field : {"arm_sorted", "arm_sparse"}) {
+    MemPool pool;
+    QueryState state(pool, *reader, field, 0, N);
+    auto* supplier = state.weight->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    EXPECT_EQ(fieldInfo(segment, field).docsWithField, supplier->cost());
+    EXPECT_EQ(fullScan(*reader, field, 0, N), collect(buildScorerForTests(pool, *supplier, 0)));
+  }
   // Sparse INSIDE runs map values to docs; multivalued runs visit documents.
   // Neither has the dense single-valued word-mask production price.
-  IntColReader multiColumn(segment.postingsReader(), fieldInfo(segment, "arm_multi"));
+  const auto& columnInfo = fieldInfo(segment, "arm_multi");
+  IntColReader multiColumn(segment.postingsReader(), columnInfo);
   ASSERT_TRUE(multiColumn.multiValued());
-  ASSERT_GT(multiColumn.numValues(), multiColumn.docsWithValue());
+  ASSERT_GT(multiColumn.numValues(), multiColumn.docsWithField());
   for (auto field : {"arm_sparse", "arm_multi", "arm_shuffled"}) {
     expectShapeAndScorer(*reader, field, 0, 4095,
         Query::Demand::fromCandidatesAndSpan(N, N, Query::ExecutionUse::COUNT_WINDOWS),
@@ -885,7 +1270,7 @@ TEST_F(NumericRangePointsTest, arrayPathDedupsMultiValuedDuplicates) {
 // range (ceil on the lower residual): even-valued leaves probed with odd
 // bounds, plus a >32-bit-residual raw leaf probed off-value.  All other test
 // data has gcd == 1, which cannot distinguish ceil from floor.
-TEST_F(NumericRangePointsTest, boundaryInsideGcdStepAndRawLeaf) {
+TEST_F(NumericRangePointsTest, boundaryInsideGcdStepAndWideDeltaLeaf) {
   constexpr int32_t N = 200;
   CollectionHelper helper;
   const RangeField fields[] = {{"even_point"}, {"wide_point"}};
@@ -901,8 +1286,8 @@ TEST_F(NumericRangePointsTest, boundaryInsideGcdStepAndRawLeaf) {
     inverter.startDoc();
     even[(size_t)doc] = {2 * doc};
     evenHandler.index(inverter, 2 * doc);
-    // Spread exceeds 32 bits of residual and the +doc%3 breaks the gcd (a
-    // pure doc<<33 progression has gcd 2^33 and would FOR-pack after all).
+    // Deltas exceed 32 bits and the +doc%3 breaks the gcd (a pure doc<<33
+    // progression has gcd 2^33 and unit deltas).
     int64_t wideValue = ((int64_t)doc << 33) + doc % 3;
     wide[(size_t)doc] = {wideValue};
     wideHandler.index(inverter, wideValue);
@@ -985,8 +1370,8 @@ TEST_F(NumericRangePointsTest, mergedSegmentRetainsPoints) {
   writer->mergeSegments();
   auto reader = writer->snapshots.readers.getReader();
   ASSERT_EQ(reader->segments().size(), 1);
-  SegFieldInfo info = fieldInfo(reader->segments()[0], "merged_range");
-  ASSERT_NE(info.pointsMetaOff, 0);
+  const auto& info = fieldInfo(reader->segments()[0], "merged_range");
+  ASSERT_NE(nullptr, info.points());
   PointsReader points(reader->segments()[0].postingsReader(), info);
   points.validate();
   EXPECT_EQ(points.leafCount(), 2);
@@ -1010,7 +1395,7 @@ TEST_F(NumericRangePointsTest, mergedPointsMatchFreshRebuild) {
   auto firstReader = writer->snapshots.readers.getReader();
   ASSERT_EQ(firstReader->segments().size(), 1);
   EXPECT_NE(fieldInfo(firstReader->segments()[0],
-                      "merge_values_is").pointsMetaOff, 0);
+                      "merge_values_is").points(), nullptr);
   std::vector<Doc> source2 = {
       flatdoc("id", "s2-a", "merge_values_is", vec_i(4, 8)),
       flatdoc("id", "s2-delete", "merge_values_is", vec_i(12, 12)),
@@ -1032,9 +1417,9 @@ TEST_F(NumericRangePointsTest, mergedPointsMatchFreshRebuild) {
   int32_t synthesizedSources = 0;
   int32_t absentSources = 0;
   for (auto& segment : sourceReader->segments()) {
-    auto info = tryFieldInfo(segment, "merge_values_is");
+    auto info = segment.postingsReader().fieldInfo("merge_values_is");
     if (!info) absentSources++;
-    else if (info->pointsMetaOff == 0) synthesizedSources++;
+    else if (!info->points()) synthesizedSources++;
     else pointSources++;
   }
   EXPECT_EQ(pointSources, 3);
@@ -1045,8 +1430,8 @@ TEST_F(NumericRangePointsTest, mergedPointsMatchFreshRebuild) {
   auto mergedReader = writer->snapshots.readers.getReader();
   ASSERT_EQ(mergedReader->segments().size(), 1);
   auto& mergedSegment = mergedReader->segments()[0];
-  SegFieldInfo mergedInfo = fieldInfo(mergedSegment, "merge_values_is");
-  ASSERT_NE(mergedInfo.pointsMetaOff, 0);
+  const auto& mergedInfo = fieldInfo(mergedSegment, "merge_values_is");
+  ASSERT_NE(nullptr, mergedInfo.points());
   PointsReader mergedPoints(mergedSegment.postingsReader(), mergedInfo);
   mergedPoints.validate();
 
@@ -1071,4 +1456,75 @@ TEST_F(NumericRangePointsTest, mergedPointsMatchFreshRebuild) {
   EXPECT_EQ(selectedScorer(*mergedReader, "merge_values_is", 5, 19,
                            std::numeric_limits<int64_t>::max()),
             fullScan(*mergedReader, "merge_values_is", 5, 19));
+}
+
+// Doubles and nanosecond timestamps through the request path, across two
+// flushed segments and after a merge, against a brute-force oracle. The
+// timestamps jump by 2^40 every 300 docs, so some leaves hold deltas wider
+// than 32 bits.
+TEST_F(NumericRangePointsTest, doublesAndNanosecondTimestampsMatchOracle) {
+  constexpr int32_t N = 3000;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& price = schema.field("price");
+  price.type = api::FieldDef::FieldClass::DOUBLE;
+  price.index = api::FieldDef::IndexMode::RANGE;
+  auto& ts = schema.field("ts_ns");
+  ts.type = api::FieldDef::FieldClass::INT;
+  ts.index = api::FieldDef::IndexMode::RANGE;
+  schema.set(helper.collection());
+
+  std::mt19937_64 rng(7);
+  std::uniform_real_distribution<double> cents(-500, 1000);
+  std::exponential_distribution<double> gap(1e-6);
+  std::vector<double> prices;
+  std::vector<int64_t> stamps;
+  int64_t t = 1'700'000'000'000'000'000;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < N; doc++) {
+    t += (int64_t)gap(rng) + (doc % 300 == 299 ? (int64_t)1 << 40 : 0);
+    double value = doc % 10 == 0 ? 19.99 : std::round(cents(rng) * 100) / 100;
+    if (value == 0) value = 0.01;  // -0.0 and 0.0 are distinct points.
+    prices.push_back(value);
+    stamps.push_back(t);
+    docs.push_back(flatdoc("id", std::to_string(doc), "price", value, "ts_ns", t));
+    if (doc == N / 2) {
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+      docs.clear();
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  auto count = [&](const std::string& query) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").exprQuery(query).countLimit().limit(0);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->getMatchCount();
+  };
+  auto checkAll = [&] {
+    for (auto [lo, hi] : {std::pair{-500.0, 1000.0}, {19.99, 19.99}, {-12.5, 3.75},
+                          {0.0, 0.01}, {999.0, 2000.0}, {-1000.0, -499.99}}) {
+      auto expected = std::ranges::count_if(prices, [=](double v) { return lo <= v && v <= hi; });
+      EXPECT_EQ(expected, count(std::format("price:[{} TO {}]", lo, hi))) << lo << " " << hi;
+    }
+    for (size_t i = 0; i < 40; i++) {
+      size_t a = (size_t)(rng() % N), b = (size_t)(rng() % N);
+      int64_t lo = std::min(stamps[a], stamps[b]) + (int64_t)(i % 3) - 1;
+      int64_t hi = std::max(stamps[a], stamps[b]) - (int64_t)(i % 2);
+      auto expected = std::ranges::count_if(stamps, [=](int64_t v) { return lo <= v && v <= hi; });
+      EXPECT_EQ(expected, count(std::format("ts_ns:[{} TO {}]", lo, hi))) << lo << " " << hi;
+    }
+  };
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  for (auto& segment : reader->segments()) {
+    for (auto field : {"price", "ts_ns"}) EXPECT_FALSE(readPoints(segment, field).empty());
+  }
+  checkAll();
+  helper.getIndexWriter()->mergeSegments();
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  EXPECT_EQ((size_t)N, readPoints(reader->segments()[0], "ts_ns").size());
+  checkAll();
 }

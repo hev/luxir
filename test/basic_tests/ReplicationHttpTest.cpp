@@ -1,7 +1,9 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/server/ReplicationSource.h"
+#include <cstring>
 #include <future>
 #include <format>
 #include <latch>
@@ -10,6 +12,10 @@
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/ReferenceStorage.h"
+#include "test/ReferenceCacheCore.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/RAMReadSource.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
@@ -18,6 +24,63 @@
 namespace luxir::test {
 using namespace std::chrono_literals;
 using Json = glz::generic;
+
+namespace {
+class TransferCache : public std::enable_shared_from_this<TransferCache> {
+  struct Files {
+    std::shared_ptr<InputFile> original; // Preserves the registry's aliased snapshot lease.
+    std::shared_ptr<InputFile> image;
+  };
+  ReferenceStorage storage;
+  std::mutex mutex;
+  std::weak_ptr<InputFile> original;
+  std::weak_ptr<InputFile> image;
+  uint64_t version = 0;
+public:
+  explicit TransferCache(uint64_t budget = 32ULL << 20) : storage(budget) {}
+  void install() {
+    Signal::listen("replicationFileOpening", [self = shared_from_this()](void* value, void*, void*) -> void* {
+      auto& file = *(std::shared_ptr<InputFile>*)value;
+      if (!ReadAdvice::isDirect(*file)) throw std::logic_error("transfer fixture needs a direct source mapping");
+      OperationReadScope reads;
+      auto bytes = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+      auto owner = std::make_shared<Files>();
+      owner->original = file;
+      // The cache may retain its source after close; only the transfer should retain the registry lease.
+      auto copy = RAMInputFile::allocate(bytes.size());
+      std::memcpy(copy.get(), bytes.data(), bytes.size());
+      auto data = std::shared_ptr<const char[]>(std::move(copy));
+      std::lock_guard lock(self->mutex);
+      auto source = std::make_shared<RAMReadSource>(std::move(data), bytes.size(),
+          ReadIdentity{"transfer-test", "http", "fixture", std::to_string(++self->version)});
+      owner->image = self->storage.open(std::move(source));
+      file = std::shared_ptr<InputFile>(owner, owner->image.get());
+      self->original = owner->original;
+      self->image = file;
+      return nullptr;
+    });
+  }
+  size_t pins() const {
+    size_t result = 0;
+    for (const auto& chunk : referenceResidentChunks(storage.engine())) result += chunk.pins;
+    return result;
+  }
+  bool released() {
+    std::lock_guard lock(mutex);
+    return original.expired() && image.expired() && !pins();
+  }
+  void discard() { discardReferenceUnpinned(storage.engine()); }
+};
+
+bool waitForTransferRelease(TransferCache& cache) {
+  auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (!cache.released()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(1ms);
+  }
+  return true;
+}
+} // namespace
 
 class ReplicationHttpTest : public LuxirTest {
 protected:
@@ -216,7 +279,7 @@ TEST_F(ReplicationHttpTest, snapshotFilesRangeAndSharedPins) {
     ASSERT_EQ(200, response.result_int());
     EXPECT_EQ(file.size, response.body().size());
     EXPECT_EQ(file.xxh3, XXH3_64bits(response.body().data(), response.body().size()));
-    EXPECT_EQ(registry.dir.openFile(file.name)->read(), response.body());
+    EXPECT_EQ(registry.dir.readAll(file.name).value(), response.body());
     auto partial = download(*first, file.name, "bytes=1-");
     ASSERT_EQ(206, partial.result_int());
     EXPECT_EQ(response.body().substr(1), partial.body());
@@ -252,7 +315,7 @@ TEST_F(ReplicationHttpTest, expiryBudgetAndInstalledStats) {
   EXPECT_EQ(410, get(fileUrl(*first, first->files.front().name)).result_int());
   registry.setPolicy({60s, UINT64_MAX});
   first = snapshot();
-  ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
   registry.setPolicy({60s, 0});
   EXPECT_EQ(410, get(fileUrl(*first, first->files.front().name)).result_int());
   auto current = snapshot();
@@ -295,7 +358,7 @@ TEST_F(ReplicationHttpTest, slowDownloadSurvivesMerge) {
   response.body_limit(32 * 1024 * 1024);
   http::read_header(stream, buffer, response);
   ASSERT_EQ(200, response.get().result_int());
-  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, 1).success);
   auto& registry = h->collection().getShard()->getSnapshots();
   EXPECT_GT(registry.stats().retainedBytes, 0u);
   EXPECT_EQ(206, download(*first, file.name, "bytes=0-127").result_int());
@@ -306,6 +369,61 @@ TEST_F(ReplicationHttpTest, slowDownloadSurvivesMerge) {
   EXPECT_EQ(file.xxh3, XXH3_64bits(body.data(), body.size()));
   registry.setPolicy({60s, 0});
   EXPECT_EQ(410, get(fileUrl(*first, file.name)).result_int());
+}
+
+TEST_F(ReplicationHttpTest, pausedCachedTransferKeepsPinsAndOriginalLeaseUntilFinalWrite) {
+  auto first = largeSnapshot();
+  auto file = *std::ranges::max_element(first->files, {}, &FileDescriptor::size);
+  ASSERT_GT(file.size, 4u * 1024 * 1024);
+  auto cache = std::make_shared<TransferCache>();
+  cache->install();
+  net::io_context io;
+  beast::tcp_stream stream(io);
+  stream.expires_after(10s);
+  stream.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)server->getPort()));
+  stream.socket().set_option(net::socket_base::receive_buffer_size(256 * 1024));
+  http::request<http::empty_body> request(http::verb::get, fileUrl(*first, file.name), 11);
+  http::write(stream, request);
+  beast::flat_buffer buffer;
+  http::response_parser<http::string_body> response;
+  response.body_limit(32 * 1024 * 1024);
+  http::read_header(stream, buffer, response);
+  ASSERT_EQ(200, response.get().result_int());
+  EXPECT_GT(cache->pins(), 0u);
+  EXPECT_FALSE(cache->released());
+  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, 1).success);
+  cache->discard();
+  EXPECT_GT(cache->pins(), 0u);
+  EXPECT_EQ(200, get("/health").result_int());
+  http::read(stream, buffer, response);
+  const auto& body = response.get().body();
+  EXPECT_EQ(file.size, body.size());
+  EXPECT_EQ(file.xxh3, XXH3_64bits(body.data(), body.size()));
+  EXPECT_TRUE(waitForTransferRelease(*cache));
+}
+
+TEST_F(ReplicationHttpTest, cancelledCachedTransferReleasesPinsAndOriginalLease) {
+  auto cache = std::make_shared<TransferCache>();
+  cache->install();
+  stalledTransfer([&](const auto&) {
+    EXPECT_GT(cache->pins(), 0u);
+    cache->discard();
+    h->collection().getShard()->getSnapshots().testEvictOldest();
+  });
+  EXPECT_TRUE(waitForTransferRelease(*cache));
+}
+
+TEST_F(ReplicationHttpTest, wholeFileOverCacheCapFailsWithoutBypass) {
+  auto first = largeSnapshot();
+  auto file = *std::ranges::max_element(first->files, {}, &FileDescriptor::size);
+  ASSERT_GT(file.size, 4u * 1024 * 1024);
+  auto cache = std::make_shared<TransferCache>(4ULL << 20);
+  cache->install();
+  auto response = get(fileUrl(*first, file.name));
+  EXPECT_EQ(500, response.result_int());
+  // The cache's diagnostics go to the server log.
+  EXPECT_NE(std::string::npos, response.body().find("internal error (ref")) << response.body();
+  EXPECT_TRUE(waitForTransferRelease(*cache));
 }
 
 
@@ -319,7 +437,7 @@ TEST_F(ReplicationHttpTest, deleteAbortsStalledReader) {
 
 TEST_F(ReplicationHttpTest, budgetEvictionAbortsStalledReader) {
   stalledTransfer([&](const auto&) {
-    ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, false, 1).success);
+    ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, 1).success);
     h->collection().getShard()->getSnapshots().setPolicy({60s, 0});
   });
 }
@@ -330,7 +448,7 @@ TEST_F(ReplicationHttpTest, snapshotJsonHeadAndEmptyFile) {
   OutputStream out(file.get());
   out.close();
   registry.dir.finishFile(*file);
-  std::array<std::string, 2> names{"zero", "."};
+  std::array<std::string, 1> names{"zero"};
   registry.dir.sync(names);
   std::pmr::monotonic_buffer_resource arena;
   auto info = Manifest::decode(registry.snapshot()->bytes, arena);
@@ -341,7 +459,7 @@ TEST_F(ReplicationHttpTest, snapshotJsonHeadAndEmptyFile) {
   info.index_gen++;
   auto bytes = std::make_shared<std::vector<std::byte>>();
   ASSERT_TRUE(api::encode(info, *bytes));
-  registry.publish(CommitSnapshot::fromBytes(bytes));
+  registry.publish(registry.resolve(bytes));
   auto snap = snapshot();
   EXPECT_EQ(200, get(fileUrl(*snap, "zero")).result_int());
   EXPECT_TRUE(get(fileUrl(*snap, "zero")).body().empty());
@@ -381,7 +499,8 @@ TEST_F(ReplicationHttpTest, installedRejectsInvalidAcknowledgments) {
 TEST_F(ReplicationHttpTest, nameDeletionSurvivesIncarnationChange) {
   auto first = catalog();
   auto old = snapshot()->id;
-  h->getIndexWriter()->testDeleteAllData();
+  node->deleteCollection("main");
+  h = std::make_unique<CollectionHelper>(*node, "main");
   auto recreated = catalog();
   EXPECT_NE(old.incarnation, snapshot()->id.incarnation);
   node->deleteCollection("main");
@@ -406,8 +525,9 @@ TEST_F(ReplicationHttpTest, acknowledgmentsExpireAndWatchRenewsLiveness) {
   for (const auto& row : catalog.status()) EXPECT_TRUE(row.collection.name.empty());
   catalog.registered(CollectionId::of("main"), node->getCollection("main"));
   catalog.installed({"f0", "t0", "main", id.token()});
-  h->getIndexWriter()->testDeleteAllData();
-  catalog.updated(CollectionId::of("main"), h->collection());
+  node->deleteCollection("main");
+  h = std::make_unique<CollectionHelper>(*node, "main");
+  catalog.registered(CollectionId::of("main"), node->getCollection("main"));
   for (const auto& row : catalog.status()) EXPECT_TRUE(row.collection.name.empty());
   auto response = get("/_replication/watch?follower=watch-only&timeout_ms=0");
   EXPECT_EQ(200, response.result_int());
@@ -593,6 +713,16 @@ TEST_F(ReplicationHttpTest, createWaitCountsActiveSubscribedFollowers) {
   auto followed = create("followed");
   EXPECT_EQ(1, followed["replicas"]["wanted"].get<double>());
   EXPECT_EQ("timed_out", followed["replicas"]["outcome"].get<std::string>());
+  // Only the first schema write creates the collection. The follower still
+  // serves main alone when the second write asks for all serving replicas.
+  for (int wanted : {1, 0}) {
+    auto response = httpRequest(server->getPort(), http::verb::post,
+        "/collections/new_schema/_schema?wait_for_replicas=all&wait_for_replicas_timeout_ms=0", "{}");
+    ASSERT_EQ(200, response.result_int()) << response.body();
+    Json result;
+    ASSERT_FALSE(glz::read_json(result, response.body()));
+    EXPECT_EQ(wanted, result["replicas"]["wanted"].get<double>());
+  }
   auto rejected = httpRequest(server->getPort(), http::verb::post, "/collections/_create",
       R"({"name":"rejected","wait_for_replicas":{}})");
   EXPECT_EQ(400, rejected.result_int()) << rejected.body();
@@ -615,7 +745,14 @@ TEST_F(ReplicationHttpTest, createSchemaAndSearchReturnPublicationTokens) {
   EXPECT_EQ(initial, collection->getShard()->requireIndexWriter()->initialCommit());
   auto reader = collection->getReaderManager().getReader(0);
   CollectionHelper helper(*node, "tokens");
-  ASSERT_TRUE(helper.index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
+  {
+    // The commit's reader fails to open, so a tolerant search keeps the old one.
+    Signal::listen("indexReaderPreparing", [](void*, void*, void*) -> void* {
+      throw std::runtime_error("injected publication open failure");
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("indexReaderPreparing"); });
+    ASSERT_TRUE(helper.index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
+  }
   auto search = get("/collections/tokens/_search?freshness_ms=60000");
   ASSERT_EQ(200, search.result_int()) << search.body();
   ASSERT_FALSE(glz::read_json(result, search.body()));

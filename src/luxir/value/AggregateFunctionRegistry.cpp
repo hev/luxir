@@ -8,13 +8,18 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 
 #include "luxir/schema/ValCoerce.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/HyperLogLog.h"
+#include "luxir/util/MajorityKey.h"
 #include "luxir/util/TDigest.h"
+#include "luxir/value/AggregateRawKernels.h"
+#include "luxir/value/AggregateSketchState.h"
 
 namespace luxir {
 namespace {
@@ -130,28 +135,27 @@ void addIntSumRaw(void* target, int64_t raw, FieldType::Type columnType,
       bytes + offsetof(IntSumState, count), count + 1);
 }
 
+template <class Sum>
+void addIntSumRun(void* target, uint64_t count, Sum sum) {
+  IntSumState state = loadState<IntSumState>(target);
+  if (state.failure != AggregateFailure::NONE) return;
+  // Even 2^64 int64 values fit in an int128 sum, so the first value past
+  // UINT64_MAX contributions always fails its count check.
+  if (count > UINT64_MAX - state.count) {
+    state.failure = AggregateFailure::COUNT_OVERFLOW;
+  } else {
+    state.sum += sum();
+    state.count += count;
+  }
+  storeState(target, state);
+}
+
 void addIntSumRawBatch(void* target, std::span<const int64_t> values,
                        FieldType::Type columnType,
                        std::span<const AggregateConstant> arguments) {
   unused(columnType);
   unused(arguments);
-  IntSumState state = loadState<IntSumState>(target);
-  if (state.failure != AggregateFailure::NONE) return;
-  for (int64_t value : values) {
-    __int128 sum;
-    if (__builtin_add_overflow(state.sum, (__int128)value, &sum)) {
-      state.failure = AggregateFailure::INT128_OVERFLOW;
-      break;
-    }
-    uint64_t count;
-    if (__builtin_add_overflow(state.count, uint64_t{1}, &count)) {
-      state.failure = AggregateFailure::COUNT_OVERFLOW;
-      break;
-    }
-    state.sum = sum;
-    state.count = count;
-  }
-  storeState(target, state);
+  addIntSumRun(target, values.size(), [&] { return sumInt64(values); });
 }
 
 void addIntSumBatch(void* target, std::span<const ScalarValueResult> values,
@@ -250,10 +254,27 @@ void addDenseFacetIntAvg(void* target, int64_t raw) {
   storeUnaligned<__int128>(bytes, sum + (__int128)raw);
 }
 
+// A batch mostly of one key; false, with nothing added, for any other. Out of
+// line, so that its positions stay off the frame of the batches without one.
+template <typename Add>
+LUXIR_NOINLINE bool foldMajorityKey(std::byte* base, size_t stride, std::span<const int64_t> keys,
+                                    std::span<const int64_t> raw, size_t changes, Add& add) {
+  MajorityKey majority;
+  if (!majority.find(keys, changes)) return false;
+  __int128 sum = sumInt64(raw);
+  for (uint16_t i : majority.others()) {
+    sum -= (__int128)raw[i];
+    add(base + (size_t)keys[i] * stride, (__int128)raw[i], uint64_t{1});
+  }
+  add(base + (size_t)majority.key * stride, sum, (uint64_t)(keys.size() - majority.others().size()));
+  return true;
+}
+
 // Calls add(state, sum, count) for the batch's values: once per run of equal
 // consecutive keys when runs are long (a filtered or clustered domain), where
 // summing a run in a register spares a store-and-reload of its state per
-// value; otherwise once per value, as a run-detection branch would
+// value; for a batch mostly of one key, once for that key and once per value
+// of another; otherwise once per value, as a run-detection branch would
 // mispredict on interleaved keys.
 template <typename Add>
 void forEachKeyedRun(void* states, size_t stride,
@@ -263,6 +284,7 @@ void forEachKeyedRun(void* states, size_t stride,
   size_t n = raw.size();
   size_t changes = 0;
   for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+  if (MajorityKey::possible(n, changes) && foldMajorityKey(base, stride, keys.first(n), raw, changes, add)) return;
   if (4 * changes >= n) {
     for (size_t i = 0; i < n; i++) {
       add(base + (size_t)keys[i] * stride, (__int128)raw[i], uint64_t{1});
@@ -424,25 +446,25 @@ template <bool Average>
 void addDoubleSumRawBatch(void* target, std::span<const int64_t> values,
                           FieldType::Type columnType,
                           std::span<const AggregateConstant> arguments) {
-  unused(arguments);
   DoubleSumState state = loadState<DoubleSumState>(target);
   if (state.failure != AggregateFailure::NONE) return;
-  for (int64_t raw : values) {
-    double value;
-    if (!decodeRawDouble(columnType, raw, value)) continue;
-    double sum = state.sum + value;
-    if (!std::isfinite(sum)) {
-      state.failure = Average ? AggregateFailure::NON_FINITE_AVERAGE
-                              : AggregateFailure::NON_FINITE_SUM;
-      break;
+  if (values.size() > UINT64_MAX - state.count) {
+    // A count overflow can precede a non-finite sum in the same batch.
+    for (int64_t raw : values) {
+      double value;
+      if (decodeRawDouble(columnType, raw, value)) addDoubleSumValue<Average>(target, value, arguments);
     }
-    uint64_t count;
-    if (__builtin_add_overflow(state.count, uint64_t{1}, &count)) {
-      state.failure = AggregateFailure::COUNT_OVERFLOW;
-      break;
-    }
+    return;
+  }
+  // A non-finite sum stays non-finite under addition.
+  double sum = state.sum;
+  uint64_t added = raw_kernels::sumSortable(values, columnType, sum);
+  if (!std::isfinite(sum)) {
+    state.failure = Average ? AggregateFailure::NON_FINITE_AVERAGE
+                            : AggregateFailure::NON_FINITE_SUM;
+  } else {
     state.sum = sum;
-    state.count = count;
+    state.count += added;
   }
   storeState(target, state);
 }
@@ -582,16 +604,14 @@ void addIntExtremeRawBatch(void* target, std::span<const int64_t> values,
                            std::span<const AggregateConstant> arguments) {
   unused(columnType);
   unused(arguments);
+  if (values.empty()) return;
+  int64_t value = raw_kernels::extremeInt64<Minimum>(values);
   IntExtremeState state = loadState<IntExtremeState>(target);
-  for (int64_t value : values) {
-    if (!state.seen) {
-      state.value = value;
-      state.seen = true;
-    } else if constexpr (Minimum) {
-      state.value = std::min(state.value, value);
-    } else {
-      state.value = std::max(state.value, value);
-    }
+  if (!state.seen) {
+    state.value = value;
+    state.seen = true;
+  } else {
+    state.value = Minimum ? std::min(state.value, value) : std::max(state.value, value);
   }
   storeState(target, state);
 }
@@ -634,6 +654,20 @@ BucketScalar finishIntExtreme(
                                             ValueNature::NUMBER);
 }
 
+// The extreme of the current extreme and a value. Equal values resolve by the
+// sortable encoding's order (min prefers -0.0, max +0.0), as the raw batch
+// reduction does, so every route answers alike whatever order zeros arrive
+// in. Otherwise as std::min / std::max: a NaN value is ignored, a NaN extreme
+// kept.
+template <bool Minimum>
+double doubleExtreme(double extreme, double value) {
+  if constexpr (Minimum) {
+    return value < extreme || (value == extreme && std::signbit(value)) ? value : extreme;
+  } else {
+    return value > extreme || (value == extreme && !std::signbit(value)) ? value : extreme;
+  }
+}
+
 template <bool Minimum>
 void addDoubleExtremeValue(void* target, double value,
                            std::span<const AggregateConstant> arguments) {
@@ -642,10 +676,8 @@ void addDoubleExtremeValue(void* target, double value,
   if (!state.seen) {
     state.value = value;
     state.seen = true;
-  } else if constexpr (Minimum) {
-    state.value = std::min(state.value, value);
   } else {
-    state.value = std::max(state.value, value);
+    state.value = doubleExtreme<Minimum>(state.value, value);
   }
   storeState(target, state);
 }
@@ -668,9 +700,7 @@ void addDoubleExtremeRaw(void* target, int64_t raw,
   double extreme = seen
       ? loadUnaligned<double>(bytes + offsetof(DoubleExtremeState, value))
       : value;
-  if (seen) {
-    extreme = Minimum ? std::min(extreme, value) : std::max(extreme, value);
-  }
+  if (seen) extreme = doubleExtreme<Minimum>(extreme, value);
   storeUnaligned<double>(
       bytes + offsetof(DoubleExtremeState, value), extreme);
   if (!seen) {
@@ -683,21 +713,12 @@ void addDoubleExtremeRawBatch(void* target,
                               std::span<const int64_t> values,
                               FieldType::Type columnType,
                               std::span<const AggregateConstant> arguments) {
-  unused(arguments);
-  DoubleExtremeState state = loadState<DoubleExtremeState>(target);
-  for (int64_t raw : values) {
-    double value;
-    if (!decodeRawDouble(columnType, raw, value)) continue;
-    if (!state.seen) {
-      state.value = value;
-      state.seen = true;
-    } else if constexpr (Minimum) {
-      state.value = std::min(state.value, value);
-    } else {
-      state.value = std::max(state.value, value);
-    }
-  }
-  storeState(target, state);
+  int64_t raw = raw_kernels::extremeSortable<Minimum>(values, columnType);
+  if (raw == raw_kernels::NO_SORTABLE) return;
+  double value;
+  [[maybe_unused]] bool valid = decodeRawDouble(columnType, raw, value);
+  assert(valid);
+  addDoubleExtremeValue<Minimum>(target, value, arguments);
 }
 
 template <bool Minimum>
@@ -711,10 +732,8 @@ void addDoubleExtremeBatch(void* target,
     if (!state.seen) {
       state.value = value.doubleValue;
       state.seen = true;
-    } else if constexpr (Minimum) {
-      state.value = std::min(state.value, value.doubleValue);
     } else {
-      state.value = std::max(state.value, value.doubleValue);
+      state.value = doubleExtreme<Minimum>(state.value, value.doubleValue);
     }
   }
   storeState(target, state);
@@ -738,12 +757,40 @@ BucketScalar finishDoubleExtreme(
                                             ValueNature::NUMBER);
 }
 
+bool addIntSumRange(void* target, FieldType::Type, NumBlockZone bounds, uint64_t count,
+                    std::optional<__int128> sum) {
+  if (!sum && bounds.min != bounds.max) return false;
+  addIntSumRun(target, count, [&] { return sum ? *sum : (__int128)bounds.min * count; });
+  return true;
+}
+
+template <bool Minimum>
+bool addIntExtremeRange(void* target, FieldType::Type, NumBlockZone bounds, uint64_t,
+                        std::optional<__int128>) {
+  addIntExtremeValue<Minimum>(target, Minimum ? bounds.min : bounds.max, {});
+  return true;
+}
+
+template <bool Minimum>
+bool addDoubleExtremeRange(void* target, FieldType::Type type, NumBlockZone bounds, uint64_t,
+                           std::optional<__int128>) {
+  // NaNs of either sign are encoded above +Inf. A mixed range whose max is
+  // NaN needs the decoded values for max; an all-NaN range contributes nothing.
+  int64_t inf = raw_kernels::sortableInfinity(type);
+  if (bounds.min > inf) return true;
+  if (!Minimum && bounds.max > inf) return false;
+  addDoubleExtremeRaw<Minimum>(target, Minimum ? bounds.min : bounds.max, type, {});
+  return true;
+}
+
 AggregateStateOps intSumOps(bool average) {
-  return {sizeof(IntSumState), initState<IntSumState>, addIntSum,
+  AggregateStateOps ops{sizeof(IntSumState), initState<IntSumState>, addIntSum,
           addIntSumBatch, addIntSumRaw, addIntSumRawBatch,
           mergeIntSum,
           average ? finishIntAvg : finishIntSum,
           addIntSumKeyed};
+  ops.accumulateColumnRange = addIntSumRange;
+  return ops;
 }
 
 AggregateStateOps doubleSumOps(bool average) {
@@ -760,7 +807,7 @@ AggregateStateOps doubleSumOps(bool average) {
 }
 
 AggregateStateOps intExtremeOps(bool minimum) {
-  return {sizeof(IntExtremeState), initState<IntExtremeState>,
+  AggregateStateOps ops{sizeof(IntExtremeState), initState<IntExtremeState>,
           minimum ? addIntExtreme<true> : addIntExtreme<false>,
           minimum ? addIntExtremeBatch<true> : addIntExtremeBatch<false>,
           minimum ? addIntExtremeRaw<true> : addIntExtremeRaw<false>,
@@ -770,10 +817,12 @@ AggregateStateOps intExtremeOps(bool minimum) {
           finishIntExtreme,
           minimum ? addKeyedRaw<addIntExtremeRaw<true>>
                   : addKeyedRaw<addIntExtremeRaw<false>>};
+  ops.accumulateColumnRange = minimum ? addIntExtremeRange<true> : addIntExtremeRange<false>;
+  return ops;
 }
 
 AggregateStateOps doubleExtremeOps(bool minimum) {
-  return {sizeof(DoubleExtremeState), initState<DoubleExtremeState>,
+  AggregateStateOps ops{sizeof(DoubleExtremeState), initState<DoubleExtremeState>,
           minimum ? addDoubleExtreme<true> : addDoubleExtreme<false>,
           minimum ? addDoubleExtremeBatch<true>
                   : addDoubleExtremeBatch<false>,
@@ -785,6 +834,8 @@ AggregateStateOps doubleExtremeOps(bool minimum) {
           finishDoubleExtreme,
           minimum ? addKeyedRaw<addDoubleExtremeRaw<true>>
                   : addKeyedRaw<addDoubleExtremeRaw<false>>};
+  ops.accumulateColumnRange = minimum ? addDoubleExtremeRange<true> : addDoubleExtremeRange<false>;
+  return ops;
 }
 
 ResolvedAggregate resolveAvg(
@@ -808,7 +859,7 @@ ResolvedAggregate resolveSum(
   }
   bool floating = input->type == ValueType::DOUBLE;
   return {floating ? BucketValueType::DOUBLE : BucketValueType::INT128,
-          ValueNature::NUMBER,
+          input->nature,
           floating ? doubleSumOps(false) : intSumOps(false)};
 }
 
@@ -840,6 +891,145 @@ int64_t cardinalityThreshold(std::span<const AggregateConstant> arguments) {
   if (value.type == ValueType::INT64) return value.intValue;
   return (int64_t)value.doubleValue;
 }
+
+// Ordinals identify values only within one field dictionary in a pinned reader.
+// Exact representations are private to an accumulator; parallel contributions merge them.
+class OrdinalCardinality {
+  // ARM64 sweep: N >> 9 retains 211 ords; at 1029 it saves 28% vs N >> 7 (~200k ords).
+  static constexpr int PROMOTION_SHIFT = 9;
+  static constexpr size_t HLL_BUFFER_LIMIT = 64;
+
+  std::pmr::memory_resource* resource;
+  int64_t threshold;
+  std::pmr::vector<int64_t> buffer;
+  std::pmr::vector<uint64_t> bits;
+  HyperLogLog* sketch = nullptr;
+  int64_t numOrds = 0;
+  size_t maxSetBytes = 0;
+
+  size_t setWords() const { return (size_t)(((uint64_t)numOrds + 63) / 64); }
+  bool setAllowed() const {
+    return numOrds > 0 && setWords() <= maxSetBytes / sizeof(uint64_t);
+  }
+
+  template <class Consume>
+  void forEachOrd(Consume&& consume) const {
+    for (int64_t ord : buffer) consume((uint64_t)ord);
+    for (size_t word = 0; word < bits.size(); word++) {
+      for (uint64_t pending = bits[word]; pending != 0; pending &= pending - 1) {
+        consume(word * 64 + (size_t)std::countr_zero(pending));
+      }
+    }
+  }
+
+  HyperLogLog& hll() {
+    if (sketch != nullptr) return *sketch;
+    auto allocator = std::pmr::polymorphic_allocator<>(resource);
+    auto destroy = [&](HyperLogLog* value) { allocator.delete_object(value); };
+    std::unique_ptr<HyperLogLog, decltype(destroy)> next(
+        allocator.new_object<HyperLogLog>(threshold, resource), destroy);
+    forEachOrd([&](uint64_t ord) { next->add(HyperLogLog::mix(ord)); });
+    std::pmr::vector<int64_t>(resource).swap(buffer);
+    std::pmr::vector<uint64_t>(resource).swap(bits);
+    sketch = next.release();
+    return *sketch;
+  }
+
+  bool promoteToSet() {
+    if (!setAllowed()) return false;
+    try {
+      bits.resize(setWords(), 0);
+    } catch (const ResourceExhaustedError&) {
+      // Remember a denied optional charge even if the subsequent HLL allocation fails.
+      maxSetBytes = 0;
+      return false;
+    }
+    for (int64_t ord : buffer) bits[(uint64_t)ord >> 6] |= uint64_t{1} << ((uint64_t)ord & 63);
+    std::pmr::vector<int64_t>(resource).swap(buffer);
+    return true;
+  }
+
+public:
+  OrdinalCardinality(int64_t threshold, std::pmr::memory_resource* resource)
+      : resource(resource), threshold(threshold), buffer(resource), bits(resource) {}
+  ~OrdinalCardinality() {
+    if (sketch != nullptr) std::pmr::polymorphic_allocator<>(resource).delete_object(sketch);
+  }
+  OrdinalCardinality(const OrdinalCardinality&) = delete;
+  OrdinalCardinality& operator=(const OrdinalCardinality&) = delete;
+
+  // Point/hash consumers (including replay) always use the sketch representation.
+  void add(uint64_t hash) { hll().add(hash); }
+
+  void addOrds(std::span<const int64_t> values, int64_t count, size_t setBytes) {
+    if (values.empty()) return;
+    assert(count > 0 && (numOrds == 0 || numOrds == count));
+    if (numOrds == 0) {
+      numOrds = count;
+      maxSetBytes = setBytes;
+    }
+    if (sketch == nullptr && bits.empty()) {
+      size_t limit = maxSetBytes == 0 ? 0
+          : setAllowed() ? (size_t)((uint64_t)numOrds >> PROMOTION_SHIFT) : HLL_BUFFER_LIMIT;
+      if (buffer.size() < limit && values.size() < limit - buffer.size()) {
+        size_t required = buffer.size() + values.size();
+        if (required > buffer.capacity()) {
+          buffer.reserve(std::min(limit, std::max(required, buffer.capacity() * 2)));
+        }
+        buffer.insert(buffer.end(), values.begin(), values.end());
+        return;
+      }
+      // The received batch crosses the limit: promote without first copying it into a buffer.
+      if (!promoteToSet()) hll();
+    }
+    if (sketch != nullptr) {
+      auto& target = *sketch;
+      for (int64_t ord : values) target.add(HyperLogLog::mix((uint64_t)ord));
+    } else {
+      for (int64_t ord : values) {
+        assert(ord >= 0 && ord < numOrds);
+        bits[(uint64_t)ord >> 6] |= uint64_t{1} << ((uint64_t)ord & 63);
+      }
+    }
+  }
+
+  void merge(const OrdinalCardinality& other) {
+    if (this == &other || (other.buffer.empty() && other.bits.empty() && other.sketch == nullptr)) return;
+    assert(numOrds == 0 || other.numOrds == 0 || numOrds == other.numOrds);
+    if (numOrds == 0) {
+      numOrds = other.numOrds;
+      maxSetBytes = other.maxSetBytes;
+    }
+    if (sketch != nullptr || other.sketch != nullptr) {
+      auto& target = hll();
+      if (other.sketch != nullptr) target.merge(*other.sketch);
+      else other.forEachOrd([&](uint64_t ord) { target.add(HyperLogLog::mix(ord)); });
+    } else if (!other.bits.empty()) {
+      if (bits.empty() && !promoteToSet()) {
+        auto& target = hll();
+        other.forEachOrd([&](uint64_t ord) { target.add(HyperLogLog::mix(ord)); });
+        return;
+      }
+      assert(bits.size() == other.bits.size());
+      for (size_t i = 0; i < bits.size(); i++) bits[i] |= other.bits[i];
+    } else {
+      addOrds(other.buffer, other.numOrds, other.maxSetBytes);
+    }
+  }
+
+  // Dedups the buffer in place: idempotent, and later adds or merges stay valid.
+  int64_t estimate() {
+    if (sketch != nullptr) return sketch->estimate();
+    if (!bits.empty()) {
+      int64_t count = 0;
+      for (uint64_t word : bits) count += std::popcount(word);
+      return count;
+    }
+    std::sort(buffer.begin(), buffer.end());
+    buffer.erase(std::unique(buffer.begin(), buffer.end()), buffer.end());
+    return (int64_t)buffer.size();
+  }
+};
 
 template <class Sketch>
 struct SketchState {
@@ -882,6 +1072,15 @@ inline void addValue(HyperLogLog& sketch, double value) {
   if (!std::isfinite(value)) return;
   uint64_t bits = value == 0.0 ? 0 : std::bit_cast<uint64_t>(value);
   sketch.add(HyperLogLog::mix(bits));
+}
+
+inline void addValue(OrdinalCardinality& sketch, int64_t value) {
+  sketch.add(HyperLogLog::mix((uint64_t)value));
+}
+
+inline void addValue(OrdinalCardinality& sketch, double value) {
+  if (!std::isfinite(value)) return;
+  sketch.add(HyperLogLog::mix(value == 0.0 ? 0 : std::bit_cast<uint64_t>(value)));
 }
 
 inline void addValue(TDigest& sketch, int64_t value) {
@@ -974,21 +1173,31 @@ BucketScalar finishCardinality(const void* source,
   return BucketScalar::integer(state.sketch == nullptr ? 0 : state.sketch->estimate());
 }
 
+void addCardinalityOrds(void* target, std::span<const int64_t> ords,
+                        int64_t numOrds, size_t maxSetBytes,
+                        std::span<const AggregateConstant> arguments) {
+  if (!ords.empty()) getSketch<OrdinalCardinality, cardinalityThreshold>(target, arguments)
+      .addOrds(ords, numOrds, maxSetBytes);
+}
+
+void mergeOrdinalCardinality(void* target, const void* source,
+                             std::span<const AggregateConstant> arguments) {
+  auto state = loadState<SketchState<OrdinalCardinality>>(source);
+  if (state.sketch != nullptr) {
+    getSketch<OrdinalCardinality, cardinalityThreshold>(target, arguments).merge(*state.sketch);
+  }
+}
+
+BucketScalar finishOrdinalCardinality(const void* source,
+                                      std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  auto state = loadState<SketchState<OrdinalCardinality>>(source);
+  return BucketScalar::integer(state.sketch == nullptr ? 0 : state.sketch->estimate());
+}
+
 ResolvedAggregate resolveCardinality(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
-  if (input->type == ValueType::COLUMN_ONLY && !input->columnIndexed) {
-    throw std::runtime_error("cardinality() requires an indexed STRING or ID column");
-  }
-  if (!arguments.empty()) {
-    const auto& value = arguments[0];
-    double threshold = value.type == ValueType::INT64
-        ? (double)value.intValue : value.doubleValue;
-    if (!std::isfinite(threshold) || threshold < 0
-        || threshold > HyperLogLog::MAX_PRECISION_THRESHOLD
-        || threshold != std::floor(threshold)) {
-      throw std::runtime_error("cardinality() threshold must be an integer in [0, 40000]");
-    }
-  }
+  validateCardinality(input, arguments, "cardinality");
   AggregateStateOps ops{sizeof(SketchState<HyperLogLog>), initSketch<HyperLogLog>,
       addSketch<HyperLogLog, cardinalityThreshold>,
       valueDouble(input->type) ? addSketchBatch<HyperLogLog, cardinalityThreshold, true>
@@ -996,6 +1205,16 @@ ResolvedAggregate resolveCardinality(
       addSketchRaw<HyperLogLog, cardinalityThreshold>,
       addSketchRawBatch<HyperLogLog, cardinalityThreshold>, mergeCardinality, finishCardinality};
   ops.destroy = destroySketch<HyperLogLog>;
+  if (input->type == ValueType::COLUMN_ONLY) {
+    ops = {sizeof(SketchState<OrdinalCardinality>), initSketch<OrdinalCardinality>,
+        addSketch<OrdinalCardinality, cardinalityThreshold>,
+        addSketchBatch<OrdinalCardinality, cardinalityThreshold, false>,
+        addSketchRaw<OrdinalCardinality, cardinalityThreshold>,
+        addSketchRawBatch<OrdinalCardinality, cardinalityThreshold>,
+        mergeOrdinalCardinality, finishOrdinalCardinality};
+    ops.destroy = destroySketch<OrdinalCardinality>;
+    ops.accumulateOrdBatch = addCardinalityOrds;
+  }
   ops.inlineCapable = false;
   return {BucketValueType::INT128, ValueNature::NUMBER, ops};
 }
@@ -1115,6 +1334,7 @@ BucketScalar finishRank(const void* source,
 
 ResolvedAggregate resolveRank(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
+  requireNumericInput(input, "percentile_rank");
   if (arguments[0].type == ValueType::DOUBLE && !std::isfinite(arguments[0].doubleValue)) {
     throw std::runtime_error("percentile_rank() value must be finite");
   }
@@ -1159,6 +1379,7 @@ BucketScalar finishPercentile(const void* source,
 
 ResolvedAggregate resolvePercentile(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
+  requireNumericInput(input, "percentile");
   double percent = constantDouble(arguments[0]);
   if (!std::isfinite(percent) || percent < 0 || percent > 100) {
     throw std::runtime_error("percentile() percent must be finite and in [0, 100]");
@@ -1180,6 +1401,85 @@ ResolvedAggregate resolvePercentile(
   return {BucketValueType::DOUBLE, input->nature, ops};
 }
 
+// value_count: the number of values, an uint64_t that cannot overflow (a
+// request sees fewer than 2^63 values). A bare column binds with countsValues,
+// so its raw inputs are per-document value counts (BoundValueCounts) read from
+// the column shape: every stored value counts, a repeat in an ARRAY included,
+// for every type. A document without values still adds a count of 0 and an
+// empty domain counts 0. Any other input counts each value it yields. The
+// parser lowers sum(count(f)) over a bare column f to value_count(f), so both
+// share one state.
+LUXIR_UNALIGNED_START
+struct ValueCountState {
+  uint64_t values = 0;
+  bool seen = false;
+} LUXIR_UNALIGNED_END;
+
+void addValueCountBy(void* target, uint64_t count) {
+  ValueCountState state = loadState<ValueCountState>(target);
+  storeState(target, ValueCountState{state.values + count, true});
+}
+
+void addValueCount(void* target, const ValueResult& value,
+                   std::span<const AggregateConstant> arguments) {
+  unused(value);
+  unused(arguments);
+  addValueCountBy(target, 1);
+}
+
+void addValueCountBatch(void* target, std::span<const ScalarValueResult> values,
+                        std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  if (values.empty()) return;
+  uint64_t count = 0;
+  for (const ScalarValueResult& value : values) count += value.valid ? 1 : 0;
+  addValueCountBy(target, count);
+}
+
+void addValueCountRaw(void* target, int64_t count, FieldType::Type columnType,
+                      std::span<const AggregateConstant> arguments) {
+  unused(columnType);
+  unused(arguments);
+  assert(count >= 0);
+  addValueCountBy(target, (uint64_t)count);
+}
+
+void addValueCountRawBatch(void* target, std::span<const int64_t> counts,
+                           FieldType::Type columnType,
+                           std::span<const AggregateConstant> arguments) {
+  unused(columnType);
+  unused(arguments);
+  if (counts.empty()) return;
+  uint64_t count = 0;
+  for (int64_t value : counts) count += (uint64_t)value;
+  addValueCountBy(target, count);
+}
+
+void mergeValueCount(void* target, const void* source,
+                     std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  ValueCountState state = loadState<ValueCountState>(source);
+  if (state.seen) addValueCountBy(target, state.values);
+}
+
+// No value to count is 0, not missing.
+BucketScalar finishValueCount(const void* source,
+                              std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  return BucketScalar::integer((__int128)loadState<ValueCountState>(source).values);
+}
+
+ResolvedAggregate resolveValueCount(
+    const ValueNode* input, std::span<AggregateConstant> arguments) {
+  unused(input);
+  assert(arguments.empty());
+  AggregateStateOps ops{sizeof(ValueCountState), initState<ValueCountState>, addValueCount,
+      addValueCountBatch, addValueCountRaw, addValueCountRawBatch, mergeValueCount,
+      finishValueCount, addKeyedRaw<addValueCountRaw>};
+  ops.countsValues = true;
+  return {BucketValueType::INT128, ValueNature::NUMBER, ops};
+}
+
 AggregateConstant canonicalCardinalityArgument(
     std::span<const AggregateConstant> arguments, uint8_t index) {
   assert(index == 0);
@@ -1193,16 +1493,25 @@ AggregateConstant canonicalPercentileArgument(
 }
 
 constexpr AggregateFunction FUNCTIONS[] = {
-    {"avg", 1, 1, resolveAvg},
-    {"sum", 1, 1, resolveSum},
-    {"min", 1, 1, resolveMin},
-    {"max", 1, 1, resolveMax},
-    {"cardinality", 1, 2, resolveCardinality, true, 0, canonicalCardinalityArgument},
-    {"percentile_rank", 2, 2, resolveRank},
-    {"percentile", 2, 3, resolvePercentile, false, 1, canonicalPercentileArgument},
+    {"avg", 1, 1, resolveAvg, false, 0, nullptr, NaturePolicy::DECIMAL},
+    {"sum", 1, 1, resolveSum, false, 0, nullptr, NaturePolicy::DECIMAL},
+    {"min", 1, 1, resolveMin, false, 0, nullptr, NaturePolicy::SAME},
+    {"max", 1, 1, resolveMax, false, 0, nullptr, NaturePolicy::SAME},
+    {"cardinality", 1, 2, resolveCardinality, true, 0, canonicalCardinalityArgument, NaturePolicy::RAW},
+    {"value_count", 1, 1, resolveValueCount, true, 0, nullptr, NaturePolicy::RAW, true},
+    {"percentile_rank", 2, 2, resolveRank, true},
+    {"percentile", 2, 3, resolvePercentile, true, 1, canonicalPercentileArgument, NaturePolicy::DECIMAL},
+    {"cardinality_state", 1, 2, resolveCardinalityState, true, 0, canonicalCardinalityArgument,
+     NaturePolicy::RAW},
+    {"percentile_state", 1, 2, resolvePercentileState, true, 0, canonicalPercentileStateArgument},
 };
 
 } // namespace
+
+const AggregateFunction& AggregateFunctionRegistry::valueCount() {
+  static const AggregateFunction& function = *find("value_count");
+  return function;
+}
 
 bool AggregateFunction::sameStateArguments(
     std::span<const AggregateConstant> left,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <limits>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -13,6 +14,7 @@
 #include "luxir/schema/Schema.h"
 #include "IndexRamBudget.h"
 #include "PostingsWriter.h"
+#include "SourceWriter.h"
 #include "StoredFieldsWriter.h"
 
 // so IndexHandler can consume protobuf types
@@ -29,24 +31,37 @@ using IndexVal = luxir::api::Val;
 
 
 class CommitInfo;
+class NestedState;
 
 class Inverter {
 private:
   int currDoc = -1;  // the current document being indexed
+  SpaceOrdinal inputSpace = SpaceOrdinal::ROOT;
+  int32_t maxChildRows = 0;
   std::vector<int> deleted; // use a docstream for this?
   std::exception_ptr failure_;
 
 public:
   MemPool pool{&indexingArena()};
 
+private:
+  friend class NestedState;
+  std::unique_ptr<NestedState> nested;
+
+public:
+
   // Running total of RAM held OUTSIDE `pool` (heap hash tables, IdHandler's idPool,
   // string column RAMFiles). Handlers that hold such memory bump this via
-  // IndexHandler::accountExtraRam at their allocation sites, so memSize() is O(1) -
-  // no per-doc walk of indexHandlers. RAM-delegating postings output is not part
-  // of this estimate because PostingsWriter reserves its actual allocation
-  // separately against the same IndexRamBudget.
+  // IndexHandler::accountExtraRam at their allocation sites, so memSize()
+  // never walks the index handlers.
   size_t extraRamBytes = 0;
   void addExtraRam(int64_t delta) { extraRamBytes = (size_t)((int64_t)extraRamBytes + delta); }
+
+  // Staging updates the reservation as buffers grow and are released.
+  // IndexWriter resyncs the rest at batch release. The guard is owned by the
+  // indexing task, then IndexWriter while idle, then the flush task.
+  IndexRamBudget::Guard ramGuard;
+  std::atomic<int64_t> stagedRamBytes = 0;
 
   // Having a handle to the postings writer means that we can start flushing whenever we want or
   // even directly write certain dense columns without uninverting first.
@@ -54,9 +69,13 @@ public:
   PostingsWriter postingsWriter;
 
   const std::shared_ptr<Schema> schema;
+  std::function<bool(std::string_view)> existingField;
+
   using StoredDictionaryProvider = std::function<std::shared_ptr<const StoredCompressionDictionary>(
       std::string_view, const StoredChunkFormat&)>;
   StoredDictionaryProvider storedDictionaryProvider;
+  // The numbering that the segments of the collection share, by space path and resource.
+  std::function<std::shared_ptr<StoredFieldIds>(std::string_view, std::string_view)> storedFieldIds;
 
   // Fixed by ProtoUpdateMessage for the duration of one update so every NOW
   // in every document/value resolves identically. Direct test indexing leaves
@@ -67,12 +86,6 @@ public:
   // It is set asynchronously and consumed by the IndexWriter and is not used by the Inverter itself.
   CommitInfo* commitInfo = nullptr;
 
-  // This inverter's share of the global indexing RAM budget, bound (at zero bytes) to the
-  // constructor's budget. IndexWriter::releaseInverter resyncs it to memSize() once per
-  // batch; a flush grows it by noteFlushWorkspace; the guard's destructor returns the bytes
-  // when the inverter is destroyed (after its flush completes, or at writer close), so
-  // flushing inverters stay counted until their RAM is actually freed.
-  IndexRamBudget::Guard ramGuard;
   // Unversioned direct indexing starts at zero; acquisitions replace empty runs.
   VersionRunBuilder versionRuns;
 
@@ -93,6 +106,10 @@ public:
   // Published at release under indexMutex; never inspect a busy builder.
   uint64_t minDocVersion = UINT64_MAX;
   int32_t acquisitionMaxDoc = 0;
+  // The version of the last request split across several inverters at once,
+  // 0 if none. A failed flush of such a request's inverter cannot be confined
+  // to that request: its other inverters may already be installed.
+  uint64_t splitVersion = 0;
 
   // When true, indexing an id field will automatically queue a delete for previous
   // versions. Set before indexing docs.
@@ -104,20 +121,35 @@ public:
   // Populated after flush() if there were deleted documents
   uint64_t liveGen = 0;
   int32_t liveDocs = 0;
+  // Size of the live docs file written for liveGen; 0 when there is none.
+  uint64_t liveDocsBytes = 0;
 
-  Inverter(luxir::Directory& dir, uint64_t segId,
+  // Allocates sequence numbers for source files ("v<seq>.<epoch>"): the
+  // IndexWriter's durable counter. Required before a segment with sources flushes.
+  std::atomic<uint64_t>* sourceSeq = nullptr;
+
+  // The generation of the source map written by flush(), 0 if the segment has none.
+  uint64_t sourceGen = 0;
+
+  // Keeps the document being indexed as submitted, when the pinned schema keeps
+  // sources. `flags` are source::kFlag* bits. Call once per started document,
+  // after startDoc(); a document that never calls it gets a placeholder.
+  // Throws if the call would put the record anywhere but at the document's ID.
+  void addSource(std::string_view id, std::string_view body, uint64_t version, uint8_t flags);
+
+  Inverter(luxir::Directory& dir, uint64_t segId, uint64_t creatorEpoch,
            const std::function<std::shared_ptr<Schema>()>& schemaProvider = {},
-           IndexRamBudget* ramBudget = nullptr, StoredDictionaryProvider dictionaryProvider = {})
-      : Inverter(dir, segId, schemaProvider ? schemaProvider() : Schema::createDefaultSchema(),
-                 ramBudget, std::move(dictionaryProvider)) {}
+           IndexRamBudget* ramBudget = nullptr, StoredDictionaryProvider dictionaryProvider = {});
 
-  Inverter(luxir::Directory& dir, uint64_t segId, std::shared_ptr<Schema> schema,
-           IndexRamBudget* ramBudget = nullptr, StoredDictionaryProvider dictionaryProvider = {})
-      : postingsWriter(dir, segId, -1, ramBudget, true), schema(std::move(schema)),
-        storedDictionaryProvider(std::move(dictionaryProvider)),
-        ramGuard(ramBudget == nullptr ? IndexRamBudget::Guard() : IndexRamBudget::Guard(*ramBudget, 0)) {}
+  Inverter(luxir::Directory& dir, uint64_t segId, uint64_t creatorEpoch, std::shared_ptr<Schema> schema,
+           IndexRamBudget* ramBudget = nullptr, StoredDictionaryProvider dictionaryProvider = {});
+  ~Inverter();
 
   PostingsWriter& getPostingsWriter() { return postingsWriter; }
+
+  std::optional<IndexRamBudget::Guard> tryReserveFlushWorkspace(int64_t bytes) const {
+    return ramGuard.tryAcquireAdditional(bytes);
+  }
 
   // Charges transient flush memory a handler holds at once (sort scratch,
   // uninverted ords, point buffers) to the draining reservation. Handlers
@@ -125,7 +157,7 @@ public:
   // destroyed, so it grows to the largest such peak, never shrinking per field.
   void noteFlushWorkspace(size_t bytes) {
     if (bytes <= flushWorkspaceBytes) return;
-    if (ramGuard) ramGuard.growDraining((int64_t)(bytes - flushWorkspaceBytes));
+    if (ramGuard) ramGuard.adjustSize((int64_t)(bytes - flushWorkspaceBytes));
     flushWorkspaceBytes = bytes;
   }
 
@@ -152,6 +184,9 @@ public:
   // Record an explicit delete-by-id. Routes through IdHandler's delete hash
   // so all deletes end up as sorted lists after flush.
   void deleteId(std::string_view id, uint64_t version);
+  // Indexes an engine-generated id for the current document. Generated ids are
+  // new by construction, so no older document is looked up or replaced.
+  void indexGeneratedId(std::string_view id);
   size_t retainedDeleteBytes() const;
   size_t deleteCount() const;
 
@@ -162,11 +197,12 @@ public:
 
     PackedTerm fieldName;
     std::shared_ptr<FieldType> fieldType;
+    const SpaceOrdinal space;
 
     IndexHandler(IndexHandler& other) = delete; // let's not move any of these
   public:
-    IndexHandler(PackedTerm fieldName, const std::shared_ptr<FieldType>& fieldType)
-    : fieldName(fieldName), fieldType(fieldType) {
+    IndexHandler(PackedTerm fieldName, const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
+    : fieldName(fieldName), fieldType(fieldType), space(space) {
     }
     virtual ~IndexHandler() = default;
 
@@ -224,6 +260,13 @@ public:
       unused(inverter, points);
       unsupportedValue("typed geo point array");
     }
+    // One value as analyzed tokens with their positions (non-decreasing,
+    // >= 0), for a plugin field type's text output.
+    virtual void indexTokens(Inverter& inverter, std::span<const std::string_view> terms,
+                             std::span<const int32_t> positions) {
+      unused(inverter, terms, positions);
+      unsupportedValue("token");
+    }
 
     virtual void index(Inverter& inverter, const IndexVal& val) {
       if (std::holds_alternative<std::string_view>(val.kind)) {
@@ -244,12 +287,19 @@ public:
 
     // End the indexing phase before any field starts flushing. Handlers that
     // stream large values directly to segment files use this hook to publish
-    // their extent and return the checked-out stream to PostingsWriter.
+    // their slice and return the checked-out stream to PostingsWriter.
     virtual void finishIndexing(Inverter& inverter) {
       unused(inverter);
     }
 
     virtual void flush(Inverter &inverter) = 0;
+
+    // Text handlers of a stored field record position checkpoints per
+    // document; the field's input handler stores them beside its value.
+    virtual void recordCheckpoints() {}
+    virtual void storeCheckpoints(Inverter& inverter, StoredFieldsWriter& writer) {
+      unused(inverter, writer);
+    }
 
     // Extra (non-pool) RAM accounting. A handler that holds memory outside the
     // inverter's pool tracks its current such size and calls accountExtraRam once
@@ -283,15 +333,20 @@ public:
   // a dispatcher never finishes or flushes them.
   class InputHandler {
     friend Inverter;
+    // A physical destination for one logical input.
     struct Branch {
       std::string label;
       IndexHandler* handler;
     };
     PackedTerm fieldName;
     std::shared_ptr<FieldType> fieldType;
+    SpaceOrdinal space;  // Row space of the input, including stored-only inputs.
     LogicalField::Shape shape;
     bool multi;
     StoredFieldsWriter* writer;
+    // Stored values come from the document's source when it holds them (see
+    // FieldType::storedCopy_); the writer lists the field as source-backed.
+    bool sourceBacked = false;
     std::vector<Branch> branches;
     std::vector<GeoPoint> geoPoints;
     size_t geoScratchBytes = 0;
@@ -302,6 +357,7 @@ public:
     void store(Inverter& inverter, const IndexVal& val);
     void checkShape(const IndexVal& val) const;
     void indexPoints(Inverter& inverter, std::span<const GeoPoint> points);
+    void indexFlattened(Inverter& inverter, const IndexVal& val, const FlattenedFieldType& type);
 
     template<typename F>
     void forEachBranch(F&& index) {
@@ -321,7 +377,7 @@ public:
 
   public:
     InputHandler(Inverter& inverter, const ResolvedFieldHandle& resolved,
-                 std::shared_ptr<FieldType> fieldType, StoredFieldsWriter* writer);
+                 std::shared_ptr<FieldType> fieldType, SpaceOrdinal space, StoredFieldsWriter* writer);
     bool operator==(std::string_view name) const { return fieldName == name; }
 
     // Last-wins dedup of a document's input fields by handler, which is one per input
@@ -350,10 +406,15 @@ public:
                             PackedTermHash, PackedTermEqual> indexHandlers;
   boost::unordered_flat_map<std::string, u_ptr<InputHandler>,
                             PackedTermHash, PackedTermEqual> inputHandlers;
+  // The plugin field types' split branches, which own no field of their own.
+  std::vector<u_ptr<IndexHandler>> pluginSplits;
 
   InputHandler& getIndexHandler(std::string_view name) {
     auto iter = inputHandlers.find(name);
-    if (iter != inputHandlers.end()) return *iter->second;
+    if (iter != inputHandlers.end()) {
+      if (iter->second->space != inputSpace) rejectInputSpace(name);
+      return *iter->second;
+    }
     return createInputHandler(name);
   }
 
@@ -365,11 +426,13 @@ public:
   void setDoc(int32_t docid) {
     assert (docid >= currDoc);
     assert (docid < PostingsReader::HARD_MAX_DOC);
+    if (docid != currDoc) sourceHoldsFields_ = false;
     currDoc = docid;
   }
 
   void startDoc() {
     currDoc++;
+    sourceHoldsFields_ = false;
     assert (currDoc < PostingsReader::HARD_MAX_DOC);
   }
 
@@ -412,19 +475,25 @@ public:
   void clearUndoLog();
 
   // Rough (conservative) RAM estimate: the inverter's pool plus everything handlers
-  // hold outside it (extraRamBytes). O(1) - no walk. Over-estimates slightly (pool
-  // capacity steps by chunk), so a size-based flush trips a touch early, never late.
+  // hold outside it (extraRamBytes). Streaming output also samples the open files.
   size_t memSize() {
-    return pool.size() + extraRamBytes + versionRuns.allocatedBytes();
+    return pool.size() + extraRamBytes + versionRuns.allocatedBytes()
+        + (size_t)stagedRamBytes.load(std::memory_order_relaxed) + postingsWriter.retainedOutputBytes();
   }
 
   // True when this inverter has grown past a size cap and should be flushed to a
   // segment. Checked once at the end of an update batch, never mid-request: a
   // whole message stays in one inverter so within-request id overwrites resolve
   // in memory (see ProtoUpdateMessage::handle).
-  bool shouldFlush(size_t ramCap, size_t docCap) {
-    return memSize() > ramCap || (size_t)getMaxDoc() > docCap;
+  bool shouldFlush(size_t ramCap, size_t docCap);
+
+  // Counts stay below the hard limit, including retained rows of failed roots.
+  static bool rowsFit(uint64_t current, uint64_t added) {
+    return current < (uint64_t)PostingsReader::HARD_MAX_DOC
+        && added < (uint64_t)PostingsReader::HARD_MAX_DOC - current;
   }
+  bool hasChildRows() const;
+
 
   /// finishes indexing this segment (also calls finish on the underlying postings writer)
   /// returns true on success if anything was written.
@@ -432,35 +501,74 @@ public:
   bool flush(std::vector<std::string>* filenames = nullptr, std::vector<FileDescriptor>* descriptors = nullptr);
 
 private:
-  IndexHandler* idHandler_ = nullptr;  // cached pointer to the IdHandler, set in createPhysicalHandler
-  // Stored-fields writers, keyed by resource name.  Lazily populated when
-  // fields with the STORED flag are first indexed.  PackedTermHash/Equal
-  // give transparent lookup by string_view/PackedTerm/std::string.
-  boost::unordered_flat_map<std::string, std::unique_ptr<StoredFieldsWriter>,
-                            PackedTermHash, PackedTermEqual> storedFields_;
+  std::unique_ptr<SourceWriter> sourceWriter_;
+  // The current doc's source record holds its field values as indexed
+  // (source::holdsFieldValues), so source-backed fields skip their stored copy.
+  bool sourceHoldsFields_ = false;
+  size_t sourceRamAccounted_ = 0;
+  void flushSource(std::vector<std::string>* filenames, std::vector<FileDescriptor>* descriptors);
 
+  IndexHandler* idHandler_ = nullptr;  // cached pointer to the IdHandler, set in createPhysicalHandler
+  // Stored-fields writers, keyed by space and resource name. Lazily populated
+  // when fields with the STORED flag are first indexed. Transparent lookup
+  // avoids constructing a resource name on a hit.
+  struct StoredResourceKey {
+    SpaceOrdinal space;
+    std::string name;
+    struct View {
+      SpaceOrdinal space;
+      std::string_view name;
+      bool operator==(const View&) const = default;
+    };
+    operator View() const { return {space, name}; }
+  };
+  struct StoredResourceHash {
+    using is_transparent = void;
+    size_t operator()(StoredResourceKey::View key) const noexcept {
+      // Keep root resource hashing, and hence its iteration order, unchanged.
+      return PackedTermHash{}(key.name) ^ (size_t)key.space;
+    }
+  };
+  struct StoredResourceEqual {
+    using is_transparent = void;
+    bool operator()(StoredResourceKey::View a, StoredResourceKey::View b) const noexcept { return a == b; }
+  };
+  boost::unordered_flat_map<StoredResourceKey, std::unique_ptr<StoredFieldsWriter>,
+                            StoredResourceHash, StoredResourceEqual> storedFields_;
+
+public:
   // Get-or-create the StoredFieldsWriter for the named resource (column
-  // family).  config may be null to use defaults.  Called from
+  // family). config may be null to use defaults. Called from
   // createInputHandler for the logical storage owner.
-  StoredFieldsWriter& getOrCreateStoredFields(std::string_view resourceName,
-                                              const StoredFieldType* config) {
-    auto it = storedFields_.find(resourceName);
+  StoredFieldsWriter& getOrCreateStoredFields(SpaceOrdinal space, std::string_view resourceName,
+                                              const StoredFieldType* config = nullptr) {
+    auto it = storedFields_.find(StoredResourceKey::View{space, resourceName});
     if (it != storedFields_.end()) return *it->second;
     const auto& format = config ? config->format_ : StoredChunkFormat{};
+    // Four chunk buffers with growth headroom, doc offsets, and the codec context.
+    // This is a fixed estimate per child resource, independent of batch boundaries.
+    int64_t bytes = space == SpaceOrdinal::ROOT ? 0 : sizeof(StoredFieldsWriter)
+        + (int64_t)8 * format.chunkTarget + (int64_t)2 * format.maxDocsPerChunk * sizeof(int32_t)
+        + StoredChunkCompressor::contextBytes(format, format.chunkTarget);
     auto dictionary = storedDictionaryProvider ? storedDictionaryProvider(resourceName, format) : nullptr;
-    auto writer = std::make_unique<StoredFieldsWriter>(postingsWriter, resourceName, format, std::move(dictionary));
-    auto [newIt, _] = storedFields_.emplace(std::string(resourceName), std::move(writer));
+    auto fieldIds = storedFieldIds ? storedFieldIds(postingsWriter.spacePath(space), resourceName) : nullptr;
+    auto writer = std::make_unique<StoredFieldsWriter>(postingsWriter, format, std::move(dictionary), std::move(fieldIds));
+    auto [newIt, _] = storedFields_.emplace(StoredResourceKey{space, std::string(resourceName)}, std::move(writer));
+    if (bytes) addExtraRam(bytes);
     return *newIt->second;
   }
 
+private:
+  void requireInputSpace(std::string_view name) const;
+  [[noreturn]] void rejectInputSpace(std::string_view name) const;
   InputHandler& createInputHandler(std::string_view name);
-  IndexHandler& createPhysicalHandler(std::string_view name,
-                                      const std::shared_ptr<FieldType>& fieldType);
+  IndexHandler* createPhysicalHandler(std::string_view name,
+                                      const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space);
 
 };
 
 inline std::string format_as(const Inverter& inverter) {
-  return fmt::format("(seg={} max={})",  Postings::getIndexFileNamePrefix(inverter.getSegId()), inverter.getMaxDoc());
+  return fmt::format("(seg=s{} max={})", Postings::segmentKey(inverter.getSegId(), inverter.postingsWriter.creatorEpoch), inverter.getMaxDoc());
 }
 
 } // end namespace

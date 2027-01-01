@@ -43,8 +43,19 @@ protected:
     return sample(doc, seed) % 100 < (uint64_t)percent;
   }
   static bool narrow(int32_t doc) { return a(doc) >= 49995 && a(doc) <= 50004; }
+  // A run of 40 equal values, too short for the value sketch's sample to see.
+  static int64_t under(int32_t doc) { return doc % (N / 40) == 0 ? 50000 : a(doc); }
   static int64_t mixed(int32_t doc) {
     return doc < N / 4 ? 0 : doc >= 3 * N / 4 ? 100000 : a(doc);
+  }
+
+  static size_t firstScalarSet(std::span<const PointsReader::ValueRange> intervals) {
+    for (size_t n = 2; n <= intervals.size(); n++) {
+      MemPool pool;
+      NumericPredicateQuery probe("a_i", intervals.first(n), &pool);
+      if (!probe.usesRangeMasks()) return n;
+    }
+    return intervals.size() + 1;
   }
 
   void SetUp() override {
@@ -63,7 +74,7 @@ protected:
       docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body,
           "a_i", a(doc), "b_i", b(doc), "mixed_i", mixed(doc), "cluster_i", doc,
           "points_i", a(doc), "multi_is", vec_i(a(doc), b(doc)),
-          "under_i", doc % 64 == 0 ? (int64_t)49900 : a(doc)));
+          "under_i", under(doc)));
       if (doc % 3 != 0) docs.back().push_back({"missing_i", a(doc)});
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
@@ -263,11 +274,19 @@ TEST_F(ConjunctionMembershipPlanningTest, QuotesRespectScopeAndProofProjection) 
     EXPECT_FALSE(supplier->quoteMembership(demand));
     demand.demand.horizon = Use::COUNT_WINDOWS;
   }
-  std::array<int64_t, 2> values{40000, 59999};
   std::array<PointsReader::ValueRange, 2> ranges{{{40000, 40000}, {59999, 59999}}};
-  NumericPredicateQuery exact("a_i", values, ranges);
+  NumericPredicateQuery exact("a_i", ranges);
   auto* exactSupplier = exact.createWeight(context, 0)->scorerSupplier(pool, segment);
-  EXPECT_FALSE(exactSupplier->quoteMembership(demand));
+  EXPECT_TRUE(exactSupplier->quoteMembership(demand));
+  NumericPredicateQuery envelope("a_i", 40000, 59999);
+  auto* rangeSupplier = envelope.createWeight(context, 0)->scorerSupplier(pool, segment);
+  auto lead = demand;
+  lead.demand = Query::Demand::fromCandidatesAndSpan(N / 100, N, Use::COUNT_WINDOWS);
+  EXPECT_DOUBLE_EQ(rangeSupplier->quoteMembership(lead)->work, exactSupplier->quoteMembership(lead)->work);
+  lead.demand.candidates = N / 4;
+  EXPECT_GT(exactSupplier->quoteMembership(lead)->work, rangeSupplier->quoteMembership(lead)->work);
+  lead.demand.expectedCandidates = N / 100;
+  EXPECT_DOUBLE_EQ(rangeSupplier->quoteMembership(lead)->work, exactSupplier->quoteMembership(lead)->work);
   NumericPredicateQuery settled("cluster_i", 0, N / 4 - 1);
   auto* supplier = settled.createWeight(context, 0)->scorerSupplier(pool, segment);
   demand.demand = Query::Demand::fromCandidatesAndSpan(1, 1, Use::COUNT_WINDOWS);
@@ -279,12 +298,66 @@ TEST_F(ConjunctionMembershipPlanningTest, QuotesRespectScopeAndProofProjection) 
   EXPECT_FALSE(supplier->quoteMembership(demand));
 }
 
+TEST_F(ConjunctionMembershipPlanningTest, intervalSetsServeWindowsAndCandidateWords) {
+  TermQuery lead("body_w", "t40");
+  std::array<Query*, 1> required = {&lead};
+  auto& segment = reader->segments()[0];
+  auto check = [&](std::span<const PointsReader::ValueRange> intervals) {
+    SCOPED_TRACE(intervals.size());
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    std::vector<Query*> clauses;
+    for (auto interval : intervals) {
+      clauses.push_back(pool.make<NumericPredicateQuery>("a_i", interval.lo, interval.hi));
+    }
+    NumericPredicateQuery set("a_i", intervals, &pool);
+    BooleanQuery either({}, clauses, {}, {}, 1);
+    std::array<Query*, 1> setFilter = {&set}, orFilter = {&either};
+    BooleanQuery withSet(required, {}, {}, setFilter), withOr(required, {}, {}, orFilter);
+    auto* reference = withOr.createWeight(context, 0)->createScorer(pool, segment);
+    ASSERT_NE(nullptr, reference);
+    std::vector<int32_t> expected;
+    int32_t min = 63, max = 16384 - 31;
+    for (int32_t doc = reference->advance(min); doc < max; doc = reference->next()) expected.push_back(doc);
+    EXPECT_EQ(expected, run(withSet, Use::COUNT_WINDOWS, {}, {}, false, min, max, 4289).docs);
+    for (auto consumption : {Consumption::WINDOWS, Consumption::CANDIDATES}) {
+      SCOPED_TRACE((int)consumption);
+      std::array<Consumption, 2> split = {Consumption::WINDOWS, consumption};
+      auto result = run(withSet, Use::COUNT_WINDOWS, {}, split, false, min, max, 4289);
+      EXPECT_EQ(expected, result.docs);
+      if (consumption == Consumption::CANDIDATES) {
+        EXPECT_EQ((std::vector<size_t>{1}), result.stages[1]);
+      }
+    }
+
+    if (set.usesRangeMasks()) {
+      auto* supplier = set.createWeight(context, 0)->scorerSupplier(pool, segment);
+      ASSERT_NE(nullptr, supplier);
+      EXPECT_EQ(Answer::YES, supplier->planBulk(Use::COUNT_WINDOWS, {}).available);
+    }
+  };
+  for (bool table : {false, true}) {
+    SCOPED_TRACE(table);
+    std::array<PointsReader::ValueRange, 1000> intervals;
+    for (size_t i = 0; i < intervals.size(); i++) {
+      int64_t lo = table ? 9000 + (int64_t)i * 61 : 70000 + (int64_t)i * 27;
+      intervals[i] = {lo, lo + 7};
+    }
+    if (!table) intervals[0] = {100, 107};
+    auto all = std::span(intervals);
+    size_t count = firstScalarSet(all);
+    ASSERT_GT(count, 2u);
+    ASSERT_LE(count, all.size());
+    for (size_t n : {count - 1, count, (size_t)100, all.size()}) check(all.first(n));
+  }
+}
+
 TEST_F(ConjunctionMembershipPlanningTest, UnderestimatedYieldDoesNotClearLeadMargin) {
   TermQuery t45("body_w", "t45");
   NumericPredicateQuery range("under_i", 49995, 50004);
   std::array<Query*, 1> terms{&t45}, filters{&range};
   BooleanQuery query(terms, {}, {}, filters);
-  auto matches = [](int32_t doc) { return doc % 64 != 0 && narrow(doc); };
+  auto matches = [](int32_t doc) { return under(doc) >= 49995 && under(doc) <= 50004; };
   MemPool pool;
   Query::Context context(pool, *reader);
   auto* supplier = range.createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
@@ -300,7 +373,7 @@ TEST_F(ConjunctionMembershipPlanningTest, UnderestimatedYieldDoesNotClearLeadMar
 }
 
 TEST_F(ConjunctionMembershipPlanningTest, AdverseYieldRejectsAnOtherwiseCheaperLead) {
-  NumericPredicateQuery incumbent("b_i", 10000, 89999), challenger("a_i", 25000, 74999);
+  NumericPredicateQuery incumbent("b_i", 10000, 89999), challenger("a_i", 26000, 73999);
   std::array<Query*, 1> mandatory{&incumbent}, filters{&challenger};
   BooleanQuery query(mandatory, {}, {}, filters);
   MemPool pool;
@@ -323,16 +396,23 @@ TEST_F(ConjunctionMembershipPlanningTest, AdverseYieldRejectsAnOtherwiseCheaperL
   for (auto use : {Use::COUNT_WINDOWS, Use::MATCH_WINDOWS}) {
     auto result = run(query, use, {}, split);
     EXPECT_EQ((std::vector<size_t>{0}), result.stages[0]);
-    EXPECT_EQ(ids([](int32_t doc) { return b(doc) >= 10000 && b(doc) < 90000 && a(doc) >= 25000 && a(doc) < 75000; }), result.docs);
+    EXPECT_EQ(ids([](int32_t doc) { return b(doc) >= 10000 && b(doc) < 90000 && a(doc) >= 26000 && a(doc) < 74000; }), result.docs);
   }
 }
 
 TEST_F(ConjunctionMembershipPlanningTest, UnquotedSuppliersKeepCostOrder) {
   TermQuery t10("body_w", "t10");
   NumericPredicateQuery missing("missing_i", 0, 89999), multi("multi_is", 0, 89999), points("points_i", 0, 89999);
-  std::array<int64_t, 2> values{40000, 59999};
-  std::array<PointsReader::ValueRange, 2> ranges{{{40000, 40000}, {59999, 59999}}};
-  NumericPredicateQuery exact("a_i", values, ranges);
+  std::array<PointsReader::ValueRange, 1000> intervals;
+  for (size_t i = 0; i < intervals.size(); i++) {
+    int64_t value = 40000 + (int64_t)i * 31;
+    intervals[i] = {value, value};
+  }
+  size_t count = firstScalarSet(intervals);
+  ASSERT_LE(count, intervals.size());
+  auto ranges = std::span(intervals).first(count);
+  MemPool intervalPool;
+  NumericPredicateQuery exact("a_i", ranges, &intervalPool);
   for (auto* range : {&missing, &multi, &points, &exact}) {
     std::array<Query*, 1> terms{&t10}, filters{range};
     BooleanQuery query(terms, {}, {}, filters);
@@ -348,7 +428,8 @@ TEST_F(ConjunctionMembershipPlanningTest, UnquotedSuppliersKeepCostOrder) {
       if (range == &missing) return doc % 3 != 0 && a(doc) < 90000;
       if (range == &multi) return a(doc) < 90000 || b(doc) < 90000;
       if (range == &points) return a(doc) < 90000;
-      return a(doc) == 40000 || a(doc) == 59999;
+      int64_t value = a(doc);
+      return std::ranges::any_of(ranges, [&](auto interval) { return interval.lo == value; });
     });
     for (auto use : {Use::COUNT_WINDOWS, Use::MATCH_WINDOWS}) {
       auto incumbent = run(query, use, order);
@@ -360,9 +441,10 @@ TEST_F(ConjunctionMembershipPlanningTest, UnquotedSuppliersKeepCostOrder) {
   }
 }
 
-TEST_F(ConjunctionMembershipPlanningTest, AdmissionSketchAliasKeepsTheIncumbent) {
-  // Scale the admission fixture's prefix to get past the exact 16k sketch
-  // tail without building millions of documents in a unit test.
+TEST_F(ConjunctionMembershipPlanningTest, PeriodicValuesDoNotMisleadAdmission) {
+  // Zeros at a power-of-two period in the second half, which a fixed sampling
+  // stride would read alone. The size gets past the exact 16k sketch tail
+  // without building millions of documents in a unit test.
   constexpr int32_t M = 524288;
   CollectionHelper alias("membership_alias");
   auto writer = alias.getIndexWriter();
@@ -391,7 +473,7 @@ TEST_F(ConjunctionMembershipPlanningTest, AdmissionSketchAliasKeepsTheIncumbent)
   auto* supplier = range.createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
   ASSERT_NE(nullptr, supplier);
   auto truth = ids([&](int32_t doc) { return value(doc) < 10000; }, 0, M);
-  EXPECT_GT(supplier->membershipWork(M).matches, (double)truth.size() * 3);
+  EXPECT_NEAR((double)truth.size(), supplier->membershipWork(M).matches, M / 25.0);
   auto result = run(query, Use::COUNT_WINDOWS);
   EXPECT_EQ((std::vector<size_t>{0, 1}), result.stages[0]);
   EXPECT_EQ((std::vector<size_t>{2}), result.stages[1]);
@@ -437,6 +519,21 @@ TEST_F(ConjunctionMembershipPlanningTest, OpaqueDomainsScoredAndPullDoNotUseTheP
   }
 }
 
+
+// Unscored required clauses alone plan membership windows like a filtered
+// count body (the planner observes both clauses).
+TEST_F(ConjunctionMembershipPlanningTest, RequiredOnlyClausesPlanMembership) {
+  TermQuery t40("body_w", "t40");
+  NumericPredicateQuery selective("a_i", 49995, 50004);
+  std::array<Query*, 2> clauses{&t40, &selective};
+  BooleanQuery query{std::span(clauses), {}, {}, {}};
+  auto expected = ids([](int32_t doc) { return term(doc, 40) && narrow(doc); });
+  for (auto use : {Use::COUNT_WINDOWS, Use::MATCH_WINDOWS}) {
+    auto result = run(query, use);
+    EXPECT_EQ(expected, result.docs);
+    EXPECT_EQ(2u, result.stages[0].size() + result.stages[1].size());
+  }
+}
 
 TEST_F(ConjunctionMembershipPlanningTest, VerifyingRangeLeadCostIsItsApproximation) {
   // A verifying column range estimates its matches but iterates every

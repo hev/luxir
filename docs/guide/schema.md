@@ -11,15 +11,165 @@ Choose a type based on how you want to search and use the values:
 
 | Type | Description and typical uses |
 |---|---|
+| `nested` | Structural object path; see [Nested documents](nested.md). Accepts an object, an array of objects, null or an empty array. |
 | `text` | Analyzed text for full-text search: titles, descriptions, and article bodies. An analyzer splits each value into searchable tokens for word and phrase queries. |
 | `string` | A whole value for exact matching, filtering, sorting, and faceting: categories, tags, and product codes. Values are not split into words. |
 | `int` | Signed 64-bit integer: counts, quantities, and years. |
 | `float` | 32-bit floating-point number: measurements and other numeric values where single precision is sufficient. |
 | `double` | 64-bit floating-point number for greater precision than `float`. |
+| `decimal` | Fixed-point number with a required `scale` (0 to 18 digits after the point). See [Decimals](#decimals). |
+| `ip` | IPv4 or IPv6 address, stored as a 16-byte term. See [IP addresses](#ip-addresses). |
+| `boolean` | `true` or `false`: flags and on/off attributes. |
 | `date` | Timestamp with `ms` (default) or `ns` storage precision. Ingest accepts ISO-8601 text or numeric epoch values in the field's unit. See [Dates](dates.md). |
+| `local_date` | Calendar date with no time of day (birthday, invoice date), supplied as `2024-06-25` or epoch milliseconds at UTC midnight. Queries and calendar facets ignore `time_zone`. See [Calendar dates](dates.md#calendar-dates-local_date). |
 | `vector` | Dense vector of floating-point values, such as an embedding. Set a similarity metric to enable nearest-neighbor search. See [Vector search](vector-search.md). |
+| `sparse_vector` | Learned sparse weights with binary16 precision for dot-product `sparse` queries. String keys and uint32 ids share one vocabulary. See [Sparse vector](query-reference.md#sparse-vector). |
 | `geo_point` | Geographic location supplied as `[longitude, latitude]`, an object, a string, or a geohash, for distance and bounding-box queries. See [Geo search](geo-search.md). |
+| `flattened` | A JSON object with open-ended keys, indexed as one field: labels, tags, and log or OpenTelemetry attributes. Query and facet a leaf by its key path. See [Flattened objects](#flattened-objects). |
+| `long_range`, `double_range`, `date_range` | An interval of `int`, `double`, or `date` endpoints, such as a validity window, a price band, or an event's duration. See [Range types](#range-types). |
 | `id` | Unique document identifier, reserved for the built-in `id` field. Used to identify documents for replacement and deletion. |
+
+### Decimals
+
+`decimal` stores `value * 10^scale` as a signed 64-bit integer. Set the
+required `scale` from 0 to 18; it is inherited from `parent` like other
+properties. A direct `scale` is invalid on other types; an inherited scale
+is ignored when a child changes type. There is no default decimal
+suffix. For example:
+
+```json
+{"fields":{"price":{"type":"decimal","scale":2,"index":"range"}}}
+```
+
+JSON integers, floating-point numbers and numeric strings are accepted.
+Excess fractional digits round half away from zero: `1.005` and `"1.005"`
+become 1.01 at scale 2, and -1.005 becomes -1.01. JSON floating-point inputs
+use their shortest round-trip text, rather than their binary expansion.
+Exponents and long fractions are accepted; overflow after rounding rejects
+an ingest value. Out-of-domain exact-match literals match nothing, and
+range bounds saturate to the field's value domain. Scale is persisted with the
+field type; reading or merging data under a different type or scale is rejected.
+
+Match and `any_of` literals round like ingest. Range bounds round in the
+requested direction: `gte: 10.005` starts at 10.01, while `lt: 10.005`
+includes values through 10.00. Integer field bounds also round directionally
+(`gte: 9.5` starts at 10); integer ingest and exact-match literals still
+reject non-integral values.
+
+Results are doubles by default, computed as raw divided by `10^scale`.
+This applies to documents, facet buckets and range bounds, sort values,
+collapse keys, and decimal statistics. The int64 storage is exact; doubles
+can lose distinctions at large magnitudes.
+
+The request or operation flag `decimal_scaled` instead returns raw integers
+and interprets decimal field literals as raw integers. Integral numeric
+strings, including `"1250.0"`, mean raw 1250 at every scale; non-integral
+match literals are rejected. Bounds still round directionally in raw units.
+Ingest always uses decimal values and is unaffected by the flag. Combine
+`decimal_scaled` with `int64_str` to round-trip large raw integers through
+JSON strings. Averages and percentiles remain doubles (in raw units under the flag).
+
+Range facet gaps and origins must be exact multiples of `10^-scale`; gaps
+must be positive. With `decimal_scaled` they use raw units. Selection,
+`min`, `max`, `sum`, and `avg` retain the scale when possible, aggregating
+raw values exactly (INT128 sums). Arithmetic and mixed-scale expressions
+decode to numeric values. Expression constants always mean values, independent
+of `decimal_scaled`. Same-scale comparisons use raw values; per-document
+comparisons against numeric constants use raw integer bounds when representable.
+A decimal sum wider than int64 renders as a double by default; scaled
+output emits null with an aggregate overflow warning, as integer sums do.
+
+### IP addresses
+
+`ip` accepts IPv4 and IPv6 text. IPv4 uses the IPv6 v4-mapped encoding, so
+`10.0.0.1` and `::ffff:10.0.0.1` are equal. Results use dotted IPv4 for mapped
+addresses and compressed lowercase IPv6 otherwise. Sorting follows address
+byte order. The default suffix templates are `_ip` and multi-valued `_ips`.
+
+IP fields require `index: "match"` (the default), and reject `stored: true`.
+There is no original source text to retain. Columns support retrieval, field
+facets, sorting, collapse, and column-only value expressions such as `count`.
+Facet selection and collapse identity use the encoded address.
+
+`match` accepts an address or CIDR: `10.1.2.3/8` matches the entire `10.0.0.0/8`
+network because host bits are ignored. IPv4 `/0` covers all mapped IPv4
+addresses; IPv6 `::/0` covers all addresses. `/32` for IPv4 and `/128` for
+IPv6 match one address. Range bounds and `any_of` members must be addresses;
+CIDR is rejected there. Numbers, zone ids, and text containing NUL reject.
+Prefix, wildcard/regexp, case-insensitive match, fuzzy matching, and facet
+`term_filter` are unsupported. IP fields cannot be bare-word fields in
+`simple_query`, but as one of its [qualifiers](query-reference.md#qualifiers)
+`addr:10.0.0.1` is an exact match. Wildcard `multi_match`
+field expansion probes each IP field and skips text it cannot parse.
+
+### Booleans
+
+`boolean` accepts JSON `true`/`false` and the strings `"true"`/`"false"`;
+other values, including numbers 0 and 1, reject the document. Query literals
+use the same rules: `flag:true`, `{"match": {"flag": false}}`.
+
+Values are stored as 0/1 in the integer column. Sorting puts `false` before
+`true`; field facet bucket values and collapse keys are JSON booleans.
+Range queries accept boolean bounds, but range facets are not supported.
+The default is `index: "none"`, as for `int`; `index: "range"` and
+`index: "match"` add the corresponding numeric indexes. For filtering on a
+boolean, `range` is the faster of the two, and the `_b`/`_bs` templates use it.
+If every document has the flag, filtering on it alone without an index is about
+as fast, and a few times slower if some have no value; an index still helps when
+few documents match, or when another clause is selective.
+
+Retrieved values are JSON booleans. Document columns have no boolean kind,
+so gRPC returns a `col_val` column holding one boolean value (or array) per
+document. Value expressions preserve booleans through selection (`min`,
+`max`, and choices between booleans); arithmetic, `sum`, and `avg` produce
+numbers. Summing a boolean counts true values.
+
+### Range types
+
+A range value is an object with an optional lower bound (`gte` or `gt`) and an
+optional upper bound (`lte` or `lt`); a missing side is an open end:
+
+```json
+{"id": "promo-7", "valid": {"gte": "2024-06-01", "lt": "2024-07-01"}, "price": {"gte": 10.5, "lte": 20}}
+```
+
+Ingest is strict about the endpoint type: `long_range` rejects fractional
+endpoints, and long or date endpoints outside the supported scalar domain
+fail the document. An exclusive bound moves one value inward (`{"gt": 5}` on
+`long_range` starts at 6). A lower bound above the upper bound, including an
+empty interval after exclusive bounds, fails the document.
+
+Luxir treats a partial date as its whole granule at ingest: `{"gte": "2024-06"}`
+starts at the first millisecond of June and `{"lte": "2024-06"}` ends at its
+last millisecond. `gt` excludes the whole named granule, as does `lt`.
+Elasticsearch and OpenSearch differ: when they ingest a range field, a
+partial-date `lte` such as `"2024-06"` does not extend to the end of the month. Dates without an explicit
+offset are evaluated in UTC at ingest. `date_range` uses millisecond precision;
+ISO strings, epoch milliseconds, `now`, and date math follow the scalar
+`date` rules. Query bounds follow the scalar range-query coercion rules.
+
+For `double_range`, an open lower end is `-Infinity` and an open upper end is
+`Infinity`; explicit infinities at those ends have the same meaning. NaN is
+rejected at ingest and in queries. `gt: "Infinity"` or `lt: "-Infinity"` makes
+an empty interval. Negative and positive zero remain distinct, with `-0.0`
+below `+0.0`. Long and date open ends extend to the int64 limits.
+
+Search results return `{"gte": lower, "lte": upper}`, omitting open ends.
+Date endpoints follow the request's date output mode: epoch milliseconds by
+default, ISO strings with `date_iso`, milliseconds with `date_ms`, or
+nanoseconds with `date_ns`. This applies to both ROWS and COLUMNS responses.
+
+Range fields require `column` (the default) and support `index: "none"`
+(the default) or `index: "range"` for an optional query index. They do not
+support `stored` or `index: "match"`. Multi-valued range fields are not
+supported yet.
+
+The [range query](query-reference.md#range-fields) supports `intersects`,
+`contains`, and `within`. `match` finds intervals containing a point value;
+a partial date matches intervals overlapping its granule. `multi_match`
+accepts explicitly named range fields and field weights;
+wildcard field selectors do not select range fields. Sort, facets, collapse,
+value expressions, and `any_of` are not supported on range fields.
 
 ### `text` versus `string`
 
@@ -47,6 +197,71 @@ When one value needs both full-text search and whole-value
 sorting or faceting, use a `text` field with a `string`
 [variant](#field-variants). The built-in `_name` template provides this
 combination for names.
+
+### Flattened objects
+
+A `flattened` field takes a JSON object (or an array of objects) and indexes
+every leaf into one string field, however many distinct keys appear. Use it
+when key sets are open-ended, such as Kubernetes labels or OpenTelemetry
+attributes, so that they do not create one field per key:
+
+```json
+{"fields": {"labels": "flattened"}}
+```
+
+```json
+{"id": "pod-1", "labels": {"app": "web", "env": "prod", "tier": {"zone": "a"}, "port": 8080}}
+```
+
+Name a leaf by its key path: the field name, a `.`, and the object keys
+joined with `.`. Everything after the field name is the key path, so keys may
+hold any character, dots included (`labels.app.kubernetes.io/name`). A
+flattened field inside a [nested path](#nested-paths-and-qualified-field-names)
+works the same way: `items.tags.color`.
+
+| Query | Matches |
+|---|---|
+| `labels.app:web` | the leaf `app` equals `web` |
+| `labels.tier.zone:a` | a nested leaf |
+| `labels.app:=(web, db)` | any of the values (`any_of`) |
+| `labels.app:we*` | prefix |
+| `labels.app:[a TO m]`, `labels.port:>=8000` | ranges compare as strings |
+| `labels.port:*` | the leaf exists |
+| `labels:prod` | any leaf equals `prod` |
+| `labels:*` | the field has any value |
+
+A [field facet](faceting.md) on `labels.app` counts the values of that key,
+with bucket labels that leave out the key path; a facet on `labels` counts
+leaf values across all keys. `selected`, `mincount: 0`, `after` paging and
+`term_filter` `prefix`, `include`, `exclude` and partitions work on both.
+
+Leaves are strings: numbers and booleans index their text, as in a `string`
+field, so `8080` matches `labels.port:8080` and ranges compare text (`"10"`
+sorts before `"9"`). An array contributes each element under the same key
+path. A key path names leaves: `labels.tier:*` does not match `tier.zone`.
+A key that contains `.` is indistinguishable from nesting.
+
+Retrieving the field returns an object: in rows as the field's value, in
+column format as a `col_val` column with one object per document. With
+`"stored": true` it is the object as indexed. Without it, the object is
+rebuilt from the index: leaves come back as strings, keys in sorted order,
+several values under one key path as a sorted, deduplicated array, and a leaf
+whose key path and value exceed the 255-byte term limit in its fitted form
+(see [Long terms](#long-terms)). Key paths cannot be retrieved on their own.
+
+Flattened fields are always multi-valued (`set`), `index: match` and
+`column: true`; they cannot have variants or a normalizer. `depth_limit`
+(default 20) rejects a document whose objects nest deeper. `ignore_above`
+(default 0, no limit) skips leaves longer than that many bytes; a stored copy
+keeps them. Neither changes existing segments.
+
+The supported operations are those of the term dictionary. Sorting,
+collapse, value expressions, range facets, distinct counts, wildcard, regex
+and fuzzy queries, `case_insensitive`, `term_filter` regexes, `missing` on a
+key path facet, and free-text `simple_query` fields are rejected with an
+error. A flattened field is a set of terms, not a nested document, so a
+query cannot require two leaves to come from the same array element; use a
+[nested path](nested.md) for that.
 
 ## Read the schema
 
@@ -116,13 +331,17 @@ The built-in templates are:
 
 | Suffix | Type and default behavior |
 |---|---|
+| `_nested` | Nested object path; structural, with no scalar value. |
 | `_s` | Indexed exact string with a column. |
 | `_sc` | Column-only exact string. |
 | `_ss`, `_ssc` | Multi-valued forms of `_s` and `_sc`. |
 | `_i`, `_is` | Integer column, single- or multi-valued. |
+| `_b`, `_bs` | Boolean column with a points index (`index: "range"`), single- or multi-valued. |
+| `_ip`, `_ips` | IP address terms, single- or multi-valued. |
 | `_f`, `_fs` | Float column, single- or multi-valued. |
 | `_d`, `_ds` | Double column, single- or multi-valued. |
-| `_dt`, `_dts` | Date column, single- or multi-valued. |
+| `_dt`, `_dts` | Date column with a points index (`index: "range"`), single- or multi-valued. |
+| `_ld`, `_lds` | Calendar-date (`local_date`) column with a points index (`index: "range"`), single- or multi-valued. |
 | `_p`, `_ps` | Geo point column with a points index (`index: "range"`), single- or multi-valued. |
 | `_t` | Unicode-word text with NFKC case folding, accent folding, English possessive removal, and KStem English stemming. The general-purpose text field. |
 | `_u` | Unicode-word text, case- and accent-sensitive. |
@@ -136,7 +355,11 @@ The built-in templates are:
 Text fields are **stored** in the default compressed **stored_resource**.
 Numeric suffixes are column-backed but do not build a points index by default;
 range and exact-match queries still work by quickly scanning the column. Define a
-concrete field with `index: "range"` when those operations need a points index.
+concrete field with `index: "range"` when those operations need a points index,
+or `index: "match"` for a term dictionary that serves exact matches and lets
+field facets on low- and medium-cardinality values count without scanning the
+column (see [Faceting](faceting.md)). For timestamps, see
+[Range index for timestamps](dates.md#range-index-for-timestamps).
 The geo suffixes `_p` and `_ps` build one by default, because geo queries are
 their only use.
 
@@ -198,6 +421,56 @@ POST /collections/catalog/_search
 
 An explicit definition overrides a template for that field. You can also
 define every field individually if the field names are known in advance.
+
+## Synonym sets
+
+Store named sets in the collection schema to reuse them in
+[instant searches](typo-tolerance.md#synonyms). A set does nothing until a
+search names it. Each set holds the same entries you can write inline.
+
+```http
+POST /collections/furniture/_schema?mode=set
+
+{
+  "synonyms": {
+    "products": [
+      ["couch","sofa"],
+      {"from":"ceiling lamp","to":"ceiling light","weight":0.7}
+    ]
+  }
+}
+```
+
+If you indexed the furniture in the [synonyms example](typo-tolerance.md#synonyms),
+try the stored set alongside an inline entry.
+
+```http
+POST /collections/furniture/_search
+
+{
+  "query": {"instant_query": {
+    "q":"couch",
+    "fields":["title_t"],
+    "synonyms":["products",["desk","writing table"]]
+  }},
+  "fields":["id"]
+}
+```
+
+The search uses the set from its schema snapshot. Use `"synonyms":"products"`
+when the search needs just one set. Unknown names are errors. Write the entries
+of a set directly in its array. A set cannot name another set.
+
+`mode=set` replaces each named set in the body and keeps the others. An empty
+array keeps the name with no entries. To remove a name, fetch the authored
+schema, omit the name, and write it back with `mode=replace_all`. The authored
+and resolved views both show the entries.
+
+Use `expected_generation` on a schema write to protect against concurrent
+changes. Get the `generation` from the last schema write or from
+`GET /collections/furniture/_schema?view=resolved`. If it is `42`, pass
+`?expected_generation=42`. A write against a different generation returns
+HTTP 409. In gRPC, both GetSchema and SetSchema return `generation`.
 
 ## Define fields
 
@@ -268,22 +541,35 @@ publication advances the schema generation.
 
 | Key | Meaning |
 |---|---|
-| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `date`, `vector`, `geo_point`, `id` |
-| `index` | `match`, `range`, or `none`; absent = the type's default (`text`/`string` index for match, numerics don't) |
-| `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for non-`text` types |
+| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`, `vector`, `sparse_vector`, `geo_point`, `flattened`, `long_range`, `double_range`, `date_range`, `id` |
+| `scale` | `decimal` only, required from 0 to 18; inherited from `parent`. |
+| `index` | `match`, `range`, or `none`; absent = the type's default (`text`/`string`/`sparse_vector` index for match, numerics don't) |
+| `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for types other than `text` and `sparse_vector` |
 | `multi` | `false`, `true`, `"set"`, or `"array"`; see [Multi-valued modes](#multi-valued-modes) |
 | `stored` | keep canonical source text for TEXT/STRING/ID retrieval, before analysis/normalization; default on for `text` only; ignored for numerics |
+| `stored_copy` | with `_source_` enabled, `false` permits a stored root TEXT/STRING field to be served from its document source. Inherits from a parent when set there, then from the selected stored resource |
 | `stored_resource` | stored-field group for TEXT/STRING/ID; empty or absent inherits, falling back to `_stored_`; see [Stored resources](#stored-resources) |
 | `analyzer` | `text` only: `{"char_filters": [...], "tokenizer": <component>, "filters": [...]}`, or the name of a registered analyzer such as `"english"`; see [Text analysis](#text-analysis) |
 | `normalizer` | `string` only: a list of filter components applied to each whole value, with no tokenizer; see [STRING normalization and length](#string-normalization-and-length) |
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
+| `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
+| `common_grams` | Positive inverse frequency cutoff for storing [common word pairs](#common-word-pairs) on text fields with indexed positions |
+| `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
+| `offsets` | `text` only: store a sample of source offsets, one per 128 positions, beside long stored text; default `true`; see [Offsets for highlighting](#offsets-for-highlighting) |
+| `k1` | `text`, `string`, and `id`: BM25 term frequency saturation, finite and at least `0`, default `1.2`; see [BM25 parameters](#bm25-parameters) |
+| `b` | `text` only: BM25 length normalization, `0` to `1`, default `0.75`; see [BM25 parameters](#bm25-parameters) |
+| `stored_phrases` | `text` only: verify phrases against the logical field's stored source in segments without positions. Inherits from the parent, defaulting to `false` |
 | `unit` | `date` only: `ms` (default) or `ns`. Inherits from the parent and is part of the field signature. An existing date definition cannot change its resolved unit. |
 | `variants` | Map from label to another field definition receiving the same input value; bare type strings work here too; see [Field variants](#field-variants) |
-| `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings; see [Default bindings for variants](#default-bindings-for-variants) |
+| `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings, and `sort` for sorts (default: the value binding); see [Default bindings for variants](#default-bindings-for-variants) |
+| `plugin_type` | A field type a plugin registers (`{"name": ..., "params": {...}}`); its values split into outputs, which are variants of the field. See [Plugins: field types](../dev/plugins.md#field-types) |
 | `parent` | inherit any unset properties from a field or template |
-| `dims`, `truncate_dims`, `metric`, `normalized`, `normalize_on_write` | `vector` only; `metric`: `l2`, `ip`, `cosine`, `none`; see [Vector search](vector-search.md) |
+| `dims`, `truncate_dims`, `metric`, `normalized`, `normalize_on_write`, `encoding` | `vector` only; `metric`: `l2`, `ip`, `cosine`, `hamming`, `none`; `encoding`: `f32`, `f16`, `bf16`, `sq8`, `bit` (`hamming` defaults to and requires `bit`); see [Vector search](vector-search.md) |
 | `ignore_malformed`, `ignore_z_value` | `geo_point` only; skip malformed points instead of failing the document, and accept and drop a third (altitude) coordinate. `ignore_malformed` defaults to `false`; `ignore_z_value` defaults to `true`. See [Malformed points and altitude](geo-search.md#malformed-points-and-altitude). |
-| `ann` | `vector` only; approximate index codec and parameters. PQ is the default; RaBitQ requires explicit `codec:"rabitq"`. See [Index settings](vector-search.md#index-settings). |
+| `depth_limit`, `ignore_above` | `flattened` only: the deepest object nesting accepted (default 20), and the longest leaf indexed, in bytes (default 0, no limit). See [Flattened objects](#flattened-objects). |
+| `reverse_map` | `nested` only; defaults to `true`. Store each child row's owner in segments written from now on; see [Declaring nested paths](nested.md#declaring-nested-paths). |
+| `coerce` | `int`, `float`, `double`, `decimal` only; default `true`. A zero-length string is treated as no value, like a null or an absent field, and an empty array element is dropped. A whitespace-only or otherwise unparsable string still fails the document. Set `false` to reject empty strings too. Applies to ingest; a query value must still parse. A numeric variant of a field follows the option of the field it indexes, not its own. |
+| `ann` | `vector` only; approximate index codec and parameters. RaBitQ is the default; PQ requires explicit `codec:"pq"`. See [Index settings](vector-search.md#index-settings). |
 
 Every property is optional. Absent means "inherit from `parent`, else the
 type's default", and the schema you read back stays as sparse as the one you
@@ -312,7 +598,7 @@ Validation includes inherited ANN settings and variants.
 ### Multi-valued modes
 
 `multi` is inherited when omitted and defaults to `false` (one value).
-`true` selects the type's default: set for INT, FLOAT, DOUBLE, DATE, and
+`true` selects the type's default: set for INT, FLOAT, DOUBLE, DECIMAL, BOOLEAN, IP, DATE, and
 STRING; array for TEXT, VECTOR, and GEO_POINT. Explicit `"set"` and `"array"`
 select a mode. Array-only primary types reject `"set"`; ID is reserved for
 the single-valued `id` field.
@@ -328,7 +614,9 @@ the single-valued `id` field.
 Bare multi-valued numeric, date, and STRING fields sort by their minimum
 ascending and maximum descending in both modes. Per-document numeric reducers
 such as `min(f)`, `max(f)`, `count(f)`, `sum(f)`, and `avg(f)` consume the stored
-values. Default facets count each document once per bucket in either
+values; `count(f)` also counts STRING, ID and GEO_POINT values, so a set
+counts a repeated value once and an array counts each repeat. Default facets
+count each document once per bucket in either
 mode, even when several values fall in that bucket. Indexed STRING postings
 also contain each document once per term in both modes.
 
@@ -372,6 +660,7 @@ POST /collections/logs/_schema
 | `max_docs_per_chunk` | most documents per chunk, 1 to 65536; default 128, or 1024 with `zstd` |
 | `zstd_dictionary` | `zstd` only: enable one dictionary per resource, shared by its segments; trained by a merge |
 | `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536. Requires `zstd_dictionary` |
+| `stored_copy` | default for fields assigned to this resource, including `_stored_`. Defaults to `true` |
 
 Larger chunks compress better, but returning one stored document decompresses
 its whole chunk. Chunks are compressed as documents are indexed, so the codec
@@ -408,6 +697,210 @@ There is no automatic retraining. Changing `zstd_dictionary`,
 `zstd_dictionary_bytes` or the codec clears the current dictionary so a later
 merge can train another. After a restart, the dictionary from the largest
 live segment carrying one is used.
+
+### The `_source_` resource (experimental)
+
+The reserved stored resource `_source_` keeps every document exactly as
+submitted, in files apart from the index (the `separated` layout); see
+[Documents](documents.md#keeping-documents-as-submitted-_source_). Declaring it
+turns the store on for documents indexed from then on. No field may name it as
+its `stored_resource`, and only `_source_` may use the separated layout in this
+release. Every key is optional.
+
+```json
+"stored_resources": {
+  "_source_": {"codec": "zstd", "excludes": ["password_s"]}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `false` keeps the entry but stops storing sources for new documents. **It also deletes existing sources: the next merge of a segment drops that segment's sources and their files for good, and switching the store on again does not bring them back.** Absent means `true` |
+| `layout` | `separated`, the only layout `_source_` takes (absent selects it) |
+| `codec` | `zstd` (default) or `lz4` |
+| `zstd_level` | `zstd` only: 1 to 22, for flushes and merges alike; by default flushes compress at 3 and a merge that rewrites a flushed block at 7 |
+| `chunk_size_bytes` | target uncompressed bytes per block, 1024 to 4194304; default 16384. One document larger than this gets a block of its own |
+| `max_docs_per_chunk` | most documents per block, 1 to 65536; absent lets the bytes alone close a block |
+| `min_live_ratio` | a merge keeps referencing a source file while at least this fraction of its documents is live, and rewrites the live ones otherwise; above 0 up to 1, default 0.5 |
+| `min_file_bytes` | a merge also rewrites a source file smaller than this so small files fold together; default 4194304 |
+| `max_files` | a merged segment references at most this many source files plus the one it writes (more only when a file it would rewrite cannot be read and is kept as it is); files holding less than `1/max_files` of its live source bytes are rewritten together; default 32 |
+| `includes` | keep only these paths of each document's source; see [Documents](documents.md#keeping-only-part-of-the-source) |
+| `excludes` | keep all but these paths; at most one of `includes` and `excludes` |
+| `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding 512 KiB of source, trained again as the store grows, and used by files large enough to gain from it; default `true` |
+| `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536 |
+
+Inline stored resources keep physical copies by default. Set `"stored_copy": false`
+on an inline resource or field to let a stored root TEXT or STRING field use
+the original document when it contains the indexed value. Filtered and mapped
+documents keep their physical copies. Dedicated resources can group fields
+that are frequently fetched together. For example, put the title and author
+in `_summary_` with its default policy, and let the article body use the source
+via `"stored_copy": false` in `_stored_`. Turning `_source_` off moves
+source-backed values into stored fields as merges drop the sources.
+
+`mode=set` adds or
+replaces the entry like any other resource. `mode=replace_all` keeps the current
+`_source_` entry unless the replacement names it, because dropping it would make
+the next merges discard every stored source; turn the store off explicitly with
+`"_source_": {"enabled": false}`. The store is experimental: the file format is
+meant to freeze, but carries no compatibility promise yet.
+
+### Merge policy
+
+Segments written by flushes are merged in the background. The top-level
+`merge_policy` chooses how: `name` selects a registered policy (empty or
+absent selects `log`) and `params` configures it. Without one, the
+collection uses `log` with the node's `--indexing.merge-factor`
+(default 10). Three more fields bound the segments any policy's background
+merges build, and a fourth sets when a quiet collection merges what is left:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_merged_segment_bytes` | 5 GiB; 32 GiB with a vector field; 1 GiB on remote storage | Live bytes a merge may produce. `0` is unlimited |
+| `max_merged_segment_docs` | 50,000,000; 8,000,000 with a vector field; 10,000,000 on remote storage | Live docs a merge may produce, at most 2147483647. `0` is unlimited |
+| `deletes_pct_allowed` | 20 | Deleted share (percent, 1 to 100) past which a segment that no longer merges is rewritten; `100` never rewrites |
+| `idle_merge_after_ms` | 60000 | Time without a flush after which the policy merges the small segments it left behind; `0` never does, at most 2592000000 (30 days) |
+
+The two size defaults can be changed per node with the
+[`--indexing.merge-max-*` flags](operations.md).
+
+A segment's bytes are its data files without its live docs file, prorated by
+its live docs. A merge takes compatible sources in segment order and stops
+before the first that would carry it past a cap. A segment over half of either
+cap is terminal: `log` no longer selects it, and stats report it as `terminal`.
+Once more than `deletes_pct_allowed` of a terminal segment is deleted, the
+writer rewrites it when no other merge can run. It picks adjacent candidates
+that fit the caps before checking compatibility, so an incompatible neighbor
+can use room a compatible one could have had. Other segments drop their
+deletes as they merge. These rewrites are not done on remote storage yet. A
+force merge (`max_segments`) ignores the caps and logs a warning when it passes one.
+With `respect_merge_caps` it instead runs a sequence of merges that pack
+adjacent non-terminal segments first-fit within the caps and the merge
+working-set limit, leaving terminal segments as they are, until it reaches
+`max_segments` or no further merge fits. Use it with `"max_segments": 1` to
+compact a collection on a small node without building one oversized segment.
+
+`log` merges a level only once it has `merge_factor` segments, so a
+collection that stops being written keeps the segments its last flushes left
+on each level. Once no segment has been flushed for `idle_merge_after_ms`,
+`log` packs its non-terminal segments, in segment order, into merges that fit
+the caps, and the writer runs the first that is admitted. An idle merge at
+least doubles its largest source: a segment holding over half of a merge's
+live rows is left out of it, so a collection written a little at a time does
+not rewrite its large segments in every quiet period. Each later idle
+merge waits for another quiet period, so a quiet collection rewrites at most
+one cap's worth of bytes per period. A failed idle merge is
+not retried until one of its segments changes. The wait also starts when a
+collection opens, so a collection that opens with such a tail merges it
+without new writes.
+
+The defaults suit collections up to a few hundred GB. A multi-TB collection
+would otherwise hold thousands of 5 GiB segments, and every segment adds
+per-query cost: raise `max_merged_segment_bytes` to about the collection's
+live bytes / 128, rounded to a power of two, between 5 and 64 GiB (16 GiB at
+2 TB, 64 GiB at 10 TB). Larger segments make each terminal merge longer, and
+a collection runs one merge at a time.
+
+```http
+POST /collections/logs/_schema
+
+{
+  "merge_policy": {"name": "log", "params": {"merge_factor": 4},
+                   "max_merged_segment_bytes": 17179869184}
+}
+```
+
+| Policy | Params | Behavior |
+|---|---|---|
+| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its live row count (its documents, or a nested field's child rows when there are more, prorated by its live documents). Once `merge_factor` segments share a level, the policy proposes that level for merging, lowest level first. It also proposes a level with fewer segments once their live size reaches a cap. Compatibility can split a proposal, so a level can produce several merges and a cap-triggered merge can produce a nonterminal segment. Terminal segments take no part. |
+
+Plugins can register other policies, for example one that merges only
+segments with overlapping ranges on a timestamp or tenant field, so each
+segment covers a narrow range. A request that supplies an unknown name or an
+invalid param fails and lists what is valid, as does a limit out of range. A
+`mode=set` update that omits `merge_policy` keeps the collection's policy
+without re-checking it. Changes apply to subsequent merge decisions. If the
+binary no longer has a policy named in the stored schema, the collection loads
+with a warning and merges with the default policy.
+
+### Segment overlays
+
+Plugins can attach extra per-segment structures to a collection, for example
+filters that let a search skip segments. The top-level `segment_overlays`
+lists them: `name` is unique in the schema, `kind` is registered by a plugin,
+`fields` names the physical fields covered (exact names or globs with one
+`*`), `params` configures the kind, and segments with fewer than `min_docs`
+documents get no overlay.
+
+```json
+{
+  "segment_overlays": [{"name": "ids", "kind": "my_kind", "fields": ["trace_id"],
+                        "min_docs": 10000}]
+}
+```
+
+Overlays are built at merge time only, for the segments a merge writes. A
+freshly flushed segment, and a segment written before the overlay was defined,
+has none until a merge rewrites it, so a plugin that reads an overlay treats a
+missing one as "no help here", never as "no match". Nothing rebuilds the
+overlays of existing segments in the background: a force merge is the only
+way to give them a new or changed overlay today.
+
+A failed build never affects indexing: the segment goes without the overlay,
+and the next merge of that segment tries again. What a failed read does
+depends on the kind's policy. For an advisory kind, an overlay whose bytes are
+invalid reads as absent; for a required kind, it fails every search that uses
+it. A read that fails for another reason (a storage error) is not treated as
+invalid bytes under either policy: the search that hit it fails, and the next
+use tries again.
+
+The overlay's content depends on its kind, the kind's version, `fields` and
+`params`. Changing any of them makes the existing overlays stale, and so does
+removing the overlay: the next commit drops stale overlays from their
+segments, and later merges build the new definition. Reordering `fields` or
+`params` and changing `min_docs` drop nothing. Renaming defines a new overlay
+and drops the old one.
+
+Overlays are keyed by `name`. `mode=set` sets the named overlays and keeps the
+others; an entry with only a `name` (no `kind`) removes that overlay.
+`mode=replace_all` replaces the whole list. A request with an unknown kind or
+an invalid param fails and lists what is valid. If the binary no longer has
+the kind of a stored overlay, the collection loads with a warning: nothing
+builds that overlay, and the overlays already built are kept.
+
+### Append-only collections
+
+The top-level `append_only` makes a collection take only new documents:
+documents bring no `id`, and update requests carry no `delete_ids` (the
+request fails). Nothing is ever overwritten, so a write never looks up older
+documents. A document that has an `id` is rejected with a document error,
+or, with `"ids": "drop_ids"`, indexed without it. With `"id_mode": "generate"`
+the engine still assigns ids; `"id_mode": "require"` cannot be combined with
+`append_only`.
+
+```http
+POST /collections/logs/_schema
+
+{
+  "append_only": {"enabled": true, "ids": "drop_ids"}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `true` makes the collection append-only; `false` clears the setting |
+| `ids` | `reject_ids` (default): a document with an id is rejected. `drop_ids`: its id is dropped |
+
+`mode=set` replaces `append_only` only when the request names it. Documents
+indexed before it was enabled keep their ids. Documents indexed without an
+id cannot be fetched, overwritten or deleted by id later, also after the
+setting is cleared.
+
+Without the setting, a request whose documents all lack an id and that has
+no `delete_ids` looks nothing up either; the option enforces that shape.
+A source stored with `_source_` keeps the document as sent, including a
+dropped `id`.
+
 
 ## Text analysis
 
@@ -514,6 +1007,15 @@ A tokenizer is followed by the configured token filters:
 | `kstem` | Filter: KStem English stemming; optional `possessive` parameter. |
 | `stop` | Filter: remove tokens in the required non-empty `params.words` list. |
 
+`unicode_word` writes U+2018 and U+2019 as ASCII apostrophes (U+0027) in
+the words that retain them under UAX#29. Word boundaries, offsets, and positions
+follow the original text. Bare query literals, such as prefixes, get the same
+character mapping without word segmentation.
+
+A field's analyzer runs at both index and query time. A query can analyze its
+text with a [named analyzer](#named-analyzers) instead through the
+[query-time analyzer](query-reference.md#query-time-analyzer) option.
+
 Prefer `nfkc_cf` to `lowercase` on Unicode-segmented text: bare lowercasing
 leaves equal-looking strings unequal (composed versus decomposed forms, final
 sigma), while NFKC case folding makes them compare equal. It also removes
@@ -593,6 +1095,8 @@ just as setting only `char_filters` does under an inherited analyzer. Built in:
 |---|---|
 | `standard` | `unicode_word` + `["nfkc_cf"]` |
 | `english` | `unicode_word` + `["nfkc_cf", "fold", "kstem"]`, the same chain as `_t`, with kstem's default `possessive=true` |
+| `whitespace` | `whitespace` tokenizer with no filters |
+| `keyword` | `keyword` tokenizer with no filters |
 
 Plugins can register more (a language bundle, for example). The schema stores
 the name, and expands it through the registry each time the collection loads,
@@ -603,6 +1107,163 @@ the name in `analyzer_preset`. A schema naming an analyzer or component that thi
 does not have is rejected on write; a collection already holding such a schema
 fails to load with that message while the node keeps serving its other
 collections.
+
+## Postings detail and norms
+
+`index_options` chooses what a `text` field records for each term:
+
+| Value | Records | Phrase queries | Term scoring |
+|---|---|---|---|
+| `positions` (default) | documents, term frequencies, positions | yes | BM25 |
+| `freqs` | documents, term frequencies | verified when `stored_phrases` is on | BM25 |
+| `docs` | documents only | verified when `stored_phrases` is on | every match counts one occurrence, with no norms |
+
+`norms: false` drops the per-document length norm. BM25 then scores every
+document as if it had the average field length, so a short and a long value
+with the same term frequency score alike. `norms: true` is unsupported at
+the `docs` level.
+
+Term, match, prefix, wildcard, regex, fuzzy, and exists queries work at every
+level. Positions are usually the largest part of a text field's postings, so
+dropping them saves the most space and indexing time.
+
+A phrase uses indexed positions wherever the segment has them. A segment
+without positions can match only when `stored_phrases: true` is set. The
+option requires the logical field to have a stored source (`stored` is on by
+default for `text`) and takes effect at query time, with no reindex. Segments
+without usable stored values for the field contribute no verified matches.
+
+If the current definition has no positions and `stored_phrases` is off, a
+phrase with two or more analyzed slots returns a capability error. A phrase
+that analyzes to zero slots matches nothing, and one slot becomes a term
+query. These rules apply to `phrase` queries and phrases in `expr`. In
+`simple_query` a phrase does not fail: on such a field it finds the documents
+with all of its words.
+
+Documents containing every phrase term are candidates for stored verification.
+The verifier uses the field's current analyzer and applies the same slop
+and multi-valued position rules as the indexed matcher. Verified hits score as
+the conjunction of their distinct terms. Indexed hits use phrase frequency,
+so scores can differ across segments. Verification reads and re-analyzes
+candidates, so selective filters can reduce its cost.
+
+### Value ends
+
+Set `"endpos": true` on a text field with indexed positions to search from the
+[start or end of a value](query-language.md#phrases-at-value-boundaries). Each text
+variant can record the ends of its own analysis. New collections enable this
+for `_name` and `_names`; set it explicitly for a field based on `_t`.
+Set `"endpos": false` to turn it off. Omitting it keeps the inherited setting.
+
+The read-only integer field `title__endpos_` exposes the ends recorded for
+`title`. For a single value it gives the number of analyzed positions,
+including holes left by removed words. Retrieve it with
+`"fields":["id","title__endpos_"]`, or filter with `title__endpos_:[0 TO 3]`
+for titles with at most three positions. The end for variant `title__en` is
+`title__en__endpos_`.
+
+For several values, the ends are absolute positions. For `["a b","c d"]` the
+ends are `[2,104]`. Subtract the preceding end and 100 to get each later
+value's width. A range on the integer view matches any of its ends.
+
+After enabling the switch on a populated field, rewrite every live document
+that supplies it, or delete the documents you no longer need. Queries using
+marks or the end field (including `"fields":["title__*"]`) fail with `value_ends_incomplete`, naming the segment
+and asking you to reindex, until every live value is covered. If old segments
+lack indexed positions, build a new collection with positions and reindex
+into it.
+
+### Common word pairs
+
+Set `"common_grams": 1500` on a text field with indexed positions to speed up
+exact phrases made of everyday words, such as `"of the"`, and the finished
+words in an open quote while someone is typing. `1500` targets words that
+occur roughly once per 1,500 indexed words in the segment. A larger number
+covers more words. The setting must be a positive integer, inherits from the
+parent when omitted, and defaults to off.
+
+On articles, `1500` added about 6% to index size and 10 to 15% to indexing
+CPU. At `3000` those costs were about 10% and 17 to 22%. On millions of titles,
+`1500` added about 0.5% to the index and `3000` about 1%, with no measurable
+change in load time.
+
+New segments get pairs at flush. Existing segments pick them up as ordinary
+merges rewrite them with the option enabled. Searches use regular word
+positions where pairs are unavailable. Matches, exact counts, and phrase and
+open quote scores stay the same. A count requested as an estimate may become
+exact. Adding three or more clause scores can round differently in the last
+bit, which can affect hits right at a `min_score` cutoff.
+
+Inspect the stored pairs by naming `title__cgram_` explicitly, or
+`title__en__cgram_` for `title__en`. Each pair is one term, such as `of the`,
+and the field uses keyword analysis. Its contents can change when segments
+merge. Use a phrase on `title` to find all occurrences. The pair field shares
+its parent's document presence in segments that have a pair record.
+
+Check `_stats?field_bytes=true` for the pair field's storage and coverage. See
+[Per-field storage](operations.md#per-field-storage) for the counters. Set
+`"profile": true` on a search to see the selected word and pair slots under
+`common_grams` for each segment. An `absent` note gives the pair that proved
+there were no phrase matches. Use the search flag `disable_common_grams` to
+compare timings on the same index.
+
+### BM25 parameters
+
+A larger `k1` lets repeated terms keep adding score; `0` scores presence only.
+`b` scales how strongly a value's length counts against it: `0` ignores length,
+`1` normalizes fully by length relative to the field average. `b` has no effect
+where there are no length norms (`norms: false` or `index_options: "docs"`).
+
+```json
+{"fields": {"body": {"type": "text", "k1": 0.9, "b": 0.4}}}
+```
+
+Both are inherited like other properties and are read at query time, so a
+change applies to existing segments without reindexing.
+
+### Offsets for highlighting
+
+A stored `text` field indexed with positions also keeps the byte offset of
+about every 128th position when a document has at least 16 KiB of text in it.
+Highlighting then analyzes only the parts of the text it returns. The offsets
+take about 0.2% of the size of the text.
+
+`offsets: false` leaves them out. [Highlighting](searching.md#highlighting-matches)
+returns the same fragments and analyzes the whole text to find them. Each variant
+has its own offsets, so they can be kept only for the variant that is searched.
+A change applies to newly indexed documents, and merges keep what each document has.
+
+### Choosing a level
+
+- **Text that never gets phrase or proximity queries:** set
+  `index_options: "freqs"`. It drops positions, usually the largest part of a
+  text field's index, and keeps BM25 scoring unchanged: term frequencies and
+  length norms stay, so term and match scores are identical to `positions`.
+- **Text that is matched but not ranked** (log messages, labels, tags kept as
+  text): use the match-only recipe, which also drops term frequencies and
+  norms.
+
+```json
+{"fields": {
+  "description": {"type": "text", "index_options": "freqs"},
+  "message": {"type": "text", "index_options": "docs", "norms": false}
+}}
+```
+
+Measured on 2000 synthetic documents with one unstored text field, merged to
+one segment (whole-segment bytes, `IndexOptionsTest.lowerIndexOptionsAreSmaller`):
+
+| Corpus | `positions` | `freqs` | `docs`, `norms: false` |
+|---|---|---|---|
+| short log lines (about 10 tokens) | 87,432 | 73,114 (-16%) | 50,798 (-42%) |
+| 30-word lines from a 20-word vocabulary | 66,564 | 33,701 (-49%) | 24,847 (-63%) |
+
+Positions cost more the longer the field and the more often a term repeats
+within a document. Both corpora are synthetic, so check the effect on your own
+data.
+
+See [Changes to a live collection](#changes-to-a-live-collection) for what
+happens to existing segments when these settings change.
 
 ## Field variants
 
@@ -618,6 +1279,9 @@ is shown below, followed by the rules for inheritance and customization.
 ### Variant names and constraints
 
 Labels are ASCII: a letter first, then letters, digits, or single underscores.
+Labels ending in `_` are reserved for generated fields. A generated name is
+the name of the text it comes from plus `__endpos_` or `__cgram_`: `title__endpos_`
+for `title`, and `title__en__endpos_` for its variant `title__en`.
 `self` is reserved case-insensitively, and labels differing only by case
 collide. Label lookup otherwise uses the authored case. `__` is reserved in
 authored field names, template names, labels, and final document keys after
@@ -626,10 +1290,10 @@ field mapping. It is only used in requests to select a representation.
 field.
 
 Physical names are limited to 127 bytes. With variants, a template's maximum
-instance name length is `127 - 2 - longest label length`. The `__self`
-selector is not a physical name and does not consume that budget.
+instance name length is `127 - 2 - longest label length`, counting generated
+labels too. The `__self` selector does not consume that budget.
 
-`multi`, `stored`, and `stored_resource` belong to the logical field. A variant
+`multi`, `stored`, `stored_copy`, and `stored_resource` belong to the logical field. A variant
 may not set them or declare nested `variants` or `defaults`. There is one stored
 source on the primary when storage is enabled. Neither `id` nor `_version_`
 may have variants, including inherited ones, and a variant cannot have type `id`.
@@ -638,9 +1302,10 @@ The primary and every variant must use types from the same group:
 
 | Group | Allowed types |
 |---|---|
-| Scalar | `text`, `string`, `int`, `float`, `double`, `date`. |
+| Scalar | `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`. |
 | Vector | `vector`; every branch must resolve to the same positive `dims`. |
 | Geo | `geo_point`. |
+| Range | `long_range`, `double_range`, `date_range`. |
 
 ### Default bindings for variants
 
@@ -679,7 +1344,8 @@ an alternative if those checks fail.
 | Operation | Bare field name uses |
 |---|---|
 | Match, phrase, simple query, expression terms and phrases, prefix, fuzzy, wildcard, regex | `defaults.search`, including a match inside a filter. |
-| `any_of` / `:=`, ranges, field and range facets, sort, column expressions, metrics | `defaults.value`, then the operation's normal type and capability checks. |
+| `any_of` / `:=`, ranges, field and range facets, column expressions, metrics | `defaults.value`, then the operation's normal type and capability checks. |
+| Sort expressions | `defaults.sort` when set, else `defaults.value`. |
 | Exists (`f:*`), kNN, geo | The primary physical field. |
 | Retrieval | The primary's source store, else its own typed column; never the value default. |
 
@@ -688,7 +1354,11 @@ variant and `author_name__self` selects the primary. Exists on a bare name
 tests primary presence; an explicit selector tests that representation, which
 can differ for documents indexed before it was added.
 
-A binding names `self` or a label in the field's effective variant map. See
+A binding names `self` or a label in the field's effective variant map. A
+field type from a plugin (`"type": "<plugin type>"` or `plugin_type`) adds
+its outputs to that map as variants; outputs the type keeps private cannot be
+named or bound, and some it exposes are reachable by exact name only. See
+[Plugins: field types](../dev/plugins.md#field-types). See
 [Searching](searching.md#field-bindings) for query and projection examples,
 and use [`?explain=resolved`](http-api.md#explain-modes) to see which physical
 field a request used.
@@ -704,6 +1374,7 @@ Templates can carry variants and defaults. The default schema includes
     "_name": {
       "type": "text",
       "analyzer": {"tokenizer": "unicode_word", "filters": ["nfkc_cf", "fold"]},
+      "endpos": true,
       "variants": {"s": {"parent": "_s"}},
       "defaults": {"value": "s"}
     },
@@ -848,6 +1519,151 @@ or borrow it through their own `parent`; they do not inherit it from their
 logical primary. The policy applies only to ID, TEXT, and indexed STRING
 representations.
 
+## Index sort
+
+`index_sort` keeps the documents of a segment sorted by up to four keys,
+first key most significant. Each key names a column field, either concrete or
+a template instance, with an optional `order` and `missing`:
+
+```json
+{"index_sort": {"keys": [
+  {"field": "tenant_s"},
+  {"field": "timestamp_dt", "order": "desc"}
+]}}
+```
+
+| Key setting | Values | Default |
+|---|---|---|
+| `field` | an `int`, `date`, `float`, `double`, `decimal` or `boolean` column, or an indexed `string` column (ordered by term), for `asc` and `desc`; a `geo_point` column for `hilbert` | required |
+| `order` | `asc`, `desc`, `hilbert` | `asc` |
+| `missing` | `last`, `first`: where documents without a value go | `last` |
+
+- `hilbert` orders a `geo_point` field along a Hilbert curve, so documents
+  that are close on the map are close in the segment. It is only allowed on
+  the last key. See [geo search](geo-search.md#index-sort).
+- A multi-valued field sorts a document by its minimum value ascending, its
+  maximum descending, and its minimum Hilbert key under `hilbert`.
+- Each merge keeps equal-key documents in its inputs' concatenation order:
+  increasing source segment ID, then document ID within that source. A later
+  merge uses the IDs of its own input segments.
+- The keys must belong to the root row space. A concrete nested field
+  declaration precludes index sorting. A nested template can coexist with
+  the setting. A merge keeps the existing family order while child rows
+  survive.
+
+### When segments are sorted
+
+- A merge orders the attainable leading keys. Postings, columns, stored
+  fields, norms and points all follow the new document ids. The merge can concatenate
+  ordered runs with disjoint key ranges. Overlapping sorted runs interleave.
+- A flushed segment keeps arrival order. It is recorded as sorted when that
+  order satisfies a leading prefix of the keys. Checking reads the finished
+  key columns.
+- Ordinary merges take priority. After five seconds without a flush, an idle
+  writer sorts eligible segments one at a time, largest first. Opening the
+  collection, changing its sort keys or deleting the last obstructing value
+  can start this work without another write. The writer publishes the new
+  layout by replacing committed source generations in the durable manifest.
+  Uncommitted additions and deletes become visible with a data commit.
+  If the replacement contains a newer delete, it waits for that commit.
+  Continuous ingest can keep a flushed segment in arrival order until an
+  ordinary merge takes it. There is no maximum time to convergence.
+- A force merge to one segment sorts a singleton up to its attainable
+  prefix. A force that cannot afford an eligible rewrite returns
+  `RESOURCE_EXHAUSTED` once. Its error identifies the resource and reports
+  whether the initiating data commit succeeded. The source segments remain
+  available. A feasible automatic merge waits for capacity. A minimum over
+  the configured cap parks the attempt until its inputs, order or relevant
+  limit change. A RAM-only collection needs enough resident workspace for
+  the selected strategy. Filesystem collections can spill sorted runs to
+  node-private temporary storage. A full temporary device gets one slow
+  automatic recheck. A truncated private run gets one automatic attempt
+  with fresh scratch. An explicit force retries immediately.
+- A budget diagnostic reports the serial minimum and configured limit when
+  the plan exceeds that limit. Codes include `index_sort_order_budget` for
+  placement, `merge_posting_workspace_limit` for a field lane or resident
+  posting workspace and `merge_vector_overlay_budget` for an active vector
+  overlay. The sources keep their overlays on refusal. `merge_run_fan_in`
+  reports the consumer and run counts. `merge_scratch_full` identifies a
+  full temporary device.
+- Each segment records the longest verified prefix it achieved. A historical
+  populated field without a readable key cuts that prefix. Compaction can
+  sort more keys once the last obstructing value or child family is deleted.
+  `GET /collections/{name}/_stats`
+  shows it per segment as `index_sort` (for example `tenant_s,timestamp_dt:desc`),
+  empty when the reader has no verified prefix.
+
+### What it buys
+
+Results do not change, except for the order of hits with equal sort keys.
+On a sorted segment:
+
+- Documents with close keys sit together, so range filters and sorts on the
+  keys read fewer blocks.
+- Column zones, postings and points leaves are tighter, so other filters and
+  sorts on the keys prune more and the index is smaller.
+
+### What it costs
+
+- For each term, postings from ordered sources stream in destination document
+  order. A source whose documents change relative order needs a temporary sort
+  of that term's postings. On filesystem collections, large terms can spill
+  document records and position data to node-private temporary files.
+- Columns replay in the new document order. Stored fields can copy compatible
+  compressed chunks from a source that occupies one contiguous run. An
+  interleaved ordered source reads its chunks forward. An inverted source
+  stages stored documents in destination-sorted runs.
+- Interleaving sources splits their request-version runs, so a sorted
+  segment's `_version_` bookkeeping takes more space: when the sort scatters
+  arrival order, about log2(indexing requests) bits per document.
+- Placement memory depends on how the sources overlap. For example, reordering
+  one inverted source takes two 4-byte document mappings per survivor, plus
+  the workspace for sorting keys and writing fields. Key runs can spill to
+  node-private temporary storage on filesystem collections.
+- Flush preserves arrival order. Certifying a prefix reads the finished
+  columns and can add flush I/O.
+- Size the node indexing budget for the largest simultaneous phase. During
+  field emission this includes retained row placement and live bitmaps, the
+  largest complete field lane, and its output buffers. Compare this sum with
+  placement, overlay construction and the final delete diff. The largest is
+  the serial minimum. Concurrent writers and extra lanes need additional RAM.
+  An ordinal column built by transposing postings (including dense IDs)
+  needs four bytes per output row for that field's collector alone, or
+  400,000,000 bytes at 100M rows, even for plain compaction.
+- The first key decides what sits together. Sorting by a tenant and then by
+  time makes one tenant's documents a single run, but the segment as a whole
+  is no longer in time order, so a time range that is not combined with the
+  tenant prunes less than it would on documents left in arrival order.
+
+### Changing it
+
+- A `mode=set` request without `index_sort` keeps the current setting;
+  `{"index_sort": {}}` clears it, and `mode=replace_all` without it clears it
+  (the response then carries an `index_sort_cleared` warning).
+- A change applies to future merges and sort passes. Existing segments keep
+  the order they record until they are rewritten.
+- Changing a key field to a type that cannot be a key is rejected while it
+  is part of the index sort.
+
+## Document IDs
+
+`id_mode` is a top-level schema setting: what a document without an `id`
+(absent, `null`, or `""`) does. A `set` that does not name it keeps the current
+value; `replace_all` without it resets it to the default.
+
+| `id_mode` | A document without an ID |
+|---|---|
+| `allow_missing` (default) | Is indexed without one: searchable, but not fetchable, replaceable or deletable by ID. |
+| `generate` | Gets a unique 13-character ID from the engine, returned by `return_ids`. |
+| `require` | Is rejected with a `missing_id` document error. |
+
+```json
+{"id_mode":"generate"}
+```
+
+Changing the mode affects only later writes. See
+[IDs, overwrites, and deletes](indexing.md#ids-overwrites-and-deletes).
+
 ## The operations
 
 | Request | Meaning |
@@ -860,6 +1676,12 @@ representations.
 
 The same operations are available over gRPC as `luxir.Admin/GetSchema`,
 `SetSchema`, and `CreateCollection`; see the [gRPC API](grpc.md).
+
+With auto-create enabled (the default), a schema write to a missing collection
+validates the schema before creating the collection. A validation error leaves
+the name free. On success the first commit already contains the requested
+schema. `set` keeps the built-in templates and `replace_all` omits them unless
+you supply them. Both honor `--indexing.source-default` when you omit `_source_`.
 
 ### Resolved view
 
@@ -889,6 +1711,7 @@ GET /collections/authors/_schema?view=resolved
           "coverage_complete": false,
           "index": "match",
           "introduced_generation": 1,
+          "k1": 1.2,
           "long_terms": "hash128",
           "multi": false,
           "name": "inherited__s",
@@ -898,18 +1721,28 @@ GET /collections/authors/_schema?view=resolved
           "type": "string"
         },
         "self": {
+          "analysis_coverage": {
+            "other": {"segments": 0, "documents": 0},
+            "same": {"segments": 1, "documents": 2},
+            "status": "same",
+            "unknown": {"segments": 0, "documents": 0}
+          },
           "analyzer": {
             "filters": ["nfkc_cf", "fold"],
             "tokenizer": "unicode_word"
           },
+          "b": 0.75,
           "column": false,
           "coverage_complete": false,
           "index": "match",
+          "index_options": "positions",
           "introduced_generation": 1,
+          "k1": 1.2,
           "long_terms": "hash128",
           "multi": false,
           "name": "inherited",
           "normalizer": null,
+          "norms": true,
           "oldest_generation": 0,
           "stored": true,
           "stored_resource": "_stored_",
@@ -926,20 +1759,30 @@ field.) The resolved view is diagnostic, not a schema write body. It contains:
 
 | Property | Meaning |
 |---|---|
-| `generation` | Current schema generation; the initial default schema is generation `0`. |
+| `generation` | Current schema generation; the initial persisted schema is generation `1`. |
 | `fields` | Declared concrete fields and their variants; suffix-template instances are not listed. |
 | `fields.<f>.bindings` | `search` and `value`, each naming the effective physical field. |
 | `fields.<f>.representations` | Definitions keyed by `self` or variant label. |
-| Representation settings | `name`, `type`, `multi`, `index`, `column`, `stored`, `analyzer` (always the expanded definition; `analyzer_preset` adds the registered name when one was used), `normalizer`, effective `long_terms` for term-backed representations, plus `stored_resource` and vector settings when applicable. These describe the structures available to operations. |
-| `ann` (vector representations) | Effective ANN settings in the authored vocabulary, including defaults and inherited values. Contains `codec`, `nlist`, and only the selected codec's `pq` or `rabitq` object. Zero `nlist` and `pq.m` retain their automatic policies. ANN-only changes preserve introduction and coverage generations. |
+| Representation settings | `name`, `type`, `multi`, `index`, `column`, `stored`, `analyzer` (always the expanded definition; `analyzer_preset` adds the registered name when one was used), `normalizer`, effective `long_terms` for term-backed representations, `k1` for `text`, `string`, and `id`, `b` for `text`, plus `stored_resource` and vector settings when applicable. These describe the structures available to operations. |
+| `ann` (vector representations) | Effective ANN settings in the authored vocabulary, including defaults and inherited values. Contains `codec`, `nlist`, and only the selected codec's `pq` or `rabitq` object. Zero `nlist`, `pq.m` and `rabitq.bits` retain their automatic policies. ANN-only changes preserve introduction and coverage generations. |
 | `introduced_generation` | Start of this representation's current continuous availability. Redefining a representation or removing and re-adding its label starts a new introduction. |
 | `oldest_generation` | Minimum schema generation across all committed live segments, even those lacking this field; `null` for an empty index. |
 | `coverage_complete` | True for an empty index or when that minimum reaches the introduction generation. |
+| `analysis_coverage` (indexed TEXT) | Compares each segment's analysis fingerprint with the current representation. Each of `same`, `other`, and `unknown` gives a count of contributing `segments` and live `documents` with the field. `status` is the nonempty bucket's name, `mixed` when more than one bucket is populated, or `empty` when none is populated. |
 
 Coverage is derived from segment schema generations, not from counting
 documents that contain the field. Merges keep the minimum input generation and cannot establish
 backfill. Deleting some documents from an old segment does not refine its
 generation.
+
+Analysis coverage includes the effective analyzer, component versions, and
+`long_terms`. It ignores segments with no live documents for this indexed
+representation. A different fingerprint goes in `other`. A merge of different
+fingerprints or an analyzer component without a version goes in `unknown`.
+The documents counted for a merged unknown segment share that classification
+because the segment has one fingerprint for the entire field. Reindexing
+re-establishes analysis coverage. For nested fields, the document counts are
+live rows in the field's nested space.
 
 ### Changes to a live collection
 
@@ -955,9 +1798,56 @@ pinned, retain it in the `defaults` object and omit only the other. Older
 documents without a new `author__s` variant will not match its exact queries
 or appear in its facet buckets.
 
-Schema edits are not checked for compatibility with existing data. To change
-a field's type or analysis, use a new field or variant label and reindex.
-Removing and reusing a name does not erase its old indexed values.
+Changing `index_options` or `norms` applies to newly indexed documents.
+Each segment retains the postings and norms it was written with. Segments
+without norms score without length normalization. Segments written at `docs`
+count each match as one occurrence in the field's length statistics, which
+lowers the average length used by segments with norms.
+
+A merge keeps positions or norms only when the current definition and
+every indexed input segment have them. During an upgrade to `positions`,
+a merge that includes a positionless input drops the positions from newer
+documents too. An in-place reindex can therefore need repeating until all
+segments have positions. With `stored_phrases: true` and stored source
+values, phrases keep matching throughout an upgrade or downgrade.
+
+Changing `index` between `none`, `match` and `range` on a field stored as a
+numeric or geographic column (numbers, dates, booleans, `geo_point` and the
+range types) needs no reindex. Each segment keeps the index it was written
+with, and queries read whichever is there or scan the column, so results do not
+change. A merge builds the index the current definition asks for from the
+column, or drops it. A segment that does not merge keeps its old index.
+Building a missing index sorts its live values in memory: about 16 bytes each
+for numbers, somewhat more for geographic and range types. When that does not
+fit the merge's memory limits (see
+[`indexing.max-merge-working-set-mb`](operations.md)), the merge runs without
+the new index and logs it. It then keeps `match` postings only if every source
+has them, and keeps a `range` index if any source has one, which still means
+building the missing part. A later merge that can afford the new index builds
+it.
+
+Changing a `string` field between indexed and column-only (`index: "none"`)
+storage leaves existing segments in their original layout. Background
+merges combine compatible segments of either layout. Segments with no live
+values for the field can join either group.
+
+Sorting reads each segment in its own layout, so documents in both layouts
+sort by their values. An indexed segment sorts by the term, which
+[`long_terms`](#long-terms) fits to 255 bytes, and a column-only segment by
+the whole value. Values up to 255 bytes therefore order exactly across the two
+layouts; longer values order by the bytes each layout keeps.
+
+A force merge refuses selected sources with live values that disagree on a
+field's persisted type or type parameters. This check takes precedence over
+`mixed_string_storage`, which is the error for selected live values in both
+string layouts. The data commit still succeeds.
+
+Schema edits can leave segments with different persisted types or analysis.
+Some vector encoding changes are checked against existing segment data. Date
+unit changes are checked against the previous schema. Removing a field and
+then declaring it again bypasses the date unit check and leaves old indexed
+values in place. To change a field's type or analysis, use a new field or
+variant label and reindex.
 
 ## Limits
 
@@ -967,3 +1857,28 @@ Removing and reusing a name does not erase its old indexed values.
   or facet on whole values.
 - `english_possessive` and `kstem` are analyzer filters only; STRING
   normalizers accept `lowercase`, `nfkc_cf`, and `fold`.
+
+## Nested paths and qualified field names
+
+Declare nested paths and their fields by flat qualified names, for example
+`"items": "nested"` and `"items.color": "string"` in `fields`.
+Each intermediate component must be a nested path. Global suffix templates
+also work under paths: `lines_nested.color_s` needs no explicit declaration
+in the default schema. A nested path cannot declare scalar value settings,
+variants, indexing, columns or storage. Objects may contain nested paths
+recursively, up to 32 levels.
+
+A nested path's one setting is `reverse_map` (default `true`), described in
+[Declaring nested paths](nested.md#declaring-nested-paths). It can be changed
+on a live collection without reindexing.
+
+Dots separate path components. Each component starts with an ASCII letter
+and contains letters, digits or underscores. A physical name, including
+a generated `__variant` suffix, must fit in 127 bytes.
+
+Vector ANN overlays can be built on child fields using their qualified
+physical names, for example `vec.lines_nested.embedding_v`.
+
+Request field names are relative to their view: in the `items` view, `color`
+resolves to `items.color`. See [Nested documents](nested.md) for indexing,
+queries, operations on child rows, and limits.

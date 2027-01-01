@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Inverter.h"
+#include "StoredValues.h"
+#include "NestedInversion.h"
+#include "luxir/schema/GeneratedFieldName.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <boost/sort/spreadsort/string_sort.hpp>
+#include "luxir/schema/Flattened.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/GeoPointCoerce.h"
 
@@ -15,8 +20,54 @@
 #include "luxir/index/handler/IntColHandler.h"
 #include "luxir/index/handler/StrHandler.h"
 #include "luxir/index/handler/FullTextHandler.h"
+#include "luxir/index/handler/SparseVectorHandler.h"
+#include "luxir/index/handler/PluginSplitHandler.h"
 
 namespace luxir {
+
+
+Inverter::Inverter(Directory& dir, uint64_t segId, uint64_t creatorEpoch,
+    const std::function<std::shared_ptr<Schema>()>& schemaProvider,
+    IndexRamBudget* ramBudget, StoredDictionaryProvider dictionaryProvider)
+    : Inverter(dir, segId, creatorEpoch, schemaProvider ? schemaProvider() : Schema::createDefaultSchema(),
+               ramBudget, std::move(dictionaryProvider)) {}
+
+Inverter::Inverter(Directory& dir, uint64_t segId, uint64_t creatorEpoch, std::shared_ptr<Schema> schema,
+    IndexRamBudget* ramBudget, StoredDictionaryProvider dictionaryProvider)
+    : ramGuard(ramBudget == nullptr ? IndexRamBudget::Guard() : IndexRamBudget::Guard(*ramBudget, 0)),
+      postingsWriter(dir, segId, creatorEpoch), schema(std::move(schema)),
+      storedDictionaryProvider(std::move(dictionaryProvider)) {
+  postingsWriter.setOutputAccounting([this](int64_t delta, bool) noexcept {
+    [[maybe_unused]] int64_t previous = stagedRamBytes.fetch_add(delta, std::memory_order_relaxed);
+    assert(previous + delta >= 0);
+    if (ramGuard) ramGuard.adjustSize(delta);
+    return true;
+  });
+}
+
+Inverter::~Inverter() = default;
+
+void Inverter::requireInputSpace(std::string_view name) const {
+  auto path = spaceParentPath(name);
+  auto current = nested && nested->active ? std::string_view(nested->active->name) : std::string_view{};
+  if (path != current) rejectInputSpace(name);
+}
+
+void Inverter::rejectInputSpace(std::string_view name) const {
+  throw DocumentError("Field must be supplied inside nested path '" + std::string(spaceParentPath(name))
+      + "': " + std::string(name));
+}
+
+bool Inverter::hasChildRows() const { return maxChildRows > 0; }
+
+bool Inverter::shouldFlush(size_t ramCap, size_t docCap) {
+  postingsWriter.checkOutput();
+  auto rows = std::max(getMaxDoc(), maxChildRows);
+  if (maxChildRows > 0) {
+    docCap = std::min(docCap, (size_t)PostingsReader::MAX_SEGMENT_DOCS);
+  }
+  return memSize() > ramCap || (size_t)rows > docCap;
+}
 
 
 void Inverter::deleteId(std::string_view id, uint64_t version) {
@@ -27,6 +78,13 @@ void Inverter::deleteId(std::string_view id, uint64_t version) {
     assert(idHandler_ != nullptr);
   }
   static_cast<handler::IdHandler&>(*idHandler_).addDelete(*this, id, version);
+}
+
+void Inverter::indexGeneratedId(std::string_view id) {
+  bool previous = overwrite;
+  overwrite = false;
+  auto restore = scope_guard([&] { overwrite = previous; });
+  getIndexHandler("id").index(*this, id);
 }
 
 size_t Inverter::retainedDeleteBytes() const {
@@ -64,7 +122,11 @@ void Inverter::clearUndoLog() {
 
 
 Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
-  auto resolved = schema->resolveInput(name);
+  auto resolved = schema->resolveInput(name, [&](std::string_view root) {
+    return existingField && existingField(root);
+  });
+  requireInputSpace(name);
+  auto space = inputSpace;
   auto fieldType = resolved.owner ? resolved.owner->primary : schema->getFieldTypeEx(resolved.physicalName);
   StoredFieldsWriter* writer = nullptr;
   if (fieldType->isStored()
@@ -86,90 +148,142 @@ Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
     // will use defaults.  fromProto registers "_stored_" and rejects
     // references to undeclared resources, so this only happens for schemas
     // assembled directly.
-    writer = &getOrCreateStoredFields(resourceName, resConfig);
+    writer = &getOrCreateStoredFields(space, resourceName, resConfig);
   }
 
-  auto input = pool.make_unique<InputHandler>(*this, resolved, fieldType, writer);
-  input->branches.push_back({"self", &createPhysicalHandler(resolved.physicalName, fieldType)});
+  auto input = pool.make_unique<InputHandler>(*this, resolved, fieldType, space, writer);
+  auto addBranch = [&](const std::string& label, std::string_view physicalName,
+                       const std::shared_ptr<FieldType>& type) {
+    if (auto* handler = createPhysicalHandler(physicalName, type, space)) {
+      input->branches.push_back({label, handler});
+    }
+  };
+  // A root document's source record holds its top-level keys; nested rows have
+  // no record of their own, so their fields keep a stored copy.
+  auto type = fieldType->type();
+  // A flattened field stores its object as JSON text, not the source's value.
+  input->sourceBacked = writer && space == SpaceOrdinal::ROOT && schema->source.enabled && !fieldType->storedCopy_ &&
+                        (type == FieldType::Type::TEXT || type == FieldType::Type::STRING) &&
+                        !flattenedType(fieldType.get());
+  if (input->sourceBacked) writer->markSourceBacked(resolved.logicalName);
+  const PluginField* plugin = resolved.owner ? resolved.owner->plugin.get() : nullptr;
+  if (plugin) {
+    // The type splits the value before any other branch indexes it, so a value
+    // it rejects with ignore_malformed skips only its outputs.
+    std::vector<FieldType*> types;
+    std::vector<IndexHandler*> handlers;
+    for (const auto& label : plugin->outputs) {
+      const auto& type = resolved.owner->variants.at(label);
+      auto* handler = createPhysicalHandler(resolved.logicalName + "__" + label, type, space);
+      if (!handler) throw std::logic_error("plugin output without a handler: " + label);
+      types.push_back(type.get());
+      handlers.push_back(handler);
+    }
+    pluginSplits.push_back(pool.make_unique<handler::PluginSplitHandler>(
+        *this, resolved.logicalName, fieldType, space, resolved.owner->plugin, std::move(types), std::move(handlers)));
+    input->branches.push_back({"plugin type " + plugin->typeName, pluginSplits.back().get()});
+  }
+  if (!plugin || plugin->builtinPrimary) addBranch("self", resolved.physicalName, fieldType);
   if (resolved.owner) {
     for (const auto& [label, type] : resolved.owner->variants) {
-      input->branches.push_back({label, &createPhysicalHandler(resolved.logicalName + "__" + label, type)});
+      if (!type->isPluginOutput() && !isGeneratedLabel(label))
+        addBranch(label, resolved.logicalName + "__" + label, type);
     }
+  }
+  if (writer) {
+    for (const auto& branch : input->branches) branch.handler->recordCheckpoints();
   }
   auto [iter, inserted] = inputHandlers.try_emplace(std::string(name), std::move(input));
   assert(inserted);
   return *iter->second;
 }
 
-Inverter::IndexHandler& Inverter::createPhysicalHandler(
-    std::string_view name, const std::shared_ptr<FieldType>& fieldType) {
+Inverter::IndexHandler* Inverter::createPhysicalHandler(
+    std::string_view name, const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space) {
   // An earlier dispatcher construction may have stopped after this handler.
   auto existing = indexHandlers.find(name);
-  if (existing != indexHandlers.end()) return *existing->second;
+  if (existing != indexHandlers.end()) return existing->second.get();
   // Names are already resolved; dynamic FieldTypes can be template prototypes.
   u_ptr<IndexHandler> fieldHandler;
 
-  switch (fieldType->type()) {
-    case FieldType::Type::TEXT:
-      fieldHandler = pool.make_unique<handler::FullTextHandler>(*this, name, fieldType);
-      break;
-    case FieldType::Type::ID:
-      fieldHandler = pool.make_unique<handler::IdHandler>(*this, name, fieldType);
-      idHandler_ = fieldHandler.get();
-      break;
-    case FieldType::Type::STRING:
-      if (!fieldType->indexed() && fieldType->hasColumn()) {
-        // If the field is not indexed (column stored only), use StrColHandler
-        fieldHandler = pool.make_unique<handler::StrColHandler>(*this, name, fieldType);
-      } else {
-        // indexed and column stored (via ord)
-        if (fieldType->multiArray()) {
-          fieldHandler = pool.make_unique<handler::StrHandler<true>>(*this, name, fieldType);
+  if (fieldType->type() == FieldType::ID) {
+    fieldHandler = pool.make_unique<handler::IdHandler>(*this, name, fieldType, space);
+    idHandler_ = fieldHandler.get();
+  } else if (fieldType->type() == FieldType::SPARSE_VECTOR) {
+    fieldHandler = pool.make_unique<handler::SparseVectorHandler>(*this, name, fieldType, space);
+  } else if (fieldType->type() == FieldType::NESTED) {
+    if (!nested) nested = std::make_unique<NestedState>(*this);
+    fieldHandler = pool.make_unique<handler::NestedHandler>(*this, name, fieldType, space,
+                                                           *nested, nested->path(name));
+  } else if (fieldType->type() == FieldType::INTERVAL) {
+    fieldHandler = pool.make_unique<handler::RangeHandler>(*this, name, fieldType, space);
+  } else if (fieldType->type() == FieldType::GEO_POINT) {
+    if (fieldType->multiValued()) {
+      fieldHandler = pool.make_unique<handler::MultiGeoPointHandler>(*this, name, fieldType, space);
+    } else {
+      fieldHandler = pool.make_unique<handler::GeoPointHandler>(*this, name, fieldType, space);
+    }
+  } else {
+    switch (FieldType::storage(fieldType->type())) {
+      case FieldType::Storage::TEXT:
+        if (static_cast<const TextFieldType&>(*fieldType).endpos && !fieldType->isPluginOutput()) {
+          if (!fieldType->hasPositions() || fieldType->hasColumn()) {
+            throw std::logic_error("value ends require positional text without a stored column");
+          }
+          fieldHandler = pool.make_unique<handler::MarkedTextHandler>(*this, name, fieldType, space);
+        } else if (fieldType->hasPositions()) {
+          fieldHandler = pool.make_unique<handler::FullTextHandler>(*this, name, fieldType, space);
         } else {
-          fieldHandler = pool.make_unique<handler::StrHandler<>>(*this, name, fieldType);
+          fieldHandler = pool.make_unique<handler::PositionlessTextHandler>(*this, name, fieldType, space);
         }
-      }
-      break;
-    case FieldType::Type::INT:
-    case FieldType::Type::FLOAT:
-    case FieldType::Type::DOUBLE:
-    case FieldType::Type::DATE:
-      // One handler pair serves the whole int-column family: the stored
-      // encoding (raw ints, sortable bits, epoch millis) comes from
-      // FieldType::coerceColInt64, not the handler.
-      if (fieldType->multiValued()) {
-        fieldHandler = pool.make_unique<handler::MultiIntColHandler>(*this, name, fieldType);
-      } else {
-        fieldHandler = pool.make_unique<handler::IntColHandler>(*this, name, fieldType);
-      }
-      break;
-    case FieldType::Type::GEO_POINT:
-      if (fieldType->multiValued()) {
-        fieldHandler = pool.make_unique<handler::MultiGeoPointHandler>(*this, name, fieldType);
-      } else {
-        fieldHandler = pool.make_unique<handler::GeoPointHandler>(*this, name, fieldType);
-      }
-      break;
-    case FieldType::Type::VECTOR:
-      fieldHandler = pool.make_unique<handler::VectorHandler>(*this, name, fieldType);
-      break;
-    default:
-      throw std::runtime_error("Unknown field type: " + std::string(name));
+        break;
+      case FieldType::Storage::TERMS:
+        if (!fieldType->indexed()) {
+          if (!fieldType->hasColumn()) return nullptr;
+          fieldHandler = pool.make_unique<handler::StrColHandler>(*this, name, fieldType, space);
+        } else {
+          // Indexed strings can share the dictionary with an ord column.
+          if (fieldType->multiArray()) {
+            fieldHandler = pool.make_unique<handler::StrHandler<true>>(*this, name, fieldType, space);
+          } else {
+            fieldHandler = pool.make_unique<handler::StrHandler<>>(*this, name, fieldType, space);
+          }
+        }
+        break;
+      case FieldType::Storage::INT64:
+        // One handler pair serves the whole int-column family: the stored
+        // encoding (raw ints, sortable bits, epoch millis) comes from
+        // FieldType::coerceColInt64, not the handler.
+        if (fieldType->multiValued()) {
+          fieldHandler = pool.make_unique<handler::MultiIntColHandler>(*this, name, fieldType, space);
+        } else {
+          fieldHandler = pool.make_unique<handler::IntColHandler>(*this, name, fieldType, space);
+        }
+        break;
+      case FieldType::Storage::VECTOR:
+        fieldHandler = pool.make_unique<handler::VectorHandler>(*this, name, fieldType, space);
+        break;
+      default:
+        throw std::runtime_error("Unknown field type: " + std::string(name));
+    }
   }
 
 
   auto [newIter, inserted] = indexHandlers.try_emplace(std::string(name), std::move(fieldHandler));
   assert(inserted);  // we should never (currently) be trying to overwrite an existing handler
-  return *(newIter->second);
+  return newIter->second.get();
 }
 
 
 Inverter::InputHandler::InputHandler(Inverter& inverter, const ResolvedFieldHandle& resolved,
-                                     std::shared_ptr<FieldType> fieldType, StoredFieldsWriter* writer)
-    : fieldName(inverter.pool, resolved.logicalName), fieldType(std::move(fieldType)),
+                                     std::shared_ptr<FieldType> fieldType, SpaceOrdinal space,
+                                     StoredFieldsWriter* writer)
+    : fieldName(inverter.pool, resolved.logicalName), fieldType(std::move(fieldType)), space(space),
       shape(resolved.owner ? resolved.owner->shape :
             resolved.fieldType->type() == FieldType::VECTOR ? LogicalField::Shape::VECTOR :
             resolved.fieldType->type() == FieldType::GEO_POINT ? LogicalField::Shape::GEO :
+            resolved.fieldType->type() == FieldType::NESTED ? LogicalField::Shape::NESTED :
+            resolved.fieldType->type() == FieldType::INTERVAL ? LogicalField::Shape::RANGE :
             LogicalField::Shape::SCALAR),
       multi(resolved.owner ? resolved.owner->multi : resolved.fieldType->multiValued()), writer(writer) {}
 
@@ -190,44 +304,39 @@ void Inverter::InputHandler::checkShape(const IndexVal& val) const {
 }
 
 void Inverter::InputHandler::store(Inverter& inverter, const IndexVal& val) {
+  bool writeCopy = !sourceBacked || !inverter.sourceHoldsFields_;
   int32_t doc = inverter.getDoc();
   std::string_view name(fieldName);
-  if (std::holds_alternative<std::string_view>(val.kind)) {
-    writer->addValue(doc, name, std::get<std::string_view>(val.kind));
-  } else if (std::holds_alternative<::hpp_proto::bytes_view>(val.kind)) {
-    const auto& b = std::get<::hpp_proto::bytes_view>(val.kind);
-    writer->addValue(doc, name, std::string_view((const char*)b.data(), b.size()));
-  } else if (std::holds_alternative<luxir::api::ArrStr>(val.kind)) {
-    const auto& arr = std::get<luxir::api::ArrStr>(val.kind).v;
-    writer->addValues(doc, name, std::span<const std::string_view>(arr.data(), arr.size()));
-  } else if (std::holds_alternative<luxir::api::ArrBin>(val.kind)) {
-    const auto& arr = std::get<luxir::api::ArrBin>(val.kind).v;
-    std::vector<std::string_view> views;
-    views.reserve(arr.size());
-    for (const auto& bin : arr) {
-      views.push_back(std::string_view((const char*)bin.data(), bin.size()));
+  storedValues(val, name, [&](std::span<const std::string_view> values) {
+    if (writeCopy) writer->addValues(doc, name, values);
+  });
+}
+
+// A flattened value is one object: its terms go to the field's one physical
+// handler, and a stored copy keeps the object as JSON text.
+void Inverter::InputHandler::indexFlattened(Inverter& inverter, const IndexVal& val,
+                                            const FlattenedFieldType& type) {
+  std::string_view name(fieldName);
+  std::vector<std::string> terms;
+  flattened::appendTerms(val, type, name, terms);
+  if (writer && !coerce::isNull(val)) {
+    std::string json;
+    if (!api::write_json(val, json)) {
+      throw DocumentError(fmt::format("Field '{}': cannot serialize the object for storage", name));
     }
-    writer->addValues(doc, name, std::span<const std::string_view>(views.data(), views.size()));
-  } else if (coerce::isNull(val)) {
-    // no value: nothing stored
-  } else if (coerce::isArray(val)) {
-    // numeric / mixed arrays: store each element's canonical rendering
-    // (materialized - buf is per-element transient)
-    char buf[coerce::TEXT_BUF_SIZE];
-    std::vector<std::string> storage;
-    coerce::forEachElement(val, [&](const IndexVal& elem) {
-      storage.emplace_back(fieldType->coerceTerm(elem, name, buf));
-    });
-    std::vector<std::string_view> views(storage.begin(), storage.end());
-    writer->addValues(doc, name, std::span<const std::string_view>(views.data(), views.size()));
-  } else {
-    // Numeric / bool scalars: store canonical text before normalization.
-    char buf[coerce::TEXT_BUF_SIZE];
-    writer->addValue(doc, name, fieldType->coerceTerm(val, name, buf));
+    writer->addValue(inverter.getDoc(), name, json);
   }
+  std::vector<std::string_view> views(terms.begin(), terms.end());
+  forEachBranch([&](IndexHandler& branch) {
+    branch.index(inverter, std::span<const std::string_view>(views.data(), views.size()));
+  });
 }
 
 void Inverter::InputHandler::index(Inverter& inverter, const IndexVal& val) {
+  if (auto* flat = flattenedType(fieldType.get())) {
+    indexFlattened(inverter, val, *flat);
+    return;
+  }
   if (shape == LogicalField::Shape::GEO) {
     // Parse once for every branch, and fully before any branch indexes.
     geoPoints.clear();
@@ -242,10 +351,32 @@ void Inverter::InputHandler::index(Inverter& inverter, const IndexVal& val) {
     indexPoints(inverter, geoPoints);
     return;
   }
+  // A numeric field's empty string is no value: nothing reaches any branch, so
+  // a text variant cannot index it either. Array elements drop the same way.
+  if (fieldType->emptyStringIsMissing) {
+    if (coerce::isEmptyString(val)) return;
+    if (auto* arr = std::get_if<api::ArrStr>(&val.kind);
+        arr && std::ranges::any_of(arr->v, &std::string_view::empty)) {
+      std::vector<std::string_view> kept;
+      std::ranges::copy_if(arr->v, std::back_inserter(kept), [](std::string_view s) { return !s.empty(); });
+      if (!kept.empty()) index(inverter, coerce::scalarVal(api::ArrStr{.v = kept}));
+      return;
+    }
+    if (auto* arr = std::get_if<api::ArrVal>(&val.kind);
+        arr && std::ranges::any_of(arr->v, coerce::isEmptyString)) {
+      std::vector<api::Val> kept;
+      std::ranges::copy_if(arr->v, std::back_inserter(kept), [](const api::Val& v) { return !coerce::isEmptyString(v); });
+      if (!kept.empty()) index(inverter, coerce::scalarVal(api::ArrVal{.v = kept}));
+      return;
+    }
+  }
   checkShape(val);
   // Capture the original value before any branch's analysis or normalization.
   if (writer) store(inverter, val);
   forEachBranch([&](IndexHandler& branch) { branch.index(inverter, val); });
+  if (writer) {
+    for (const auto& branch : branches) branch.handler->storeCheckpoints(inverter, *writer);
+  }
 }
 
 // Scalar overloads retain the submitted kind in a non-owning IndexVal. Every
@@ -289,13 +420,9 @@ void Inverter::InputHandler::indexPoints(Inverter& inverter, std::span<const Geo
 
 
 bool Inverter::flush(std::vector<std::string>* filenames, std::vector<FileDescriptor>* descriptors) {
+  postingsWriter.checkOutput();
   getPostingsWriter().setMaxDoc(getMaxDoc());  // TODO: this won't always be accurate currently?
-  // Index-time stored/vector streams begin as candidates because their final
-  // segment size is not known when they are checked out. Once flushing starts,
-  // a large inverter spills every existing candidate before further output.
-  postingsWriter.configureRamDelegation(
-      memSize() < PostingsWriter::SMALL_SEGMENT_BYTES);
-
+  if (nested) nested->finish();
   // We could either sort fields first, or after they have been indexed.  Merging segments will presumably
   // go in sorted field order, so lets do the same thing here and sort first.
   std::vector<IndexHandler*> fields;
@@ -311,18 +438,21 @@ bool Inverter::flush(std::vector<std::string>* filenames, std::vector<FileDescri
                                        [](const IndexHandler* x) {return x->fieldName.size();},
                                        [](const IndexHandler* x, const IndexHandler* y) {return *x < *y;});
 
-  // Relinquish outputs held through indexing before any field flush asks for
-  // its working set of streams. Vector columns publish their directly-written
-  // byte extent here.
+  // Finish checkouts held through indexing before starting the field flush.
+  // Vector columns record their final value slice here.
+  // Any spill files they used are now eligible for reuse.
   for (auto fieldHandler : fields) {
     fieldHandler->finishIndexing(*this);
   }
 
-  // Stored-fields chunk streams are also held through indexing. Finish all
-  // resources now so their chunk and metadata streams are available for reuse
-  // by normal field flushing.
-  for (auto& [_, writer] : storedFields_) {
-    writer->finish(getMaxDoc());
+  // Stored fields also hold chunk checkouts through indexing. Finish those
+  // and their metadata now to release any staging before allocating more
+  // during field flush.
+  for (auto& [key, writer] : storedFields_) {
+    int32_t maxDoc = postingsWriter.getMaxDoc(key.space);
+    if (auto stored = writer->finish(maxDoc)) {
+      postingsWriter.addStoredField(key.space, key.name, maxDoc, *stored);
+    }
   }
 
   for (auto fieldHandler : fields) {
@@ -354,9 +484,9 @@ bool Inverter::flush(std::vector<std::string>* filenames, std::vector<FileDescri
 
     // Start with generation 1 for the first liveDocs file.
     if (filenames) {
-      LiveDocsWriter::writeLiveDocs(postingsWriter.getDirectory(), postingsWriter.segId, 1, liveBits, maxDocId, numLiveDocs, *filenames, descriptors);
+      liveDocsBytes = LiveDocsWriter::writeLiveDocs(postingsWriter.getDirectory(), postingsWriter.segId, postingsWriter.creatorEpoch, 1, postingsWriter.creatorEpoch, liveBits, maxDocId, numLiveDocs, *filenames, descriptors);
     } else {
-      LiveDocsWriter::writeLiveDocs(postingsWriter.getDirectory(), postingsWriter.segId, 1, liveBits, maxDocId, numLiveDocs);
+      liveDocsBytes = LiveDocsWriter::writeLiveDocs(postingsWriter.getDirectory(), postingsWriter.segId, postingsWriter.creatorEpoch, 1, postingsWriter.creatorEpoch, liveBits, maxDocId, numLiveDocs, nullptr);
     }
     liveGen = 1;
     liveDocs = numLiveDocs;
@@ -364,9 +494,66 @@ bool Inverter::flush(std::vector<std::string>* filenames, std::vector<FileDescri
     // No deletes
     liveGen = 0;
     liveDocs = getMaxDoc();
+    liveDocsBytes = 0;
   }
 
-  return getPostingsWriter().finish(filenames, descriptors);
+  bool written = getPostingsWriter().finish(filenames, descriptors);
+  if (written && sourceWriter_) flushSource(filenames, descriptors);
+  return written;
+}
+
+void Inverter::addSource(std::string_view id, std::string_view body, uint64_t version, uint8_t flags) {
+  if (!schema->source.enabled) return;
+  sourceHoldsFields_ = source::holdsFieldValues(flags);
+  if (!sourceWriter_) {
+    auto format = schema->source.dictionaryFormat();
+    auto dictionary = storedDictionaryProvider && format.dictionaryBytes
+        ? storedDictionaryProvider(Postings::SOURCE_RESOURCE, format) : nullptr;
+    sourceWriter_ = std::make_unique<SourceWriter>(
+        schema->source, Postings::getIndexFileNamePrefix(getSegId(), postingsWriter.creatorEpoch),
+        std::move(dictionary));
+  }
+  // Record i is doc i: docs started without a source before this one get placeholders.
+  // A second call for one doc, or a call before startDoc(), would shift every later
+  // record onto the wrong document, so it fails instead.
+  if (currDoc < 0) throw std::logic_error("Inverter::addSource called before startDoc");
+  sourceWriter_->padTo((uint32_t)currDoc);
+  if (sourceWriter_->docCount() != (uint32_t)currDoc) {
+    throw std::logic_error("Inverter::addSource: source record " + std::to_string(sourceWriter_->docCount()) +
+                           " would not be doc " + std::to_string(currDoc));
+  }
+  sourceWriter_->add(id, body, version, flags);
+  size_t ram = sourceWriter_->ramBytes();
+  addExtraRam((int64_t)ram - (int64_t)sourceRamAccounted_);
+  sourceRamAccounted_ = ram;
+}
+
+// Writes the source file holding this segment's documents and the map that
+// points the segment's doc IDs at it. Both are listed with the segment's files.
+void Inverter::flushSource(std::vector<std::string>* filenames, std::vector<FileDescriptor>* descriptors) {
+  if (!sourceSeq) throw std::logic_error("Inverter::sourceSeq must be set before a segment with sources is flushed");
+  auto& dir = postingsWriter.getDirectory();
+  int32_t docs = getMaxDoc();
+  sourceWriter_->padTo((uint32_t)docs);
+  std::string name = Postings::getSourceFileName(sourceSeq->fetch_add(1), postingsWriter.creatorEpoch);
+  std::string mapName = Postings::getSourceMapFileName(Postings::segmentKey(getSegId(), postingsWriter.creatorEpoch), 1);
+  FileDescriptor file;
+  try {
+    sourceWriter_->flush(dir, name, file);
+    SourceMap map;
+    map.addRun(0, docs, map.fileIndex({name, (uint32_t)docs, file.size}), 0);
+    map.write(dir, mapName, filenames, descriptors);
+  } catch (...) {
+    try { dir.abandonFile(name); } catch (...) {}
+    try { dir.abandonFile(mapName); } catch (...) {}
+    throw;
+  }
+  // IndexWriter syncs shared dependencies using the last committed inventory.
+  if (descriptors) descriptors->push_back(file);
+  sourceGen = 1;
+  addExtraRam(-(int64_t)sourceRamAccounted_);
+  sourceRamAccounted_ = 0;
+  sourceWriter_.reset();
 }
 
 

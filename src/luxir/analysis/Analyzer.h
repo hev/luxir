@@ -7,6 +7,8 @@
 #include <string_view>
 #include <vector>
 #include <cstdint>
+#include <bit>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include "luxir/util/luxir_util.h"
@@ -28,32 +30,143 @@ namespace luxir {
 //                  buffering filter (shingles, CJK bigram) that needs to retain a
 //                  token past the current pull must copy the bytes out.
 // `text` (a string_view) is itself an attribute: the only way to change the
-// token's text is to reassign it. Positions/type/payload would join the same
+// token's text is to reassign it. The other attributes below sit in the same
 // mutable bag.
+//
+// Every attribute lives in the one shared Token, so a filter that rewrites or
+// drops tokens in place forwards the others untouched; the built-in filters
+// do exactly that. A filter that buffers tokens past the current pull (shingles,
+// CJK bigram) must save the attributes it wants back with the bytes, and restore
+// them when it re-emits.
+
+// The character class of a word, from the general categories of its code
+// points: letters are L* (ideographs included) and numbers are N* (so U+2163
+// ROMAN NUMERAL FOUR is numeric). Marks, symbols and punctuation inside a word
+// count as neither.
+enum class WordClass : uint8_t {
+  UNKNOWN = 0,  // not computed (Token::knownClass only)
+  ALPHA,        // letters, no digits
+  NUMERIC,      // digits, no letters
+  ALNUM,        // letters and digits
+  OTHER         // neither (emoji, ...)
+};
+
+// The Unicode script of a word: that of its first letter that has one (a
+// mixed-script word reports its first). COMMON for a word with no letter, such
+// as digits, or whose letters belong to no script. UNKNOWN only as
+// Token::knownScript, before it is computed. Scripts beyond this short list are
+// OTHER; scriptOf() is the full per-code-point lookup behind it.
+enum class Script : uint8_t {
+  UNKNOWN = 0,
+  COMMON,
+  LATIN,
+  HAN,
+  HIRAGANA,
+  KATAKANA,
+  HANGUL,
+  THAI,
+  ARABIC,
+  CYRILLIC,
+  GREEK,
+  OTHER
+};
+
+// The script of one code point; COMMON for characters that belong to no
+// script (digits, punctuation, symbols) or inherit one (combining marks).
+Script scriptOf(char32_t cp);
+const char* scriptName(Script script);
+const char* wordClassName(WordClass wordClass);
+
+struct WordClassification {
+  WordClass wordClass;
+  Script script;
+  bool operator==(const WordClassification&) const = default;
+};
+
+// The class and script of the UTF-8 bytes `word`, never UNKNOWN (no letter or
+// digit is OTHER / COMMON). Token::wordClass() and Token::script() apply it to
+// the token's input word; a filter calls it directly to classify other bytes,
+// such as the token.text it rewrote.
+WordClassification classifyWord(std::string_view word);
+
 class Token {
 public:
   std::string_view text;
   int positionIncrement; // increment from the previous token's position
+  // Number of positions the token spans (Lucene's PositionLengthAttribute: the
+  // arc length in the token graph, 1 for an ordinary token, 2 for a synonym
+  // covering two source words). It, knownClass and knownScript sit next to
+  // positionIncrement so clear() is one 8-byte store; a graph never needs more
+  // than 65535 positions. Nothing reads it yet: postings keep only each term's
+  // start position (as in Lucene), and phrase queries are built from position
+  // increments alone.
+  uint16_t positionLength;
+  // The class and script of the input word (inputText()), or UNKNOWN when
+  // nobody has computed them yet: a cache that wordClass() and script() fill on
+  // first read. A tokenizer stores them only where its scan already knows them
+  // (unicode_word's ASCII path), after setOffset(), which resets them. Read them
+  // through wordClass() and script().
+  WordClass knownClass;
+  Script knownScript;
   int startOffset; // byte offset into the tokenizer input of current token
   int endOffset;   // end offset (exclusive) into the tokenizer input
   // Stream state, deliberately untouched by clear(). Stop filters reset this
   // per value and accumulate trailing holes when exhaustion reaches them.
   int finalPositionIncrement = 0;
+  int keepStopAt = -1; // tokenizer byte offset of a stop word to retain for a caret
+  // Stream state set by Tokenizer::setValue: the start of the tokenizer input
+  // for the current value (after char filters), which the offsets index. Valid
+  // while the chain analyzes that value.
+  const char* input = nullptr;
 
   void clear() {
     // Offsets are deliberately not reset here: every emit path sets them, so
-    // zeroing first would just be a dead store on the hot path.
-    positionIncrement = 1;
+    // zeroing first would just be a dead store on the hot path. The four
+    // fields that do reset are adjacent and written as one 8-byte store:
+    // increment 1, length 1, knownClass and knownScript UNKNOWN (zero).
+    uint64_t defaults = 1 | (1ULL << 32);
+    std::memcpy(&positionIncrement, &defaults, sizeof defaults);
   }
 
   // Record the [start, end) span in tokenizer input bytes. Token filters
   // preserve it when rewriting text. With char filters, sourceOffset() maps
   // this span back to the original value only when an offset consumer needs it.
+  // A new span is a new input word, so the cached class and script reset; a
+  // filter that splits or merges tokens moves them with setOffset, never by
+  // assigning the offsets directly.
   void setOffset(int start, int end) {
     startOffset = start;
     endOffset = end;
+    knownClass = WordClass::UNKNOWN;
+    knownScript = Script::UNKNOWN;
   }
+
+  // The input word: the tokenizer input bytes the token was cut from. Token
+  // filters rewrite `text`, never this.
+  std::string_view inputText() const {
+    return std::string_view(input + startOffset, (size_t) (endOffset - startOffset));
+  }
+
+  // The class and script of the input word, computed on the first read and
+  // cached in knownClass / knownScript. Describes the input word, not `text`:
+  // U+2163 folded to "iv" by nfkc_cf is still NUMERIC (classifyWord(text) says
+  // ALPHA / LATIN).
+  WordClass wordClass() {
+    if (knownClass == WordClass::UNKNOWN) classify();
+    return knownClass;
+  }
+  Script script() {
+    if (knownScript == Script::UNKNOWN) classify();
+    return knownScript;
+  }
+
+private:
+  void classify();  // classifyWord(inputText()) into knownClass and knownScript
 };
+static_assert(sizeof(Token) == 48, "Token size changed; review its layout and clear()");
+static_assert(std::endian::native == std::endian::little && offsetof(Token, positionLength) == offsetof(Token, positionIncrement) + 4 &&
+              offsetof(Token, knownScript) == offsetof(Token, positionLength) + 3 && (int) WordClass::UNKNOWN == 0 &&
+              (int) Script::UNKNOWN == 0, "Token::clear() writes its defaults as one 8-byte store");
 
 
 // A pull-based stream of Tokens. The whole chain shares a single Token object
@@ -92,16 +205,16 @@ public:
   // For multiterm query input - prefix and fuzzy terms (and term-range
   // endpoints when those land) never go through tokenization, but must still
   // fold the way indexed terms were folded or a capitalized prefix silently
-  // matches nothing.  Default identity; rewriting filters (and tokenizers
-  // with a fused fold) override.  See TokenFilter::normalizeTerm for
+  // matches nothing. Default identity; tokenizers and filters that normalize
+  // term text override. See TokenFilter::normalizeTerm for
   // forwarding.  Cold path: per-call std::string allocation is fine.
   virtual void normalizeTerm(std::string& term) { unused(term); }
 };
 
 class Tokenizer : public TokenStream {
 protected:
-  // Private scan cursors. These move forward through the source as we carve out
-  // tokens; each token is published as a string_view into [tokStart, start_).
+  // Private scan cursors. These can move forward through the source as we carve
+  // out tokens. The source span may differ from a token's normalized text.
   const char *start_ = nullptr;
   const char *end_ = nullptr;
   // Start of the current value. start_ advances as we scan, so token offsets are
@@ -117,6 +230,7 @@ public:
     start_ = val.data();
     end_ = start_ + val.size();
     base_ = start_;
+    token.input = start_;
   }
 };
 
@@ -168,7 +282,8 @@ public:
   WhitespaceTokenizer() : Tokenizer() {
   }
 
-  virtual bool incrementToken() override {
+  // Inlined where the compiler guesses this tokenizer behind the virtual call.
+  LUXIR_INLINE bool incrementToken() override {
     // first reset the token state
     token.clear();
 
@@ -299,10 +414,20 @@ std::unique_ptr<Tokenizer> makeReferenceWordTokenizer();
 std::unique_ptr<TokenStream> makeAccentFoldFilter(std::unique_ptr<TokenStream> source);
 
 class AnalysisRegistry;
+enum class TermPolicy;
 namespace api { struct AnalyzerComponent; struct AnalyzerDef; }  // authored definitions (api/luxir_types.hpp)
 
+// Absolute positions include removed tokens and the gap between values.
+struct TextPosition {
+  static constexpr int GAP = 100;
+  int64_t current = -1;
+
+  int64_t step(int increment) { return current += increment; }
+};
+
 // Component factories, Lucene's TokenizerFactory / TokenFilterFactory split:
-// one factory per configured component, built ONCE at schema-build time from
+// one factory per configured component, built ONCE per compiled definition
+// (at registry freeze for a named analyzer, at schema build otherwise) from
 // the authored name + params by the registry below, creating a fresh
 // non-thread-safe stage per chain.  Expensive shared state (a stop set, a
 // synonym map) belongs in the factory, which the compiled Analyzer below
@@ -310,7 +435,14 @@ namespace api { struct AnalyzerComponent; struct AnalyzerDef; }  // authored def
 class TokenStreamFactory {
 public:
   std::string name;       // registry name, e.g. "unicode_word", "lowercase"
+  std::string version;  // Empty if the stage cannot vouch for reproducible analysis.
   bool stateful = false;  // the stage buffers state across tokens; a chain containing one must reset() per value
+  // Each position has at most one token. Spans are nonempty, ordered, disjoint
+  // and on character boundaries; a filter keeps or drops a token, never changes
+  // its span. Analyzing a value from its start or any token's start, up to any
+  // later token's start or the end, gives the tokens of the whole walk there.
+  // Only a slice that starts at a token may change that token's increment.
+  bool tokenLocal = false;
   virtual ~TokenStreamFactory() = default;
 };
 
@@ -361,9 +493,10 @@ private:
 public:
   std::unique_ptr<TokenStream> tail; // the top of the chain; pull from here
   bool stateful;                     // true iff any stage buffers state across tokens/values
+  const bool tokenLocal;             // all stages opt in and the chain has no char filters
 
   TokenChain(Tokenizer &head, std::unique_ptr<TokenStream> tail, bool stateful = false,
-             std::vector<CharStage> cleanups = {});
+             std::vector<CharStage> cleanups = {}, bool tokenLocal = false);
 
   TokenChain(const TokenChain&) = delete;
   TokenChain& operator=(const TokenChain&) = delete;
@@ -384,6 +517,23 @@ public:
     if (stateful) tail->reset();
   }
 
+  // Whether the tokenizer finds a word in a value, also one that a filter drops.
+  bool hasWord(std::string_view value) {
+    setValue(value);
+    reset();
+    return head.incrementToken();
+  }
+
+  // Retain a stop word at the caret while analyzing this value. The guard
+  // restores ordinary stop filtering when the caller finishes reading.
+  auto keepStopWord(std::string_view value, size_t caret) {
+    setValue(value);
+    int start = tokenStartBefore(caret);
+    setValue(value);
+    getToken().keepStopAt = start;
+    return scope_guard([this] { getToken().keepStopAt = -1; });
+  }
+
   // Read once after incrementToken() returns false, before the next value.
   // Chains without stop filters keep this at zero, with no per-token work.
   int end() { return head.getToken().finalPositionIncrement; }
@@ -400,15 +550,17 @@ public:
   bool hasCharFilters() const noexcept { return !charStages.empty(); }
   // Token ends exclude trailing deletions; this is not the source value's length.
   int sourceOffset(int offset, bool isEnd);
+
 private:
+  int tokenStartBefore(size_t offset);
   void normalizeCharFilters(std::string& term);
   void setFilteredValue(std::string_view value);
 };
 
 
 // The compiled analysis plan for one effective AnalyzerDef (Lucene's Analyzer):
-// immutable and thread-safe, shared by every field that resolves to the same
-// definition (Schema::fromProto compiles each effective definition once).
+// immutable and thread-safe. Named presets without overrides are shared by
+// the frozen registry. Schemas share inline analyzers per authored definition.
 // compile() runs the component registry, so an Analyzer only exists for a
 // fully validated definition and owns everything it needs (the authored
 // views may be freed right after); createChain() instantiates a fresh
@@ -438,6 +590,15 @@ public:
   // pass, and only non-ASCII tokens pay for Unicode lowercase.
   const bool fusedLowercase;
   const bool stateful;  // some stage buffers state across tokens: chains reset() per value
+  const bool tokenLocal;  // all stages opt in and the chain has no char filters
+
+private:
+  const uint64_t componentFingerprint;
+  const uint64_t localIdentity;  // distinct instance when a component has no version
+
+public:
+  uint64_t fingerprint(TermPolicy longTerms) const;
+  uint64_t unversionedIdentity() const { return localIdentity; }
 
   // An absent tokenizer means "whitespace".  Throws std::invalid_argument with a
   // teaching message for an unknown or unnamed component or a parameter it
@@ -451,14 +612,19 @@ public:
   static std::shared_ptr<const Analyzer> compile(const api::AnalyzerDef& def, const AnalysisRegistry& registry,
       InvalidStopWords invalidStopWords = InvalidStopWords::REJECT);
 
+  // Conservative definition equality within one registry, not behavioral equivalence.
+  bool sameDefinitionAs(const Analyzer& other) const {
+    // The JSON of `canonical` loses the types of parameters, the fingerprint of versioned components keeps them.
+    return this == &other || (canonical == other.canonical && componentFingerprint == other.componentFingerprint);
+  }
+
   std::unique_ptr<TokenChain> createChain() const;
 
 private:
   Analyzer(std::unique_ptr<const TokenizerFactory> tok,
            std::vector<std::unique_ptr<const TokenFilterFactory>> fs,
            std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
-           std::string presetName);
+           std::string presetName, const api::AnalyzerDef& def);
 };
-
 
 } // end namespace

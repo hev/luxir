@@ -14,6 +14,7 @@
 #include "luxir/api/padded_input.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/reader/Postings.h"
+#include "luxir/reader/SegmentCatalog.h"
 #include "luxir/store/Manifest.h"
 
 namespace luxir::test {
@@ -42,6 +43,7 @@ inline std::vector<api::FileDescriptor> manifestFiles(const api::IndexInfo& info
     for (const auto& overlay : segment.overlays) append(overlay.files);
   }
   for (const auto& aux : info.aux_indexes) append(aux.files);
+  files.push_back(info.schema_file);
   return files;
 }
 
@@ -61,28 +63,28 @@ inline std::vector<std::string> fileNames(std::span<const api::FileDescriptor> f
 inline void expectValidInventory(Directory& dir, const api::IndexInfo& info) {
   for (const auto& seg : info.segments) {
     std::set<std::string> expected;
-    auto id = Postings::getSortableString(seg.seg_id);
-    auto first = dir.openFile(Postings::getIndexFileName(id, 0));
-    ASSERT_NE(nullptr, first);
-    auto input = first->getInputStream();
-    input.seek(input.size() - sizeof(int32_t));
-    auto footerSize = input.readInt();
-    input.seek(input.size() - sizeof(int32_t) - footerSize);
-    input.readVint(); // maxDoc
-    auto count = input.readVint();
-    for (uint32_t i = 0; i < count; i++) expected.insert(Postings::getIndexFileName(id, input.readVint()));
-    if (seg.live_gen) expected.insert(Postings::getLiveDocsFileName(id, seg.live_gen));
+    auto id = Postings::segmentKey(seg.seg_id, seg.creator_epoch);
+    auto first = dir.readAll(Postings::getIndexFileName(id, 0));
+    ASSERT_TRUE(first);
+    auto bytes = std::span<const char>(*first);
+    ASSERT_LE(seg.catalog.offset, bytes.size());
+    ASSERT_EQ(seg.catalog.length, bytes.size() - seg.catalog.offset);
+    auto tail = bytes.subspan(seg.catalog.offset);
+    EXPECT_EQ(seg.catalog.xxh3, XXH3_64bits(tail.data(), tail.size()));
+    auto head = SegmentCatalog::readDirectory(bytes);
+    EXPECT_EQ(seg.catalog.offset, head.catalogOffset());
+    for (auto number : head.fileNumbers()) expected.insert(Postings::getIndexFileName(id, number));
+    if (seg.live_gen) expected.insert(Postings::getLiveDocsFileName(id, seg.live_gen, seg.live_epoch));
     auto names = fileNames(seg.files);
     EXPECT_EQ(expected, std::set<std::string>(names.begin(), names.end()));
   }
   std::set<std::string> actual;
   for (const auto& descriptor : manifestFiles(info)) {
     EXPECT_TRUE(actual.emplace(descriptor.name).second);
-    auto file = dir.openFile(descriptor.name);
-    ASSERT_NE(nullptr, file);
-    auto bytes = file->read();
-    EXPECT_EQ(descriptor.size, bytes.size());
-    EXPECT_EQ(descriptor.xxh3, XXH3_64bits(bytes.data(), bytes.size()));
+    auto bytes = dir.readAll(descriptor.name);
+    ASSERT_TRUE(bytes);
+    EXPECT_EQ(descriptor.size, bytes->size());
+    EXPECT_EQ(descriptor.xxh3, XXH3_64bits(bytes->data(), bytes->size()));
   }
 }
 

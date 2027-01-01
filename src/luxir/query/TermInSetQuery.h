@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <format>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "MultiTermQuery.h"
@@ -38,6 +40,35 @@ public:
 
   std::span<const std::string_view> getTerms() const { return terms; }
 
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    if (terms.empty()) return MatchState::UNKNOWN;
+    for (std::string_view term : terms) {
+      if (proof::termMatch(view, field, term) != MatchState::EMPTY) return MatchState::UNKNOWN;
+    }
+    return MatchState::EMPTY;
+  }
+
+  bool capsExpansions() const override { return false; }
+
+  // Past this many terms a set walks its dictionary on demand. Binding saves
+  // the walk's dependent reads but costs a lookup per term in each segment:
+  // over 64 cold segments at 1 ms per read it stops winning between 4K and 8K
+  // terms (BM_TermSetLookup).
+  static constexpr size_t MAX_DECLARED_TERMS = 4096;
+  // Benchmarks compare the two paths by moving the cap.
+  static inline size_t maxDeclaredTermsForTests = MAX_DECLARED_TERMS;
+
+  std::span<const std::string_view> declaredTerms() const override {
+    return terms.size() <= maxDeclaredTermsForTests ? terms : std::span<const std::string_view>();
+  }
+
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
+
+  std::string describe() const override {
+    return std::format("terms query of {} terms on field '{}'",
+                       terms.size(), field);
+  }
+
   FilterKeyScope appendFilterKey(FilterKeyBuilder& out,
                                  const FilterKeyContext& ctx) const override {
     out.appendKind(kind);
@@ -50,6 +81,8 @@ public:
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool,
                                         TermsEnum& te) override;
+
+  void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
 };
 
 } // namespace luxir

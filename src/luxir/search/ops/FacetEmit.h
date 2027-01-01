@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "luxir/api/luxir_types.hpp"
-#include "luxir/search/DateOutput.h"
+#include "luxir/search/ValueOutput.h"
 #include "SearchOp.h"  // build:: alias + luxir::api types (via SearchRequest.h)
 
 namespace luxir {
@@ -36,6 +36,8 @@ struct FinalizedFacetBucket {
   int64_t count = 0;
   std::optional<Payload> payload;
   size_t pinIndex = std::numeric_limits<size_t>::max();
+  // A selected value appended after the ordinary page.
+  bool appended = false;
 
   bool pinned() const {
     return pinIndex != std::numeric_limits<size_t>::max();
@@ -178,6 +180,7 @@ void mergePinnedBuckets(
         .count = pinValues[i].count,
         .payload = pinValues[i].payload,
         .pinIndex = i,
+        .appended = true,
     });
   }
 }
@@ -205,6 +208,30 @@ inline constexpr auto countFieldBucketOrder =
       return a.key < b.key;
     };
 
+// A field facet order made of count and bucket-value keys only (FieldFacet.sort
+// with `count` and `val`). Keys are unique, so a value key ends the order.
+struct FacetCountOrder {
+  int8_t count = -1;          // -1 descending, 1 ascending, 0 value only
+  bool keyDescending = false;
+
+  // The default: count descending, then value ascending.
+  bool countDescending() const { return count < 0 && !keyDescending; }
+};
+
+// FacetCountOrder over candidates; keyLess orders two keys ascending.
+template<typename KeyLess = std::less<>>
+struct CountKeyBucketOrder {
+  FacetCountOrder order;
+  [[no_unique_address]] KeyLess keyLess;
+
+  bool operator()(const auto& a, const auto& b) const {
+    if (order.count != 0 && a.count != b.count) {
+      return order.count < 0 ? a.count > b.count : a.count < b.count;
+    }
+    return order.keyDescending ? keyLess(b.key, a.key) : keyLess(a.key, b.key);
+  }
+};
+
 template<typename Key, typename Payload = std::monostate>
 std::vector<FinalizedFacetBucket<Key, Payload>> finalizeCountFieldBuckets(
     std::vector<FacetCandidate<Key, Payload>> candidates,
@@ -213,35 +240,65 @@ std::vector<FinalizedFacetBucket<Key, Payload>> finalizeCountFieldBuckets(
       std::move(candidates), minCount, offset, limit, countFieldBucketOrder);
 }
 
+// Output columns for a decoder's value type, for bucket ids and range
+// bounds. Undefined for other types, so a new decoder must add its columns.
+template <typename T> struct FacetOutputTypes;
+
+template <> struct FacetOutputTypes<int64_t> {
+  using Column = api::ColInt;
+  using ArrayColumn = api::ArrArrInt;
+};
+
+template <> struct FacetOutputTypes<float> {
+  using Column = api::ColFloat;
+  using ArrayColumn = api::ArrArrFloat;
+};
+
+template <> struct FacetOutputTypes<double> {
+  using Column = api::ColDouble;
+  using ArrayColumn = api::ArrArrDouble;
+};
+
+template <> struct FacetOutputTypes<bool> {
+  using Column = api::ColVal;
+  using ArrayColumn = api::ColVal;
+};
+
+template <> struct FacetOutputTypes<std::string_view> {
+  using Column = api::ColStr;
+  using ArrayColumn = api::ArrArrStr;
+};
+
 // Build bucket_ids (a Column) + counts (an int64 span) into the NON-OWNING
 // FacetResult.  The bucket count is known up front (buckets.size()), so each
 // span is allocArray'd once into the response arena `mr` and index-filled.
-template <typename Output = NativeDateOutput>
+template <typename Output = NativeValueOutput>
 inline void emitBuckets(luxir::api::FacetResult& facetResultProto,
                         const std::vector<std::pair<int64_t, int64_t>>& buckets,
                         std::pmr::memory_resource& mr, Output output = {}) {
-  using Column = std::conditional_t<std::is_same_v<decltype(output(int64_t{})), std::string_view>,
-                                    luxir::api::ColStr, luxir::api::ColInt>;
+  using Column = typename FacetOutputTypes<decltype(output(int64_t{}))>::Column;
   auto& bucketIds = facetResultProto.bucket_ids.emplace().kind.emplace<Column>();
   size_t n = buckets.size();
   auto* ids = build::allocArray(bucketIds.v, n, mr);
   int64_t* counts = build::allocArray(facetResultProto.counts, n, mr);
   for (size_t i = 0; i < n; i++) {
-    ids[i] = output(buckets[i].first);
+    if constexpr (std::is_same_v<Column, api::ColVal>) ids[i].kind = output(buckets[i].first);
+    else ids[i] = output(buckets[i].first);
     counts[i] = buckets[i].second;
   }
 }
 
+template <typename Output = NativeValueOutput>
 inline void emitBuckets(luxir::api::FacetResult& facetResultProto,
                         const std::vector<std::pair<std::string, int64_t>>& buckets,
-                        std::pmr::memory_resource& mr) {
+                        std::pmr::memory_resource& mr, Output output = {}) {
   auto& bucketIds = facetResultProto.bucket_ids.emplace().kind.emplace<luxir::api::ColStr>();
   size_t n = buckets.size();
   std::string_view* ids = build::allocArray(bucketIds.v, n, mr);
   int64_t* counts = build::allocArray(facetResultProto.counts, n, mr);
   for (size_t i = 0; i < n; i++) {
     // bucket strings live in the transient countVec; copy into the arena.
-    ids[i] = build::arenaStr(mr, buckets[i].first);
+    ids[i] = outputTerm(buckets[i].first, mr, output);
     counts[i] = buckets[i].second;
   }
 }

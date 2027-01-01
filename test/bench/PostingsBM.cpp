@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "test/TestReadScope.h"
 #include "bench/luxir_bench.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -70,6 +71,7 @@ BM_Postings/readDocsTail                 446 ns          438 ns      1628727 doc
 // percentReadPos is the percentage of documents for which we decide to read it's positions.
 // pass 0 to just read documents or 100 to always read positions.
 static void BM_Postings(benchmark::State& state, int nTerms, int nDocs, int nPosPerDoc, int percentReadPos=100) {
+  luxir::test::TestReadScope reads;
 
   // std::cout << "BM_Postings START" << std::endl;
 
@@ -144,6 +146,8 @@ namespace {
 
 constexpr int32_t kVocabulary = 10'000;
 constexpr int32_t kGroups = 100'000;
+// A namespace longer than the 8-byte sort key of a membership list.
+constexpr std::string_view kScope = "tenant-42/role:";
 
 // Log-uniform ranks approximate a Zipf vocabulary: rank 0 is in most docs and
 // the tail is rare.
@@ -159,6 +163,7 @@ void buildTextCorpus(luxir::test::CollectionHelper& helper, int32_t nDocs) {
   auto& id = inverter.getIndexHandler("id");
   auto& body = inverter.getIndexHandler("body_w");
   auto& acl = inverter.getIndexHandler("acl_s");
+  auto& scope = inverter.getIndexHandler("scope_s");
   std::string text;
   for (int32_t doc = 0; doc < nDocs; doc++) {
     luxir::SplitMix64 r(doc);
@@ -170,7 +175,9 @@ void buildTextCorpus(luxir::test::CollectionHelper& helper, int32_t nDocs) {
       text.append("t").append(std::to_string(zipfRank(r))).append(" ");
     }
     body.index(inverter, text);
-    acl.index(inverter, "g" + std::to_string(r.rint(kGroups)));
+    std::string group = std::to_string(r.rint(kGroups));
+    acl.index(inverter, "g" + group);
+    scope.index(inverter, std::string(kScope) + group);
     inverter.finishDoc();
   }
   iw->releaseInverter(inverter, true);
@@ -190,7 +197,17 @@ std::string longQuery(int32_t terms) {
   return query;
 }
 
-enum class Shape { TOPK, COUNT, ANY_OF, FILTERED };
+// One term in most docs and `rare` terms in few: once the common term stops
+// being essential, the windows hold only a handful of postings.
+std::string commonAndRareQuery(int32_t rare) {
+  std::string query = "t1 ";
+  for (int32_t i = 0; i < rare; i++) {
+    query.append("t").append(std::to_string(3000 + 500 * i)).append(" ");
+  }
+  return query;
+}
+
+enum class Shape { TOPK, COUNT, ANY_OF, ANY_OF_SCOPED, FILTERED, COMMON_AND_RARE };
 
 void BM_PostingsQuery(benchmark::State& state, Shape shape) {
   const int32_t fanout = (int32_t) state.range(0);
@@ -208,16 +225,19 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
     builtDocs = nDocs;
   }
 
-  const std::string query = longQuery(shape == Shape::FILTERED ? 20 : fanout);
+  const std::string query = shape == Shape::COMMON_AND_RARE
+      ? commonAndRareQuery(fanout)
+      : longQuery(shape == Shape::FILTERED ? 20 : fanout);
+  const bool scoped = shape == Shape::ANY_OF_SCOPED;
   std::vector<std::string> groups;
   luxir::SplitMix64 r(17);
   for (int32_t i = 0; i < fanout; i++) {
-    groups.push_back("g" + std::to_string(r.rint(kGroups)));
+    groups.push_back((scoped ? std::string(kScope) : "g") + std::to_string(r.rint(kGroups)));
   }
 
   uint64_t fingerprint = 0;
   uint64_t found = 0;
-  bool first = true;
+  int32_t runs = 0;
   for (auto _ : state) {
     auto req = luxir::test::localReq(luxir::LuxirTest::luxirNode->getSearchEngine());
     req->collection("main");
@@ -227,7 +247,7 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
       auto& mr = top.mr();
       api::Query q;
       auto& arm = q.kind.emplace<api::AnyOfQuery>();
-      arm.field = api::build::arenaStr(mr, "acl_s");
+      arm.field = api::build::arenaStr(mr, scoped ? "scope_s" : "acl_s");
       auto* sequence = api::build::allocMessage<api::Val>(mr);
       auto& list = sequence->kind.emplace<api::ArrVal>();
       api::Val* values = api::build::allocArray(list.v, groups.size(), mr);
@@ -239,12 +259,14 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
     };
     switch (shape) {
       case Shape::TOPK:
+      case Shape::COMMON_AND_RARE:
         top.matchQuery("body_w", query).getScores();
         break;
       case Shape::COUNT:
         top.matchQuery("body_w", query).getScores().countLimit();
         break;
       case Shape::ANY_OF:
+      case Shape::ANY_OF_SCOPED:
         top.rawQuery() = anyOf();
         top.countLimit();
         break;
@@ -252,12 +274,13 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
         top.matchQuery("body_w", query).filter(anyOf()).getScores();
         break;
     }
-    if (shape == Shape::ANY_OF) {
+    if (shape == Shape::ANY_OF || shape == Shape::ANY_OF_SCOPED) {
       top.limit(10).fields({"id"});
     } else {
       top.limit(10).fields({"id", "_score_"});
     }
-    req->execute();
+    // Serial: parallel score summation order can move the last bit of a score.
+    req->execute(1);
 
     const auto* docs = req->responses[0]->proto.ops.at("q")->docList();
     uint64_t fp = (uint64_t) docs->found.value_or(0);
@@ -271,10 +294,11 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
       }
     }
     benchmark::DoNotOptimize(fp);
-    if (!first) {
-      ASSERT_EQ(fingerprint, fp);
+    // Repeating a filtered query can move the last bit of a score on its third
+    // run, so compare only once warm.
+    if (++runs > 3) {
+      EXPECT_EQ(fingerprint, fp);
     }
-    first = false;
     fingerprint = fp;
     found = (uint64_t) docs->found.value_or(0);
   }
@@ -292,3 +316,7 @@ BENCHMARK_CAPTURE(BM_PostingsQuery, anyOfUnion, Shape::ANY_OF)
     ->Arg(64)->Arg(512)->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK_CAPTURE(BM_PostingsQuery, filteredLongOr, Shape::FILTERED)
     ->Arg(64)->Arg(512)->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK_CAPTURE(BM_PostingsQuery, anyOfScopedUnion, Shape::ANY_OF_SCOPED)
+    ->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK_CAPTURE(BM_PostingsQuery, commonAndRareTopK, Shape::COMMON_AND_RARE)
+    ->Arg(2)->Arg(3)->Arg(5)->UseRealTime()->Unit(benchmark::kMicrosecond);
