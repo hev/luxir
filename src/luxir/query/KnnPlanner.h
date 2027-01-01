@@ -50,8 +50,11 @@ struct KnnPlanner {
     // fold words and entry-none. PQ_LIST_SETUP counts precomputed L2 lists x subquantizers.
     // PQ_TABLE_DIM is seeded at EXACT_DIM cost, not fitted.
     // Open: IVF_REQUEST's shared 144 us remains unexplained by profiles.
-    // ONE_BIT_* and RABITQ_LIST_DIM price FAISS's distance computer, which
-    // extended codes keep. SCORER_* price RaBitQScorer on 1-bit codes. A scored
+    // ONE_BIT_* and RABITQ_LIST_DIM price FAISS's distance computer on the
+    // sign bits (query bits 0 or the forced fallback). SCORER_* price
+    // RaBitQScorer on the sign bits of every code width; EXTRA_BIT_* price
+    // FAISS's full score of an extended code. An extended list also builds
+    // FAISS's computer at its first gate survivor, which no unit prices. A scored
     // code costs a constant plus its dimensions: popcounts are cheap beside
     // reaching the code, so per-dimension units alone overprice wide vectors.
     // ENTRY_PQ and PQ's selectivity correction retain the coupled fit for
@@ -147,8 +150,9 @@ struct KnnPlanner {
     double exact = 0, a = 0, b = 0;
     double boundedDims = 0, intervalDims = 0, boundedDimLimit = 0;
     double boundedReads = 0, intervalReads = 0, boundedReadLimit = 0;
-    int64_t live = 0, eligibleVectors = 0, eligibleDocs = 0, exactDocs = 0;
+    int64_t eligibleVectors = 0, eligibleDocs = 0, exactDocs = 0;
     int64_t boundedDocs = 0, boundedLive = 0, ivf = 0, intervalVectors = 0;
+    double selectivity = 1; // Over every segment, whatever its mode.
   };
   struct Result {
     std::vector<char> ivf;
@@ -166,6 +170,14 @@ struct KnnPlanner {
     return domain && threshold >= 0 && (sparse || multi
         || (double)card / std::max((int64_t)1, docsWithField) <= threshold);
   }
+  // Eligible share of the live vectors of the whole field, segments without a
+  // match and exact slots included. referenceBreadth counts the same vectors,
+  // so effort depends on how many vectors pass the filter and not on which
+  // segments hold them: a filter that fills a few segments scans the fraction
+  // it would scan after a merge.
+  static double selectivity(int64_t eligibleVectors, int64_t liveVectors) {
+    return liveVectors > 0 ? std::min(1.0, (double)eligibleVectors / liveVectors) : 1;
+  }
   static double initialScanFraction(const Request& request, double selectivity) {
     // Effort is a scan fraction of a hypothetical single IVF index of
     // nlist = referenceBreadth = defaultIvfNList(all live vectors): nprobe
@@ -182,11 +194,11 @@ struct KnnPlanner {
     return std::clamp(std::max(fraction, request.minScanFraction), 0.0, 1.0);
   }
   static double arraySteps(int64_t card) { return (double)std::bit_width((uint64_t)std::max((int64_t)1, card)); }
-  static bool usesScorer(int32_t codeBits, int32_t queryBits, bool forceFaiss) {
-    return codeBits <= 1 && queryBits > 0 && !forceFaiss;
-  }
+  // Whether RaBitQScorer scores the sign bits of a list. Codes of any width
+  // start with them; extended codes then score gate survivors with FAISS.
+  static bool usesScorer(int32_t queryBits, bool forceFaiss) { return queryBits > 0 && !forceFaiss; }
   static bool usesScorer(const Segment& s) {
-    return s.codec == Codec::RABITQ && usesScorer(s.rabitqBits, s.rabitqQueryBits, s.forceFaissRaBitQ);
+    return s.codec == Codec::RABITQ && usesScorer(s.rabitqQueryBits, s.forceFaissRaBitQ);
   }
   static bool usesBlocks(const Segment& s) {
     return usesScorer(s) && s.rabitqBlocks && RaBitQScorer::blockKernel(s.rabitqQueryBits);
@@ -325,7 +337,6 @@ struct KnnPlanner {
   }
   static void addIvf(Totals& t, const Segment& s, const Price& p, int sign) {
     t.exact -= sign * p.exactCost; t.a += sign * p.a; t.b += sign * p.b;
-    t.live += sign * s.liveVectors;
     t.eligibleVectors += sign * s.eligibleVectors;
     t.eligibleDocs += sign * s.selectedUnits();
     t.exactDocs -= sign * s.selectedUnits();
@@ -346,7 +357,7 @@ struct KnnPlanner {
   };
   static Effort effort(const Totals& t, const Request& request) {
     if (!t.ivf) return {};
-    double p0 = initialScanFraction(request, (double)t.eligibleVectors / std::max((int64_t)1, t.live));
+    double p0 = initialScanFraction(request, t.selectivity);
     double p = p0;
     if (request.nprobe == 0) {
       double fill = t.boundedDocs > 0
@@ -382,14 +393,16 @@ struct KnnPlanner {
                             const Request& request) {
     Totals t;
     double vectorDims = 0, vectors = 0;
-    int64_t docs = 0;
+    int64_t docs = 0, live = 0, eligible = 0;
     for (size_t i = 0; i < segments.size(); i++) {
       const auto& s = segments[i];
+      live += s.liveVectors; eligible += s.eligibleVectors;
       t.exact += prices[i].exactCost; t.exactDocs += s.selectedUnits();
       if (canIvf(s) && s.bounded) {
         vectorDims += (double)s.vectors * scoreDims(s); vectors += (double)s.vectors; docs += s.physicalUnits();
       }
     }
+    t.selectivity = selectivity(eligible, live);
     // One shared bounded pool. Freeze physical average reads/dimensions per
     // document before mode choice; do not multiply the pool by slot count.
     // Eligible counts cap the allowances when fewer vectors can be read.
@@ -398,9 +411,11 @@ struct KnnPlanner {
     t.boundedReadLimit = request.boundedTarget * vectors / std::max((int64_t)1, docs);
     return t;
   }
-  // Routing changes P0, hence which selectors fold in round one. A Fenwick
-  // tree keeps exact sums on each side of the crossover in O(log S) per
-  // substitution, without walking all selected segments for every trial.
+  // P0 decides which selectors fold in round one. It is the same for every
+  // nonempty IVF configuration; routing changes the selected segments and
+  // whether coverage exceeds P0. A Fenwick tree keeps exact sums on each side
+  // of the crossover in O(log S) per substitution, without walking all
+  // selected segments for every trial.
   class SelectorSums {
     struct Sum { double fold = 0, resolve = 0; };
     std::vector<double> thresholds;
@@ -423,7 +438,6 @@ struct KnnPlanner {
       for (size_t j = ranks[i]; j < tree.size(); j += j & -j) { tree[j].fold += f; tree[j].resolve += r; }
     }
     double cost(const Effort& e) const {
-      // Configurations can move coverage either way; this is not a forward cursor.
       size_t i = (size_t)(std::lower_bound(thresholds.begin(), thresholds.end(), e.initial) - thresholds.begin());
       Sum folded;
       for (; i; i -= i & -i) { folded.fold += tree[i].fold; folded.resolve += tree[i].resolve; }

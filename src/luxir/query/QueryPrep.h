@@ -16,6 +16,7 @@
 #include "DocSetBulkScorer.h"
 #include "WindowFillBulkScorer.h"
 #include "luxir/search/DocSet.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 namespace luxir::QueryPrep {
 
@@ -36,12 +37,40 @@ inline std::optional<int64_t> supplierCount(Query::ScorerSupplier* supplier) {
   return plan.hasConstantCount() ? std::optional<int64_t>(plan.constantCount) : std::nullopt;
 }
 
+// Lets countSegment split a count as countMatches does.
+struct CountSplit {
+  FanoutScope* tg;
+  Query::Weight& weight;  // the supplier's source
+  IndexReader::Segment& segment;
+};
 // Count one unscored segment under its effective domain without retaining matches.
 int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
-                     DocSet* domain, int32_t maxDoc);
+                     DocSet* domain, int32_t maxDoc, const CountSplit* split = nullptr);
 // The same with the supplier's plan for COUNT_WINDOWS already made.
 int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
-                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder = nullptr);
+                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder = nullptr,
+                     const CountSplit* split = nullptr);
+
+// Counts a segment's matches with a fresh COUNT_WINDOWS bulk scorer or a fresh
+// unscored pull scorer (exactly one is set).
+struct MatchCounter {
+  BulkScorer* bulk = nullptr;
+  Query::Scorer* scorer = nullptr;
+};
+
+// The document ranges countMatches splits a count into: 1, or at least 3.
+// `pull` counts with a pull scorer.
+int32_t countParts(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,
+                   bool pull, DocSet* filter);
+
+// Count a segment's matches that filter accepts, adding them to builder unless
+// it is null. A large count is split into document ranges that tg's threads may
+// take, if `weight`, the source of `own`, reopens cheaply. A null weight keeps
+// one pass. `cost` is its supplier's cost(). The count and the set do not
+// depend on the split.
+int64_t countMatches(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,
+                     MatchCounter own, DocSet* filter, DocSetBuilder* builder = nullptr,
+                     const Query::ScorerSupplier::BulkScorerContext& context = {});
 
 // A probe stops before a crossing-leaf walk. Execution may resolve that level
 // too, using the resolver's supplier rather than constructing a composite.
@@ -281,15 +310,10 @@ public:
     if (docs->type == DocSet::ARRAY) {
       const int32_t* base = arrDocs.data();
       const int32_t* end = base + arrDocs.size();
-      const int32_t* it = screaming::gallopLowerBound(
+      const int32_t* first = screaming::gallopLowerBound(
           base + windowArrIdx, end, windowStart);
-      while (it != end && *it < windowEnd) {
-        int32_t relative = *it - windowStart;
-        windowBits[(size_t) (relative >> 6)]
-            |= 1ULL << (relative & 63);
-        ++it;
-      }
-      windowArrIdx = (int32_t) (it - base);
+      const int32_t* last = orArrayWindow(windowBits, windowStart, windowEnd, first, end);
+      windowArrIdx = (int32_t) (last - base);
       return;
     }
 
@@ -591,8 +615,10 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
   DocSetBuilder builder(segment.maxDoc());
   auto drain = [&](BulkScorer& bulk) {
     int64_t count = 0;
+    ReadRequestPoll poll;
     for (int32_t cursor = 0;
          cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
+      poll();
       int32_t next = bulk.countNextWindow(
           count, &builder, domain, cursor, segment.maxDoc());
       if (next == PostingsReader::END) break;
@@ -603,7 +629,9 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
     return builder.build();
   };
   if (supplier != nullptr) {
-    if (materializeMode == MaterializeMode::ORDINARY) {
+    bool domainLeads = materializeMode == MaterializeMode::DOMAIN_DRIVEN
+        && domain != nullptr && domain->card() < supplier->cost();
+    if (!domainLeads) {
       Query::ScorerSupplier::BulkScorerContext bulkContext;
       auto plan = supplier->planBulk(
           Query::ScorerSupplier::BulkUse::COUNT_WINDOWS, bulkContext);
@@ -626,10 +654,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
     }
 
     Query::Demand demand = Query::Demand::fromLeadCost(
-        materializeMode == MaterializeMode::DOMAIN_DRIVEN
-                && domain != nullptr
-            ? domain->card()
-            : std::numeric_limits<int64_t>::max());
+        domainLeads ? domain->card() : std::numeric_limits<int64_t>::max());
     Query::ScorerPlan* scorerPlan = supplier->resolve(
         scratch, supplier->makePlanContext(demand));
     auto* scorer = scorerPlan->build(scratch);
@@ -637,7 +662,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
       return builder.build();
     }
     // Without a bulk plan, such as a range that all values are in.
-    if (materializeMode == MaterializeMode::ORDINARY && scorerPlan->shape().windowFillClause == Query::ClauseShape::DIRECT
+    if (!domainLeads && scorerPlan->shape().windowFillClause == Query::ClauseShape::DIRECT
         && (domain == nullptr || domain->type == DocSet::Type::BITSET)) {
       return drain(*scratch.make<WindowFillBulkScorer>(scratch, scorer, segment.maxDoc(), 0.0f));
     }
@@ -647,8 +672,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
         if (doc == PostingsReader::END) break;
         builder.add(doc);
       }
-    } else if (domain->type == DocSet::Type::BITSET
-               && materializeMode == MaterializeMode::ORDINARY) {
+    } else if (!domainLeads && domain->type == DocSet::Type::BITSET) {
       const FixedBitSet& bits = ((BitDocSet*) domain)->bits();
       for (;;) {
         auto doc = scorer->next();
@@ -661,7 +685,9 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
       // Domain-driven materialization makes the selective eligibility set the
       // lead for either representation. The ordinary ARRAY path is already
       // filter-driven and shares this implementation.
+      ReadRequestPoll poll;
       auto consume = [&](int32_t target) {
+        poll();
         if (scorer->docId() < target && scorer->advance(target) == PostingsReader::END) {
           return false;
         }
@@ -1126,7 +1152,7 @@ public:
       IndexReader& reader, IndexReader::Segment& segment,
       DocSet* incomingDomain, Query::Weight::PreparedWeight* prepared,
       SupplierFor&& supplierFor, int32_t localDensityInverse = 0,
-      int32_t localMaxCandidatesPerMatch = 0) const {
+      int32_t localMaxCandidatesPerMatch = 0, FanoutScope* tg = nullptr) const {
     if (source == Source::EMPTY) return {};
     if (source == Source::ACCEPTED_EXISTING) {
       if (auto count = cacheUse->acceptedCardinality((size_t)segment.ord)) {
@@ -1234,7 +1260,8 @@ public:
       auto guard = MemPool::threadLocalPoolGuard();
       auto* supplier = supplierFor(*weight);
       DocSet* domain = incomingDomain ? incomingDomain : segment.liveDocSet();
-      int64_t count = countSegment(guard.pool(), supplier, domain, segment.maxDoc());
+      CountSplit split{tg, *weight, segment};
+      int64_t count = countSegment(guard.pool(), supplier, domain, segment.maxDoc(), &split);
       skipCount(SkipStats::wholeTopKCountLocalCounts);
       if (learn) recordCount(segment, count);
       return {true, {}, count};
@@ -1585,6 +1612,13 @@ inline DomainHandle materializeEffectiveFilter(
   auto& weight = *source.weight;
   auto* prepared = source.prepared.get();
   auto* use = source.cacheUse;
+  // The live documents as they are, instead of a copy.
+  if (weight.matchesAllDocs() && !prepared && executionMode == Query::SupplierExecutionMode::ORDINARY) {
+    if (domain == nullptr) return DomainHandle().scoped(segment);
+    if (auto live = segment.liveDocsShared(); live && domain == &live->docset()) {
+      return DomainHandle::pinned(domain, live).scoped(segment);
+    }
+  }
   if (auto docs = borrowedReaderStableMembership(source, segment, executionMode); docs.get()) {
     assert(domain == nullptr || domain == segment.liveDocSet());
     return docs;

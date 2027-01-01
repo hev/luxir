@@ -71,6 +71,16 @@ class FanoutScope {
       : arena(arena), policy(policy), isolatedContext(isolatedContext),
         grain(grain == 0 && policy == FanoutPolicy::ADAPTIVE ? FANOUT_GRAIN_NEVER : grain) {}
 
+  oneapi::tbb::task_group_status drain() {
+    auto status = oneapi::tbb::complete;
+    enter([&] {
+      // TBB drains and resets its context even when wait rethrows a task error.
+      auto finish = scope_guard([&] { joined.store(true, std::memory_order_relaxed); });
+      status = group->wait();
+    });
+    return status;
+  }
+
 public:
   FanoutScope(oneapi::tbb::task_arena* arena, FanoutPolicy policy, bool isolatedContext = false)
       : FanoutScope(arena, policy, isolatedContext, fanoutGrainNs.load(std::memory_order_relaxed)) {}
@@ -133,19 +143,19 @@ public:
     });
   }
 
+  // Throws if the group was cancelled: a task that had not started never runs, so
+  // what the fan-out produced can be incomplete.
   void join() {
-    if (!group) return;
-    enter([&] {
-      // TBB drains and resets its context even when wait rethrows a task error.
-      auto finish = scope_guard([&] { joined.store(true, std::memory_order_relaxed); });
-      group->wait();
-    });
+    if (!group || drain() != oneapi::tbb::canceled) return;
+    if (auto* caller = currentReadFrame.caller) caller->taskCancelled();
+    throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);
   }
 
   ~FanoutScope() {
     if (!group || joined.load(std::memory_order_relaxed)) return;
     cancel();
-    try { join(); } catch (...) {}
+    // Not join(): this can unwind an error the request has not recorded yet.
+    try { drain(); } catch (...) {}
   }
 };
 
@@ -202,7 +212,9 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       task();
     });
   };
-  if (begin + 1 == end) {
+  if constexpr (requires { makeTask.share(begin, end); }) {
+    publish(withReadFrame(frame, [&] { return makeTask.share(begin, end); }));
+  } else if (begin + 1 == end) {
     publish(makeFanoutTask(frame, makeTask, begin));
   } else {
     std::vector<Task> tasks;
@@ -256,7 +268,10 @@ inline bool fanoutFindsFreeCore(const FanoutScope* tg) {
 /// Children are listed so the LAST is what the caller should run first.
 /// sizeOf(i) supplies relative work and extra steal cost in site-local units,
 /// only after credit is earned. makeTask runs on the caller, may read borrowed
-/// state, and returns a callable that owns its captures. Returns shares published.
+/// state, and returns a callable that owns its captures. A makeTask with
+/// share(begin, end) builds each published share whole instead, so that its
+/// children can share state: the callable runs children end - 1 down to begin
+/// and checks for cancellation between them. Returns shares published.
 template <typename SizeOf, typename MakeTask>
 size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
                          SizeOf&& sizeOf, MakeTask&& makeTask) try {

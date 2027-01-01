@@ -277,15 +277,19 @@ and result handler. PQ retains FAISS's optimized code kernel; RaBitQ evaluates
 its 1-bit estimate and gates extra-bit work in Luxir. Exact column scans and
 terminal rescoring retain the canonical query.
 
-Codes with one bit per dimension and a quantized query use `RaBitQScorer`.
-It owns its arithmetic: residuals are quantized by rounding half up and
+With a quantized query, `RaBitQScorer` computes the 1-bit estimate of every
+RaBitQ code: the whole score of a 1-bit code, and the gate of an extended one.
+An extended row starts with the same sign bits and factors as a 1-bit row, so
+the scorer reads it in place at the row's stride. It owns its arithmetic: residuals are quantized by rounding half up and
 clamping, and estimates agree with FAISS within query-quantization error;
 last-bit float differences across builds and architectures are accepted.
 Tests check exact quantized values, bit planes and integer counts against a
 scalar reference, and factors and estimates against FAISS within a derived
 one-step tolerance. The scorer removes per-list allocation and bit-at-a-time
-packing, and the per-code virtual call. FAISS's computer remains for extended
-codes and query bits 0.
+packing, and the per-code virtual call. FAISS's computer remains for the full
+score of an extended code that passes the gate, and for query bits 0. An
+extended list builds it at its first gate survivor, so a list where every row
+is rejected pays only the scorer's setup.
 
 GCC x86-64 builds select a RaBitQ kernel once per process. The baseline uses
 64-bit popcount words, and the AVX2 + POPCNT level uses 32-byte chunks and
@@ -734,8 +738,8 @@ walk.
 slots pay per scored dimension, per visited domain doc and per rank mapping.
 IVF slots pay per examined entry. The RaBitQ distance-computer path also
 prices selector branches using `p(1-p)` for selector pass rate `p`. This term
-is zero on the branch-free `usesScorer` path (1-bit codes, positive query
-bits, FAISS fallback disabled).
+is zero on the branch-free `usesScorer` path (positive query bits, FAISS
+fallback disabled).
 
 For PQ, the same term is a legacy selectivity correction from the coupled
 fit with `ENTRY_PQ`. The block scan selects without per-code branches.
@@ -750,8 +754,10 @@ subcodes and RaBitQ one-bit and extra-bit scores, each RaBitQ score costing a
 constant plus a term per dimension. Other costs cover list setup, coarse
 centroid dimensions, slot-rounds, terminal reads and terminal dimensions.
 RaBitQ re-quantizes the query residual for every list, so its list setup
-scales with dimensions; 1-bit and extended codes have separate unit costs
-for scoring and list setup, since only the former can use `RaBitQScorer`.
+scales with dimensions; the scorer and FAISS's computer have separate unit
+costs for the 1-bit estimate and list setup, and an extended code's full score
+has its own. The computer an extended list builds for its survivors is not
+priced.
 On block
 lists, the block kernel is priced per row of each block it scores, selected or
 not, plus a term per dimension; the expected split between blocks and the row
@@ -836,13 +842,15 @@ the next round's entries. When scanning has finished, the same check runs on
 the terminal cost alone: a slot whose survivors would cost more to read than
 an exact scan of it (about 27% of its vectors at 1024 dimensions) completes
 instead. This is a cost rule, not a regret bound. Explicit probe pins disable completion, and idle
-slots never trigger it. Completion removes the slot from allocation,
-recomputes effort over the active IVF slots, and runs one exact top-k pass over
+slots never trigger it. Completion removes the slot from allocation, keeps the
+initial scan fraction, recomputes coverage and the examined and bounded targets
+over the remaining IVF slots, and runs one exact top-k pass over
 the slot's full domain without pooled exclusions. The slot's interval records
 are dropped, since the exact pass supersedes them, and their lower-bound
 witnesses stay valid. In document mode only the completed slot's
 approximate candidates are retracted: nominees never evict across slots, so the
-active pool continues and deepens only if it falls short. Group admission can
+active pool continues and deepens only if it falls short. The remaining slots
+may still owe another breadth round to reach the scan fraction. Group admission can
 evict another slot's members, so in group mode the active bounded pool starts
 a fresh epoch with covered lists rescanned and exclusions reopened. Profiles
 add the completion round, reason and costs; work counters include the
@@ -869,11 +877,17 @@ the live count is exact: it rides along with the segment's cached
 rank-liveness bitmap, which is rebuilt per delete generation in time
 proportional to the deleted docs (for a dense single-valued field the bitmap
 simply borrows the liveDocs bits). Filtered flat-scanned segments with deletions use a
-cheap upper bound for their live count instead. It contributes only to the whole-index reference breadth; the IVF
+cheap upper bound for their live count instead. It contributes only to the
+whole-index reference breadth and to the filter's selectivity; the IVF
 allocation denominator uses exact live counts.
 
 With default probes, the initial fraction expands by `s^(-1/4)`, where
-`s` is the eligible-vector fraction over the searched IVF slots. Default effort
+`s` is the eligible share of the field's live vectors over all segments,
+including segments without a match and exact slots. `N` below counts the same
+vectors, so effort does not depend on where the eligible vectors are stored: a
+filter whose matches fill a few segments scans the fraction it would scan after
+a merge. For the same reason, matches held mostly by exact slots lower the
+expansion of the IVF slots. Default effort
 scans about `N^(-1/4)` of an index (`sqrt(N)` lists, `sqrt` of them probed), and
 the same rule applied to the `sN` eligible vectors gives the exponent. On SIFT
 1M and miracl 1M it keeps independent-filter recall at or above unfiltered
@@ -1040,9 +1054,10 @@ All IVF chunks and segments share a bounded cut per fresh epoch and persistent
 interval witness state for the query. Task-local handlers batch admissions and
 canonical keys; group bounded handlers keep their local capped admission.
 Serialized updates publish monotone scalar floors. PQ uses its optimized
-kernel with floor refreshes between 256-code blocks. 1-bit RaBitQ scores a block
-(eight 32-row blocks on block lists) and then admits its rows in order; extended RaBitQ uses its distance computer per
-code in the common traversal. Peak and terminal retained counts, seed and
+kernel with floor refreshes between 256-code blocks. RaBitQ scores the 1-bit
+estimates of a block (eight 32-row blocks on block lists) and then takes its
+rows in order: a 1-bit row is admitted, an extended row is gated and, if it
+passes, scored in full by FAISS's distance computer and admitted. Peak and terminal retained counts, seed and
 remaining reads, gate rejections and extra-bit evaluations accompany the
 selector-passing scan count in the benchmark stats seam.
 

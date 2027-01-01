@@ -24,6 +24,8 @@
 
 namespace luxir {
 
+class SynonymSet;
+
 class MergePolicySpec;
 class SegmentOverlaySpec;
 
@@ -133,6 +135,7 @@ public:
   // SchemaDef.segment_overlays whose kind is registered, by name. Merges build
   // them for their outputs.
   std::vector<std::shared_ptr<const SegmentOverlaySpec>> segmentOverlays;
+  std::map<std::string, std::shared_ptr<const SynonymSet>, std::less<>> synonymSets;
   // Manifest names ("<kind>.<name>") of stored overlays whose kind is not
   // registered: nothing builds them, and commits keep the ones already built.
   std::vector<std::string> unavailableOverlays;
@@ -251,6 +254,7 @@ public:
   static bool validFieldName(std::string_view name);
   static bool validTemplateName(std::string_view name);
   static bool validVariantLabel(std::string_view label);
+  static bool validDeclaredVariantLabel(std::string_view label);
 
   // Create the default schema with built-in fields.
   static std::shared_ptr<Schema> createDefaultSchema(bool newCollection = false);

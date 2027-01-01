@@ -14,12 +14,42 @@
 #include <vector>
 
 #include "Query.h"
+#include "luxir/query/PhraseRow.h"
 
 namespace luxir {
 
 struct SpellingChoice;
 class MultiTermQuery;
+class PhraseQuery;
 struct CountedSplit;
+
+struct TypedSynonym {
+  int32_t group;
+  int32_t first;
+  int32_t end;
+  std::span<const std::string_view> source;
+  std::span<const std::string_view> target;
+  std::span<const int32_t> positions;
+  double weight;
+  std::string_view entryLabel = {};  // resolved explain only
+
+  bool operator==(const TypedSynonym& other) const {
+    return group == other.group && first == other.first && end == other.end && weight == other.weight
+        && std::ranges::equal(source, other.source) && std::ranges::equal(target, other.target)
+        && std::ranges::equal(positions, other.positions);
+  }
+};
+
+struct TypedSynonyms {
+  uint64_t identity;
+  std::span<const bool> enabled;  // by field
+  std::span<const TypedSynonym> targets;
+
+  bool operator==(const TypedSynonyms& other) const {
+    return identity == other.identity && std::ranges::equal(enabled, other.enabled)
+        && std::ranges::equal(targets, other.targets);
+  }
+};
 
 // How freely a document's words are read, and what that costs its score. A
 // document takes the reading that gives it the best score.
@@ -107,7 +137,7 @@ struct TypedWords {
     bool off = false;
     bool spacingOff = false;
 
-    bool operator==(const Corrections&) const = default;
+    auto operator<=>(const Corrections&) const = default;
   };
 
   struct Factors {
@@ -122,6 +152,7 @@ struct TypedWords {
     std::array<float, std::size(READINGS)> readings{1.0f, (float)DEFAULT_SPACING, (float)DEFAULT_TYPOS};
     std::array<float, 3> omissions{1.0f, (float)DEFAULT_MISSING, (float)(DEFAULT_MISSING * DEFAULT_MISSING)};
     float wholeWord = DEFAULT_WHOLE_WORD;
+    float synonyms = 1.0f;
 
     bool operator==(const Factors&) const = default;
   };
@@ -133,10 +164,13 @@ struct TypedWords {
     // not split: that costs most, and changes nothing.
     int64_t splitCount = 1000;
     int64_t splitShare = 800;
-    // Two very common halves can bury a rare typed word. Above max(splitCount,
-    // live documents / commonSplitShare), require this many times the word's live frequency.
+    // Two very common halves can bury a rare typed word. A field that has both in more than
+    // max(splitCount, live documents / commonSplitShare) gets the split only if some field has
+    // the pair in commonSplitRatio times the word's live frequency. No other field gets it either
+    // if both have fewer than commonSplitLetters letters: "isa" is not every title with "is a".
     int64_t commonSplitShare = 20;
     int64_t commonSplitRatio = 1000;
+    int64_t commonSplitLetters = 3;
     // The same for the first word and the beginning of the second. There all documents count
     // that have a word beginning with what was typed.
     int64_t begunSplitCount = 10;
@@ -180,6 +214,7 @@ struct TypedWords {
   Rules rules = {};
   // Indexed by analysis group when the fields override the query's rules.
   std::span<const Corrections> groupCorrections = {};
+  const TypedSynonyms* synonyms = nullptr;
 
   const Corrections& corrections(size_t group) const {
     return groupCorrections.empty() ? rules.corrections : groupCorrections[group];
@@ -188,7 +223,11 @@ struct TypedWords {
   bool operator==(const TypedWords& other) const {
     return std::ranges::equal(places, other.places) && std::ranges::equal(fields, other.fields)
         && std::ranges::equal(words, other.words) && rules == other.rules
-        && std::ranges::equal(groupCorrections, other.groupCorrections);
+        && std::ranges::equal(groupCorrections, other.groupCorrections) && sameSynonyms(other);
+  }
+
+  bool sameSynonyms(const TypedWords& other) const {
+    return synonyms == other.synonyms || (synonyms && other.synonyms && *synonyms == *other.synonyms);
   }
 };
 
@@ -202,6 +241,7 @@ struct Spelling {
     CORRECTION,  // with other letters
     COMPLETION,  // every term starting with the written form
     NEIGHBORS,   // nothing, where the word before stands directly in front of the one behind
+    SYNONYM,
   };
 
   // What is known of the documents of a field.
@@ -224,7 +264,8 @@ struct Spelling {
 
   std::string_view term;         // begun NEIGHBORS: the word before
   std::string_view second = {};  // SPLIT: the other half, begun NEIGHBORS: how the word behind begins
-  std::string_view middle = {};  // SPLIT: between the halves, in a row of three letters
+  std::span<const std::string_view> inner = {};
+  std::span<const int32_t> positions = {};  // relative to the first term, empty when consecutive
   // SPLIT: found only where it touches them, if there are any. NEIGHBORS: that touch each other.
   Neighbors beside = {};
   int32_t group = 0;
@@ -249,6 +290,7 @@ struct Spelling {
   bool begun = false;  // SPLIT, NEIGHBORS: the second word is unfinished
   // SPLIT, begun NEIGHBORS: what was found, by field, for a row only beside its neighbor.
   std::span<const CountedSplit> counted = {};
+  std::span<const std::string_view> synonymSource = {};
 
   Presence in(size_t field) const {
     return !unseen.empty() && unseen[field] ? Presence::UNSEEN
@@ -256,31 +298,17 @@ struct Spelling {
   }
   bool allowedIn(Reading reading) const { return from <= reading; }
 
-  // SPLIT: what stands in a row, without a neighbor. Otherwise empty.
-  struct Row {
-    static constexpr size_t MAX = 3;
-    std::array<std::string_view, MAX> words = {};
-    size_t count = 0;
-
-    std::span<const std::string_view> all() const { return std::span(words).first(count); }
-  };
-  Row row() const {
-    if (kind != Kind::SPLIT) return {};
-    return middle.empty() ? Row{{term, second}, 2} : Row{{term, middle, second}, 3};
-  }
+  // The phrase itself, without its optional neighbors.
+  PhraseRow row() const { return {term, second, inner, positions}; }
+  bool phraseTerms() const { return kind == Kind::SPLIT || (kind == Kind::SYNONYM && !second.empty()); }
   // SPLIT, NEIGHBORS: what may stand at each position of the text, with the neighbors.
   struct Slots {
-    static constexpr int32_t POSITIONS[] = {0, 1, 2, 3};
-    std::array<std::span<const std::string_view>, std::size(POSITIONS)> words = {};
-    size_t count = 0;
-
-    std::span<std::span<const std::string_view>> all() { return std::span(words).first(count); }
+    std::span<const std::span<const std::string_view>> words;
+    std::span<const int32_t> positions;
   };
   Slots slots(MemPool& pool) const;
-  // SPLIT, NEIGHBORS: finds the documents, if it is not begun. The scorers of its weight are of
-  // the class PhraseQuery::AnyScorer.
-  Query& query(Query::Context& context, std::string_view field) const;
-  Query::Weight& phrase(Query::Context& context, std::string_view field) const;
+  // SPLIT, NEIGHBORS: finds the documents, if it is not begun.
+  PhraseQuery& query(Query::Context& context, std::string_view field) const;
 };
 
 // The spellings of typed words, chosen once for a whole reader: every segment,
@@ -327,10 +355,16 @@ struct Spelling {
 // "the" ten times chance is every second document. Alone its frequency says less: many right words
 // are ten times as rare as one that is a letter away.
 //
-// A finished split of a word that is somewhere needs commonSplitRatio times as many live
-// documents as the word if both halves clear the commonSplitShare threshold in the same field.
-// Not so while it is typed: "thema" is more often the beginning of "the matrix" than a word.
-// The first sample can rule that out above the sample limit, as for likely corrections.
+// A finished split of a word that is somewhere is not searched in the fields in which both halves
+// clear the commonSplitShare threshold: "asan" is not every text with "as an". The others keep it:
+// "oldman" finds a title with "old man", however common the two are in descriptions. Not if both
+// halves have fewer than commonSplitLetters letters: a short field seldom has "is" and "a" in so
+// many documents, yet the pair says as little there. Whether a space is missing, and where, is
+// about the word: there all fields count. All fields keep the split if one of them has the pair in
+// commonSplitRatio times as many live documents as the word.
+// None of this holds while the word is typed: "thema" is more often the beginning of "the matrix"
+// than a word. Above the sample limit the first sample can rule out that the ratio is reached, as
+// for likely corrections. The common fields then count by that sample.
 // Where all documents fit, only exact counts or bounds decide. Larger pairs use estimates,
 // which can change with the layout of the segments. A refused winner has no runner-up.
 //
@@ -444,6 +478,13 @@ struct Spellings {
   // The second reading spans points and keeps its own presence.
   std::span<std::array<Presence, 2>> present = {};
   bool completionLimited = false;
+
+  struct SynonymOffer {
+    int32_t first;
+    int32_t end;
+    Spelling spelling;
+  };
+  std::span<const SynonymOffer> synonyms = {};
 
   // Uses the request's allowance for examined dictionary terms. A word whose
   // search it ends has no corrections, rather than some that depend on the

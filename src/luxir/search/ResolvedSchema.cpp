@@ -3,6 +3,7 @@
 
 #include "luxir/search/ReaderManager.h"
 #include "luxir/reader/DocsReader.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include <glaze/glaze.hpp>
@@ -73,6 +74,19 @@ std::string ReaderManager::resolvedSchema() {
   auto fields = schema->signatures();
   Json result;
   result["generation"] = schema->gen_;
+  if (!schema->synonymSets.empty()) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef authored;
+    schema->toProto(&authored, arena);
+    api::SchemaDef view;
+    view.synonyms = authored.synonyms;
+    std::string json;
+    Json sets;
+    if (!api::write_json(view, json) || glz::read_json(sets, json)) {
+      throw std::runtime_error("Cannot render synonym sets");
+    }
+    result["synonyms"] = std::move(sets["synonyms"]);
+  }
   result["fields"] = Json::object_t{};
   for (const auto& [name, signature] : fields) {
     auto& logical = result["fields"][signature.logicalName];
@@ -136,7 +150,8 @@ std::string ReaderManager::resolvedSchema() {
     // additionally reports the name it came from.
     if (auto* text = dynamic_cast<const TextFieldType*>(type)) {
       if (!text->analyzer_->presetName.empty()) rep["analyzer_preset"] = text->analyzer_->presetName;
-      if (text->indexed()) {
+      // The words of a generated field come from its parent, which reports their analysis.
+      if (text->indexed() && !isGeneratedLabel(signature.label)) {
         auto path = spaceParentPath(name);
         rep["analysis_coverage"] = analysisCoverage(*(path.empty() ? reader : reader->view(path)), name, *text);
       }

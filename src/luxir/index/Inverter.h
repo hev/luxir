@@ -74,6 +74,8 @@ public:
   using StoredDictionaryProvider = std::function<std::shared_ptr<const StoredCompressionDictionary>(
       std::string_view, const StoredChunkFormat&)>;
   StoredDictionaryProvider storedDictionaryProvider;
+  // The numbering that the segments of the collection share, by space path and resource.
+  std::function<std::shared_ptr<StoredFieldIds>(std::string_view, std::string_view)> storedFieldIds;
 
   // Fixed by ProtoUpdateMessage for the duration of one update so every NOW
   // in every document/value resolves identically. Direct test indexing leaves
@@ -144,6 +146,10 @@ public:
   ~Inverter();
 
   PostingsWriter& getPostingsWriter() { return postingsWriter; }
+
+  std::optional<IndexRamBudget::Guard> tryReserveFlushWorkspace(int64_t bytes) const {
+    return ramGuard.tryAcquireAdditional(bytes);
+  }
 
   // Charges transient flush memory a handler holds at once (sort scratch,
   // uninverted ords, point buffers) to the draining reservation. Handlers
@@ -545,7 +551,8 @@ public:
         + (int64_t)8 * format.chunkTarget + (int64_t)2 * format.maxDocsPerChunk * sizeof(int32_t)
         + StoredChunkCompressor::contextBytes(format, format.chunkTarget);
     auto dictionary = storedDictionaryProvider ? storedDictionaryProvider(resourceName, format) : nullptr;
-    auto writer = std::make_unique<StoredFieldsWriter>(postingsWriter, format, std::move(dictionary));
+    auto fieldIds = storedFieldIds ? storedFieldIds(postingsWriter.spacePath(space), resourceName) : nullptr;
+    auto writer = std::make_unique<StoredFieldsWriter>(postingsWriter, format, std::move(dictionary), std::move(fieldIds));
     auto [newIt, _] = storedFields_.emplace(StoredResourceKey{space, std::string(resourceName)}, std::move(writer));
     if (bytes) addExtraRam(bytes);
     return *newIt->second;

@@ -938,9 +938,18 @@ TEST_F(HttpApiTest, statsColumnZones) {
 }
 
 TEST_F(HttpApiTest, statsFieldBytes) {
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  auto old = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"fb-2","title_w":"beta"}],"commit":{}})");
+  ASSERT_EQ(200, old.result_int()) << old.body();
+  SchemaBuilder schema;
+  auto& field = schema.field("title_w");
+  field.parent = "_w";
+  field.common_grams = 1500;
+  schema.set(helper.collection());
   auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
       R"({"docs":[{"id":"fb-1","title_w":"alpha beta gamma","year_i":2001},)"
-      R"({"id":"fb-2","title_w":"beta"},{"id":"fb-3","title_w":"gamma delta","year_i":2003}],"commit":{}})");
+      R"({"id":"fb-3","title_w":"gamma delta"},{"id":"fb-4","year_i":2003}],"commit":{}})");
   ASSERT_EQ(200, update.result_int()) << update.body();
 
   auto indexOf = [](glz::generic_i64& root) -> glz::generic_i64* {
@@ -967,23 +976,38 @@ TEST_F(HttpApiTest, statsFieldBytes) {
   ASSERT_NE(nullptr, fields) << response.body();
   int64_t attributed = 0;
   glz::generic_i64* title = nullptr;
+  glz::generic_i64* pairs = nullptr;
   glz::generic_i64* year = nullptr;
   for (auto& field : *fields) {
     attributed += num(field, "bytes");
     auto* name = field["field"].get_if<std::string>();
     auto* type = field["type"].get_if<std::string>();
     ASSERT_TRUE(name != nullptr && type != nullptr) << response.body();
-    if (title == nullptr && name->starts_with("title_w") && *type == "text") title = &field;
+    if (*name == "title_w" && *type == "text") title = &field;
+    if (*name == "title_w__cgram_") pairs = &field;
     if (year == nullptr && name->starts_with("year_i") && num(field, "column_bytes") > 0) year = &field;
   }
   ASSERT_NE(nullptr, title) << response.body();
+  ASSERT_NE(nullptr, pairs) << response.body();
   ASSERT_NE(nullptr, year) << response.body();
   EXPECT_EQ(3, num(*title, "docs"));
-  EXPECT_EQ(4, num(*title, "terms"));
+  EXPECT_EQ(5, num(*title, "terms"));
   EXPECT_EQ(6, num(*title, "positions"));
+  EXPECT_EQ(2, num(*title, "segments"));
+  EXPECT_EQ(1, num(*pairs, "common_gram_segments"));
+  EXPECT_EQ(3, num(*pairs, "common_gram_pairs"));
+  EXPECT_EQ(4, num(*pairs, "common_gram_words"));
   for (const char* kind : {"terms_bytes", "postings_bytes", "positions_bytes", "norms_bytes"}) {
     EXPECT_GT(num(*title, kind), 0) << kind;
   }
+  auto titleBytes = num(*title, "terms_bytes") + num(*title, "term_index_bytes") + num(*title, "postings_bytes")
+      + num(*title, "positions_bytes") + num(*title, "norms_bytes") + num(*title, "docs_with_field_bytes");
+  EXPECT_EQ(titleBytes, num(*title, "bytes"));
+  EXPECT_GT(num(*title, "docs_with_field_bytes"), 0);
+  EXPECT_EQ(0, num(*pairs, "docs_with_field_bytes"));
+  EXPECT_EQ(0, num(*pairs, "norms_bytes"));
+  EXPECT_EQ(num(*pairs, "bytes"), num(*pairs, "terms_bytes") + num(*pairs, "term_index_bytes")
+      + num(*pairs, "postings_bytes") + num(*pairs, "positions_bytes"));
   EXPECT_EQ(2, num(*year, "docs"));
   EXPECT_GT(num(*year, "docs_with_field_bytes"), 0);
 
@@ -2418,14 +2442,17 @@ TEST_F(HttpApiTest, expectContinueReleasesTheBody) {
   LuxirNode node(config);
   HttpServer localServer(node, 2, 0);
   localServer.start();
+  HttpServer searchServer(node, 1, 0);
+  searchServer.listen("127.0.0.1", ListenerRole::SEARCH);
+  searchServer.start();
 
   // The status of each response, sending the body only after a 100; 0 for a
   // response that does not arrive.
-  auto exchange = [&](const char* contentType, std::string body) {
+  auto exchange = [&](const char* contentType, std::string body, HttpServer& server) {
     net::io_context cioc;
     beast::tcp_stream stream(cioc);
     tcp::resolver resolver(cioc);
-    stream.connect(resolver.resolve("127.0.0.1", std::to_string(localServer.getPort())));
+    stream.connect(resolver.resolve("127.0.0.1", std::to_string(server.getPort())));
     http::request<http::string_body> request{http::verb::post, "/collections/expect/_update", 11};
     request.set(http::field::host, "127.0.0.1");
     request.set(http::field::content_type, contentType);
@@ -2454,11 +2481,12 @@ TEST_F(HttpApiTest, expectContinueReleasesTheBody) {
   };
 
   EXPECT_EQ(std::vector<unsigned>({100, 200}),
-            exchange("application/json", R"({"docs":[{"id":"e1","title_w":"expectcontinue"}],"commit":{}})"));
+            exchange("application/json", R"({"docs":[{"id":"e1","title_w":"expectcontinue"}],"commit":{}})", localServer));
   EXPECT_EQ(std::vector<unsigned>({100, 200}),
             exchange("application/x-ndjson", R"({"id":"e2","title_w":"expectcontinue"})" "\n"
-                                             R"({"_end_":{"commit":{}}})" "\n"));
-  EXPECT_EQ(std::vector<unsigned>({413}), exchange("application/json", std::string(8192, ' ')));
+                                             R"({"_end_":{"commit":{}}})" "\n", localServer));
+  EXPECT_EQ(std::vector<unsigned>({413}), exchange("application/json", std::string(8192, ' '), localServer));
+  EXPECT_EQ(std::vector<unsigned>({404}), exchange("application/x-ndjson", R"({"id":"e3"})" "\n", searchServer));
 
   HttpReq query(localServer.getPort());
   query.collection("expect").matchQuery("title_w", "expectcontinue").fields({"id"}).limit(10).withStats().execute();
@@ -3776,6 +3804,39 @@ TEST_F(HttpApiTest, schemaSetGetRoundTrip) {
   EXPECT_EQ(glz::write_json(written["schema"]).value(), glz::write_json(fetched).value());
 }
 
+TEST_F(HttpApiTest, schemaSynonymViewsAndExpectedGeneration) {
+  auto resolved = [&] {
+    return httpRequest(port(), http::verb::get, "/collections/main/_schema?view=resolved");
+  };
+  auto before = resolved();
+  ASSERT_EQ(200, before.result_int()) << before.body();
+  glz::generic_sorted_u64 view;
+  ASSERT_FALSE(glz::read_json(view, before.body()));
+  auto path = std::format("/collections/main/_schema?expected_generation={}", view["generation"].get<uint64_t>());
+  auto response = httpRequest(port(), http::verb::post, path,
+      R"({"synonyms":{"products":[["couch","sofa"],{"from":"hp","to":["hewlett packard"],"weight":0.5}],"empty":[]}})");
+  ASSERT_EQ(200, response.result_int()) << response.body();
+  auto stale = httpRequest(port(), http::verb::post, path, R"({"synonyms":{"products":[]}})");
+  EXPECT_EQ(409, stale.result_int()) << stale.body();
+  EXPECT_NE(std::string::npos, stale.body().find("schema_generation_conflict"));
+  auto malformed = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"synonyms":{"products":[["couch","sofa"],{"from":42,"to":"sofa"}]}})");
+  EXPECT_EQ(400, malformed.result_int()) << malformed.body();
+  auto get = httpRequest(port(), http::verb::get, "/collections/main/_schema");
+  ASSERT_EQ(200, get.result_int()) << get.body();
+  auto effective = resolved();
+  ASSERT_EQ(200, effective.result_int()) << effective.body();
+  glz::generic_sorted_u64 authored, written;
+  ASSERT_FALSE(glz::read_json(authored, get.body()));
+  ASSERT_FALSE(glz::read_json(written, response.body()));
+  ASSERT_FALSE(glz::read_json(view, effective.body()));
+  EXPECT_FALSE(authored.contains("generation"));
+  EXPECT_EQ(view["generation"].get<uint64_t>(), written["generation"].get<uint64_t>());
+  EXPECT_EQ(glz::write_json(authored["synonyms"]).value(), glz::write_json(view["synonyms"]).value());
+  EXPECT_EQ(2u, authored["synonyms"]["products"].get<glz::generic_sorted_u64::array_t>().size());
+  EXPECT_TRUE(authored["synonyms"]["empty"].get<glz::generic_sorted_u64::array_t>().empty());
+}
+
 TEST_F(HttpApiTest, schemaBodiesRetainVariantDefaultsAcrossAsyncDispatch) {
   // Both collection creation and schema POST enqueue a non-owning SchemaDef.
   // Its optional string views must survive destruction of the Beast request.
@@ -5018,6 +5079,66 @@ TEST_F(HttpApiTest, explainResolvedFieldVariantsKeepsRequestAndReportsPhysicalTa
       "/collections/main/_search?explain=resolved", explainedRequest(echo));
   ASSERT_EQ(200, again.result_int()) << again.body();
   EXPECT_EQ(echo.body(), again.body());
+}
+
+TEST_F(HttpApiTest, explainResolvedSynonymsReportsTargetsByField) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_w", "sofa", "body_w", "couch"),
+      flatdoc("id", "2", "title_w", "bed couch")}, UpdateMessage::COMMIT).success);
+  auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"synonyms":{"products":[["couch","sofa"],["lamp","light"]]}})");
+  ASSERT_EQ(200, schema.result_int()) << schema.body();
+  auto echo = httpRequest(port(), http::verb::post, "/collections/main/_search?explain=resolved",
+      R"({"query":{"instant_query":{"q":"couch","fields":["title_w","body_w"],"typos":false,
+      "synonyms":["products",{"from":"couch","to":["couch bed","bed couch","stool"]}]}},"fields":["id"]})");
+  ASSERT_EQ(200, echo.result_int()) << echo.body();
+  glz::generic_i64 envelope;
+  ASSERT_FALSE(glz::read_json(envelope, echo.body()));
+  std::string notes;
+  ASSERT_FALSE(glz::write_json(envelope["resolved_fields"], notes));
+  for (auto line : {"set 'products' entry 1 for 'couch' at [0..1) in 'title_w': 'sofa'",
+                    "in 'body_w': 'sofa' (no live document)",
+                    "in 'title_w': 'couch bed' (no live document)",
+                    "in 'title_w': 'bed couch'\"",
+                    "in 'title_w': 'stool' (no live document)"}) {
+    EXPECT_TRUE(notes.contains(line)) << notes;
+  }
+  EXPECT_FALSE(notes.contains("lamp"));
+}
+
+TEST_F(HttpApiTest, searchListenerRelaxesWithPhraseSynonymsAndPins) {
+  auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"synonyms":{"places":[{"from":"metro","to":"new york"}]}})");
+  ASSERT_EQ(200, schema.result_int()) << schema.body();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "complete", "title_w", "new york map", "scope_s", "inside"),
+      flatdoc("id", "partial", "title_w", "new york", "scope_s", "inside"),
+      flatdoc("id", "pin", "title_w", "new york map", "scope_s", "outside")}, UpdateMessage::COMMIT).success);
+
+  HttpServer searchServer(helper.getNode(), 1, 0);
+  searchServer.listen("127.0.0.1", ListenerRole::SEARCH);
+  searchServer.start();
+  auto reply = httpRequest(searchServer.getPort(), http::verb::post, "/collections/main/_search", R"({
+    "query":{"instant_query":{"q":"metro map","fields":["title_w"],"synonyms":["places"],
+      "prefix":false,"typos":false,"spacing":false,
+      "relax":{"typos_below":0,"missing_below":4,"max_missing":1,"drop":"last"}}},
+    "filter":["scope_s:inside"],"pins":[{"id":"pin","at":2,"ignore":"filters"}],"explain_pins":true,
+    "highlight":{"fields":["title_w"]},"ops":{"scopes":{"field_facet":{"field":"scope_s"}}},
+    "fields":["id"],"document_format":"rows","count_limit":-1,"limit":4})");
+  ASSERT_EQ(200, reply.result_int()) << reply.body();
+  glz::generic_i64 body;
+  ASSERT_FALSE(glz::read_json(body, reply.body())) << reply.body();
+  EXPECT_EQ(3, body["found"].get<int64_t>());
+  EXPECT_EQ(2, body["found_complete"].get<int64_t>());
+  EXPECT_EQ(1, body["found_pinned"].get<int64_t>());
+  const auto& docs = body["docs"].get<glz::generic_i64::array_t>();
+  ASSERT_EQ(3u, docs.size());
+  EXPECT_EQ("complete", docs[0]["id"].get<std::string>());
+  EXPECT_EQ("pin", docs[1]["id"].get<std::string>());
+  EXPECT_EQ("partial", docs[2]["id"].get<std::string>());
+  const auto& snippets = docs[1]["_highlight_"]["title_w"].get<glz::generic_i64::array_t>();
+  ASSERT_EQ(1u, snippets.size());
+  EXPECT_TRUE(snippets[0].get<std::string>().contains("<em>new</em> <em>york</em>"));
+  EXPECT_TRUE(reply.body().contains(R"("pins":[{"id":"pin","at":2}])"));
+  EXPECT_TRUE(reply.body().contains(R"("buckets":[{"val":"inside","count":2},{"val":"outside","count":1}])"));
 }
 
 TEST_F(HttpApiTest, explainResolvedManyVariantTargetsStayInTheBody) {

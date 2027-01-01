@@ -3,8 +3,10 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <format>
 #include <string>
+#include <utility>
 #include <vector>
 #include "luxir/index/IndexWriter.h"
 #include "luxir/query/CatalogPredicates.h"
@@ -31,15 +33,16 @@ namespace {
 constexpr const char* body = "body_w";
 constexpr const char* number = "number_i";
 
-// Each segment holds a dense or sparse INT RANGE column with points.
-void buildIndex(CollectionHelper& collection, int segments, bool sparse, bool lateMiss = false) {
+// Each segment holds a dense or sparse RANGE column with points.
+void buildIndex(CollectionHelper& collection, int segments, bool sparse, bool lateMiss = false,
+                api::FieldDef::FieldClass type = api::FieldDef::FieldClass::INT) {
   SchemaBuilder schema;
   auto& text = schema.field(body);
   text.type = api::FieldDef::FieldClass::TEXT;
   text.stored = false;
   schema.analyzer(text, "whitespace");
   auto& numeric = schema.field(number);
-  numeric.type = api::FieldDef::FieldClass::INT;
+  numeric.type = type;
   numeric.index = api::FieldDef::IndexMode::RANGE;
   schema.set(collection.collection());
   collection.getIndexWriter()->setMergeFactor(segments + 2);
@@ -122,12 +125,13 @@ bool asked(const StrictStorageCounters& counts, IndexReader::Segment& segment, c
 // or with a term in the term's postings wave; the answer matches direct images
 // and a warm repeat reads nothing.
 TEST(NumericRangeReadTest, ColdRangeReadsAllSegmentsInOneRound) {
-  for (bool sparse : {false, true}) {
+  using Type = api::FieldDef::FieldClass;
+  for (auto [type, sparse] : {std::pair(Type::INT, false), {Type::INT, true}, {Type::DATE, false}}) {
     for (int segments : {1, 2, 10}) {
-      SCOPED_TRACE(std::format("sparse={} segments={}", sparse, segments));
+      SCOPED_TRACE(std::format("type={} sparse={} segments={}", (int)type, sparse, segments));
       LuxirNode node;
       CollectionHelper collection(node);
-      ASSERT_NO_FATAL_FAILURE(buildIndex(collection, segments, sparse));
+      ASSERT_NO_FATAL_FAILURE(buildIndex(collection, segments, sparse, false, type));
       auto writer = collection.getIndexWriter();
       auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
       auto direct = std::make_shared<IndexReader>(*shared);
@@ -233,7 +237,7 @@ TEST(NumericRangeReadTest, PrunedSegmentsReadNoRangeParts) {
 }
 
 // A column-only count settled by the leaf zones reads the column index and
-// none of its value blocks; a segment outside the range reads neither.
+// none of its value blocks; a segment outside the intervals reads neither.
 TEST(NumericRangeReadTest, ColumnOnlyZoneCountReadsNoValues) {
   constexpr int64_t L = NumColumnFormat::LEAF_ZONE_SIZE;
   LuxirNode node;
@@ -241,21 +245,33 @@ TEST(NumericRangeReadTest, ColumnOnlyZoneCountReadsNoValues) {
   ASSERT_NO_FATAL_FAILURE(buildBands(collection, 2, api::FieldDef::IndexMode::NONE, false));
   auto writer = collection.getIndexWriter();
   auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
-  auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
-  StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
-  auto cached = std::make_shared<IndexReader>(dir);
-  auto req = localReq(collection.getSearchEngine());
-  req->reader = cached;
-  auto& top = req->topDocs().limit(0).countLimit();
-  auto& mr = top.mr();
-  top.rawQuery() = qb::range(mr, number, qb::valI64(mr, L), nullptr, qb::valI64(mr, 3 * L - 1), nullptr);
-  req->execute(-2);
-  ASSERT_TRUE(req->ok()) << req->errorMsg();
-  EXPECT_EQ(2 * L, req->getMatchCount());
-  for (auto& segment : cached->segments()) {
-    const auto* column = segment.postingsReader().fieldInfo(number)->numberColumn();
-    EXPECT_EQ(segment.ord == 0, asked(*counts, segment, column->index())) << segment.ord;
-    EXPECT_FALSE(asked(*counts, segment, column->blocks())) << segment.ord;
+  for (bool disjoint : {false, true}) {
+    SCOPED_TRACE(disjoint);
+    auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
+    StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir);
+    auto req = localReq(collection.getSearchEngine());
+    req->reader = cached;
+    auto& top = req->topDocs().limit(0).countLimit();
+    auto& mr = top.mr();
+    if (disjoint) {
+      std::vector<std::string> members;
+      for (int64_t i = 0; i < L; i++) {
+        members.push_back(std::to_string(L + i));
+        members.push_back(std::to_string(3 * L + i));
+      }
+      top.rawQuery() = qb::anyOf(mr, number, members);
+    } else {
+      top.rawQuery() = qb::range(mr, number, qb::valI64(mr, L), nullptr, qb::valI64(mr, 3 * L - 1), nullptr);
+    }
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(2 * L, req->getMatchCount());
+    for (auto& segment : cached->segments()) {
+      const auto* column = segment.postingsReader().fieldInfo(number)->numberColumn();
+      EXPECT_EQ(segment.ord == 0, asked(*counts, segment, column->index())) << segment.ord;
+      EXPECT_FALSE(asked(*counts, segment, column->blocks())) << segment.ord;
+    }
   }
 }
 
@@ -332,12 +348,11 @@ TEST(NumericRangeReadTest, DeclaresOnlyThePartsTheBoundsLeaveOpen) {
   auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
   auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
   StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
-  auto declared = [&](int64_t lo, int64_t hi) {
+  auto declared = [&](NumericPredicateQuery range) {
     auto req = localReq(collection.getSearchEngine());
     req->reader = std::make_shared<IndexReader>(dir);
     req->schema = req->reader->schema();
     auto& planning = *req->createPlanningContext(*req->reader);
-    NumericPredicateQuery range(number, lo, hi);
     range.validateLogical(planning);
     auto before = counts->sourceReads();
     ReadDeclarer reads;
@@ -353,9 +368,11 @@ TEST(NumericRangeReadTest, DeclaresOnlyThePartsTheBoundsLeaveOpen) {
     }
     return parts;
   };
-  EXPECT_EQ((std::vector<uint8_t>{0, FIELD_PRESENCE, FIELD_COLUMN}), declared(3000, 7000));
-  EXPECT_EQ((std::vector<uint8_t>{0, 0, 0}), declared(20000, 30000));
-  EXPECT_EQ((std::vector<uint8_t>{FIELD_PRESENCE, FIELD_PRESENCE, FIELD_PRESENCE}), declared(0, 9000));
+  EXPECT_EQ((std::vector<uint8_t>{0, FIELD_PRESENCE, FIELD_COLUMN}), declared({number, 3000, 7000}));
+  EXPECT_EQ((std::vector<uint8_t>{0, 0, 0}), declared({number, 20000, 30000}));
+  EXPECT_EQ((std::vector<uint8_t>{FIELD_PRESENCE, FIELD_PRESENCE, FIELD_PRESENCE}), declared({number, 0, 9000}));
+  const std::array<PointsReader::ValueRange, 2> intervals = {{{0, 2999}, {6000, 7000}}};
+  EXPECT_EQ((std::vector<uint8_t>{FIELD_PRESENCE, 0, FIELD_COLUMN}), declared({number, intervals}));
 }
 
 } // namespace luxir::test

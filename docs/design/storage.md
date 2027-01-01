@@ -241,6 +241,7 @@ bytes.
 
 The cache issues up to the advertised concurrency per file, with at most one
 operation outstanding per fetch. The shared FS pread pool uses four workers
+(`cache.io-threads`)
 and queues ordinary bursts without waiting for a worker slot. It drains
 accepted reads and reports stopping as ECANCELED. The S3 source advertises its
 whole read limit (`s3.active-transfers`, 64 by default) per file, so a cold
@@ -274,9 +275,9 @@ pread pool runs any operation whose context has expired first, because it
 gives the operation up without reading.
 
 Within a round, the cache merges each file's missing runs into one fetch, up
-to 4 MiB or the source's smaller preference, across gaps of missing chunks. A
-gap is read through when the merged fetch stays within 1.25 times the bytes it
-was asked for, or when the gap is no wider than the source's declared
+to `cache.max-read-bytes` (4 MiB) or the source's smaller preference, across
+gaps of missing chunks. A gap is read through when the merged fetch stays within
+`cache.merge-amplification` (1.25) times the bytes it was asked for, or when the gap is no wider than the source's declared
 `ReadSource::Shape::gapBytes` (overridden by `cache.merge-gap-bytes`). A ratio
 fits a local disk, whose cost is per byte; a remote source pays per request,
 so a scattered ask set (every other chunk, say) should be one request rather
@@ -779,7 +780,9 @@ errors. Weight construction checks the fields that execution uses.
 | term, term set, combined fields | a term is absent if its field has no record or no indexed terms, or its dictionary bounds exclude the term. Every alternative must be absent for a term set or combined-field query. |
 | phrase | an absent term, or a segment without positions where verification is disabled or the stored resource is absent. The field's absence within a stored resource is found on open. |
 | prefix, term range | no record, no indexed terms, or dictionary bounds disjoint from the prefix or range |
-| fuzzy and other expansions | no record or no indexed terms |
+| wildcard, regexp | as prefix, for the literal every match starts with; as a term when only one matches |
+| fuzzy | as prefix, for the first `prefix_length` characters |
+| other expansions | no record or no indexed terms |
 | numeric range or value set | no record or no admitted value inside the scalar bounds |
 | exists | no record |
 | geo box, distance, polygon | no record or a query bounding box disjoint from the geo bounds |

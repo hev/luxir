@@ -2,11 +2,9 @@
 
 Luxir runs as one process on one machine and hosts many isolated
 collections. Each query runs on one node.
-[Replication](replication.md) keeps followers that serve searches, with manual
-failover. Sharding across nodes, automatic failover, and scheduled backups are
-not built in yet; the
+[Replication](replication.md) keeps followers that serve searches. The
 [production boundary](#current-production-boundary) at the end of this page
-lists what is missing.
+lists what a deployment has to supply itself.
 
 The defaults are good for evaluation. Before you keep real data, decide on
 persistence and network isolation. The other settings on this page can stay
@@ -341,6 +339,12 @@ prefix and the same node id when reopening it. Keep bucket sync and followers
 on separate storage. `--store.data-dir` holds disposable node-private scratch.
 The index and its authoritative metadata live in the bucket.
 
+The writer can exit after a commit, and the next one with the same node id
+continues from there. Starting one while another still runs is safe: the new
+one takes over, and the old one's commits fail from then on. Updates that the
+old one had accepted but not committed are lost, so count an update as stored
+only when its commit succeeds.
+
 An ordinary commit returns after the conditional STATE update. Search the
 prefix from an independent read-only node after it refreshes. Set
 `store.retention-ms` on the writer at least as high as the readers' retention.
@@ -540,14 +544,22 @@ to `64KiB`). Smaller chunks waste less on scattered point reads, such as vector
 rescoring, and take more requests to the backend and more bookkeeping for the
 same bytes.
 
-`--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
-gap of chunks nobody asked for to reach the next missing run, whatever it
-amplifies, within the largest read (4 MiB, or the source's smaller preferred
-size). The default `0` uses the gap the source
-declares: zero for the built-in sources, so their reads merge only within 1.25
-times the bytes asked. Over a remote backend, such as S3, set it to roughly the
-per-request latency times the throughput, trading bytes for requests.
-At most `1GiB`.
+These options shape how the cache reads its sources:
+
+- `cache.max-read-bytes` (default `4MiB`, at most `1GiB`): the largest single
+  source read, merged runs included. A source's own preference can lower it
+  (S3 prefers 1 MiB).
+- `cache.merge-amplification` (default `1.25`, 1 to 64): how far one read may
+  stretch across chunks nobody asked for, as bytes read over bytes asked.
+- `cache.merge-gap-bytes` (default `0`, at most `1GiB`): a gap of chunks nobody
+  asked for that one read always stretches across to reach the next missing
+  run, whatever it amplifies, within the largest read. `0` uses the gap the
+  source declares: zero for the built-in sources. Over a remote backend, such
+  as S3, set it to roughly the per-request latency times the throughput,
+  trading bytes for requests.
+- `cache.io-threads` (default `4`, 1 to 1024): threads of the `fs` and
+  `shared_fs` backends' pread pool, which is also how many reads each cached
+  file keeps in flight. Other backends ignore it.
 
 `--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
 union of retained physical chunks, including readable slack. The default is
@@ -735,6 +747,9 @@ state and write temps. `write.lock`, `tmp`, `replication.json` and
 private roots containing `replication.json`. It excludes `fs` writers on the same
 root and refuses a second writer with the same node id. Run one `shared_fs` node
 per process: NFS locks are process-scoped.
+
+A writer can exit after a commit, and the next one with the same node id
+continues from there, on any machine that mounts the root.
 
 NFS requires NFSv4 with working server-side locks: no `nolock` or
 `local_lock=flock|all`. A node stalled past its NFSv4 lease between compare and
@@ -991,7 +1006,8 @@ continue.
 
 ## Network ports and security
 
-Luxir listens on four ports: a data and an admin listener per protocol.
+By default Luxir listens on four ports, with a data and an admin listener per
+protocol. Search-only listeners are opt-in.
 
 | Surface | Port | Binds | Control |
 |---|---:|---|---|
@@ -999,14 +1015,80 @@ Luxir listens on four ports: a data and an admin listener per protocol.
 | gRPC data | 9401 | `--server.host` | `--server.grpc.port` (HTTP port plus one) |
 | HTTP/JSON admin | 9402 | `--server.admin.host` | `--server.admin.http.port` (HTTP port plus two) |
 | gRPC admin | 9403 | `--server.admin.host` | `--server.admin.grpc.port` (gRPC port plus two) |
+| HTTP/JSON search | disabled | `--server.search.host` | `--server.search.http.port` |
+| gRPC search | disabled | `--server.search.host` | `--server.search.grpc.port` |
 
-Both hosts default to `127.0.0.1`. The data listeners serve search, update,
+The gRPC data listener can listen on a
+[Unix domain socket](#unix-domain-socket) instead of its port.
+
+All bind addresses default to `127.0.0.1`. The data listeners serve search, update,
 and the read-only views clients need (collection lists, schema reads, health).
 The admin listeners serve collection lifecycle, schema changes, cache control,
 `_stats` and `/metrics`, and the replication and snapshot routes followers
 use; the data listeners answer those with 404 `wrong_listener` (gRPC:
 `UNIMPLEMENTED`). Disable HTTP with `--no-http`. `--server.admin.combined`
 serves both halves on the data listeners, for single-host development only.
+
+Set a search port to enable that transport. A port of `0` requests an
+OS-assigned port, which Luxir logs at startup. `--no-http` disables the HTTP
+search listener along with the other HTTP listeners. Enabled search listeners
+use the same TLS settings and transport thread settings as the data listeners.
+Each gRPC listener has its own transport memory quota.
+
+Point your proxy or gateway at the search-only ports. They allow searches and
+health probes. Clients that reach them can run any search on any collection.
+See [Security](security.md). With the gRPC data listener on a
+[Unix domain socket](#unix-domain-socket), a client on the same host can write
+while the network can only search.
+
+### gRPC only
+
+`--grpc-only` (the same as `--no-http`) starts no HTTP/JSON listener. gRPC
+serves indexing, search, schema and collection administration, statistics,
+cache control and the standard health service, on the same data and admin
+listeners as before. A gRPC-only node does without the things only HTTP offers:
+
+- Prometheus `/metrics`, collection listing and tenant administration.
+- Serving as a replication source or peer. A follower can still run with
+  `--grpc-only`, since it connects out to its source over HTTP. With a Unix
+  socket and no gRPC port, set `--replication.follower-id` so that a restarted
+  follower keeps its name.
+
+### Unix domain socket
+
+For a client on the same host, or a sidecar container sharing a volume with
+Luxir (for example a Kubernetes `emptyDir`):
+
+```bash
+./luxir --grpc-only --server.admin.combined \
+  --server.grpc.unix-socket=/run/luxir/luxir.sock
+```
+
+The option takes a path or a `unix:///path` address, and clients connect to
+`unix:///run/luxir/luxir.sock`. The socket belongs to the gRPC data listener:
+it serves what that listener serves, with TLS when `--tls.cert` is set. A
+socket path is not a certificate name, so a TLS client must say which name to
+verify (in gRPC C++, `ChannelArguments::SetSslTargetNameOverride`). With a
+socket configured, the data listener opens no TCP port unless
+`--server.grpc.port` is also given, in which case it listens on both.
+
+The socket does not affect the other listeners. The command above has no
+network listener at all: `--grpc-only` drops HTTP, and
+`--server.admin.combined` serves administration on the data listener, so anyone
+who can open the socket can also create and delete collections. Without
+`--server.admin.combined`, the admin gRPC listener stays on TCP (port 9403 by
+default).
+
+- The parent directory must already exist and be writable.
+- A socket file left by a process that did not shut down cleanly is removed at
+  startup. Startup fails if the path holds anything else, or a socket that
+  still accepts connections. A graceful shutdown removes the socket.
+- The socket's mode is `0660`; change it with
+  `--server.grpc.unix-socket-mode`. A client needs write permission on the
+  socket, so it must run as the same user or group. In a Kubernetes Pod, set
+  `securityContext.fsGroup` so that containers running as different users
+  share the group of the files on the volume.
+- Linux limits socket paths to 107 bytes.
 
 ### HTTP connection limits
 
@@ -1078,10 +1160,11 @@ a deep read/write check of every collection or storage device.
 
 ### Readiness and load balancers
 
-`GET /ready` says whether a load balancer should send this node traffic: 200
-when ready, 503 with a `reason` when not. Point load balancers and Kubernetes
-readiness probes at it, and keep liveness probes on `/health`: restarting a
-follower that is catching up only delays it.
+`GET /ready` returns 200 when a load balancer can send this node traffic and
+503 otherwise. The data and admin listeners include a `reason` with the 503.
+Point load balancers and Kubernetes readiness probes at `/ready` and send
+liveness probes to `/health`. Restarting a follower that is catching up only
+delays it.
 
 A writer opens its collections before it listens, so it is ready as soon as it
 answers. A [follower](replication.md) is ready once it has read its source's
@@ -1122,7 +1205,9 @@ eligible for removal after their retention window and any follower pins expire.
 The first sweep after startup (a writer's at open, a follower's after its first
 advance) holds older manifests and their files for one full retention window;
 later sweeps do not extend it. Writer startup sweeps unreferenced index files
-from fenced, older epochs; it leaves files of newer epochs alone. While older
+from fenced, older epochs; it leaves files of newer epochs alone. On a bucket
+that sweep runs after the writer accepts updates, since listing a large index
+takes many requests; closing the collection waits for it. While older
 manifests exist it holds all of these files for that window, including output
 a crash left before any commit referenced it. Each restart begins a new window,
 so a writer that keeps restarting sooner than that frees none of them.
@@ -1482,7 +1567,11 @@ it, its total `bytes`, and the bytes of each structure:
 Header counts come with it: `docs` with a value, column `values`, `terms`,
 `postings` (sum of doc freqs), and `positions` (sum of term freqs). They are
 summed per segment and include deleted docs, so `terms` is not a distinct
-count. The index's `unattributed_bytes` holds what no field owns: file
+count. The generated field for common word pairs, such as `title__cgram_`,
+has its own entry. `common_gram_pairs` and `common_gram_words` sum stored pairs
+and covered words per segment. `common_gram_segments` counts segments with
+at least one stored pair. The parent field owns the shared presence bytes.
+The index's `unattributed_bytes` holds what no field owns: file
 headers, the segment catalog, version runs, ownership columns, and padding. With
 no deletes or overlays, field `bytes` plus `unattributed_bytes` equals the sum
 of the segments' `bytes`.
@@ -1542,6 +1631,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_index_update_wait_seconds` | Update messages waiting in a collection's writer, from submission to the start of processing: the writer's serial admission plus waiting for an indexing worker. Commit requests and internal commits are messages too. |
 | `luxir_ingest_documents_total`, `luxir_ingest_delete_ids_total` | Documents accepted into indexing or rejected/rolled back, and accepted delete IDs. Acceptance does not mean durability; commits can still fail. Deletes count submitted IDs, not matched documents. |
 | `luxir_ingest_document_errors_total` | Documents rejected with an error of their own, by `kind`: `invalid_request` is bad input, `internal` an engine fault on that document. Documents rolled back with a failed batch have no error of their own. |
+| `luxir_common_grams_omitted_total` | Segment fields whose common word pairs were omitted during flush or merge, by `reason` (`indexing_ram`, `cache_pins`, `representation_limit`, `allocation_failure`, `scratch_space`). The node's JSON `service.common_grams_omitted` reports the same counts. |
 | `luxir_stream_pauses_total` | Response backpressure events by transport. |
 | `luxir_update_admission_in_flight`, `luxir_update_admission_in_flight_bytes`, `luxir_update_admission_max_in_flight`, `luxir_update_admission_max_bytes` | Updates admitted node-wide and not yet complete, their raw request bytes, and the two limits (`0` is unlimited). See [Update admission](#update-admission). |
 | `luxir_update_admission_rejected_total`, `luxir_update_admission_paused_total` | Unary gRPC and buffered HTTP updates refused by update admission, and times an update stream (gRPC `UpdateStream`, NDJSON) stopped reading for want of room. |
@@ -2258,6 +2348,9 @@ Search has its own limits:
   `instant_query` search a shorter prefix as a word, and the request does not fail. The other three also
   hold for what a user types, and fail the request: a typed prefix such as `r*`
   can exceed any of them, and a fuzzy word such as `roc~` the one on examined terms.
+  A `typed_facet` does not use up the list's allowance. It has the same limits again, counted from zero once
+  for its query and once for its values. A beginning that they refuse, for the menu or for its list, closes the
+  menu. Another filter in its domain that exceeds them fails the request.
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,
   including explicit fields. See [Multi-match](query-reference.md#field-patterns).
@@ -2641,15 +2734,15 @@ reopen of the same collection meanwhile fails with "changing".
 
 ## Current production boundary
 
-Before treating Luxir as a production service, account explicitly for the
-features it does not yet supply:
+Before treating Luxir as a production service, account explicitly for what it
+does not supply:
 
-- no automatic failover, leader election, or distributed query execution;
+- no leader election: nothing starts a new writer when one dies. On a
+  [shared filesystem](#shared-filesystem) or [S3](#direct-s3-writer-experimental),
+  start another with the same node id, and it continues from the last commit.
+  With followers, [promote one](replication.md#copy-restore-or-promote);
 - no built-in authentication or authorization (TLS and mutual TLS are built in; see [Security](security.md));
 - no scheduled backups or automatic restore (use `luxir pull` and `luxir promote`);
 - pre-1.0 wire and schema interfaces that may change.
 
-None of these can be enabled by configuration. The pieces those layers will
-build on are already in place: immutable commits, isolated collections,
-transport-independent request messages, and a node-wide scheduler and memory
-model.
+None of these can be enabled by configuration.

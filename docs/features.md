@@ -254,7 +254,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   never outranks the exact term, with `top_terms`, `top_terms_boost`, and
   `constant_score` rewrites; fuzzy clauses take part in block-max pruning
   like any other clause). `match` takes `fuzziness` too, making each analyzed
-  term fuzzy. Prefix, wildcard, regex, and TEXT/STRING/ID `match`
+  term fuzzy. Prefix also matches the decimal beginning of INT, FLOAT,
+  DOUBLE, and DECIMAL column values. Term prefix, wildcard, regex, and TEXT/STRING/ID `match`
   take an opt-in `case_insensitive` flag. Match scores case variants as one word,
   with the exact case of the query preferred slightly, weighted term frequency
   summed before BM25 saturation, and shared statistics. The others keep constant
@@ -294,19 +295,30 @@ Anywhere a query goes, it can be a structured object or an expression string.
   matching scores. Default `tie: 0` keeps the best; `tie: 1` adds scores like
   a boolean disjunction. Duplicate queries contribute separately.
 - `simple_query`: a syntax for end-user input that never fails to parse (`+`/`-`, `|`,
-  quoted phrases with `~N` slop, grouping, trailing-`*` prefix, `~N` fuzzy
-  terms). Fields take weights. [Qualifiers](guide/query-reference.md#qualifiers)
+  quoted phrases with `~N` slop, groups that can stay open to the end,
+  trailing-`*` prefix, `~N` fuzzy terms). Fields take weights.
+  [Qualifiers](guide/query-reference.md#qualifiers)
   allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
-  your own such as `year:1965`, which can search several fields or filter without
-  scoring.
+  your own such as `year:1965`. Numbers and dates filter automatically and take
+  ranges such as `year:1980..1989`. String and integer filters take a typed `*`
+  to match beginnings. A string filter can opt into typos on its name and find
+  the nearest values.
 - [Typo tolerance](guide/typo-tolerance.md) in `simple_query`: misspelled words
   (`blaed runer`), and words that are split or joined differently (`wifi`, `wi-fi`,
   `wi fi`), ranked behind what was typed. Word lengths, digits that must not
   change and words to leave alone are configurable, for each field too.
 - [Instant search](guide/instant-search.md) with `instant_query`: the same syntax for
-  results while someone types. Completes the word at the caret, tolerates typos in it
-  too, needs all words, each in its best field, boosts by popularity and recency, and
+  results while someone types. Completes the word at the caret and unfinished
+  string values, numbers, dates and booleans in filters. It tolerates typos, needs all words, each
+  in its best field, boosts by popularity and recency, and
   goes on with documents that lack a word if a list has few results.
+- [Value suggestions](guide/instant-search.md#show-matching-values-in-a-drop-down) with
+  `typed_facet`: a drop-down of indexed string values for the name at the caret,
+  with contextual document counts and exact quoted replacements.
+- [Precise searches that forgive typos](guide/instant-search.md#precise-searches-that-forgive-typos):
+  both of these correct words inside groups, alternatives and named fields, and
+  `instant_query` completes them there too, as in
+  `(blaed | fugitve) -genre:drama actor:"harrison fo`.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,
   AND/OR/NOT with real precedence, `+`/`-`, ranges (`year_i:[1960 TO 1970}`)
@@ -496,10 +508,16 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Crash-safe commits: after a crash, Luxir reopens the last durable commit.
 - One writer per data directory, enforced by a lock; `--read-only` nodes serve
   a directory that another process is writing.
+- Index on a [shared filesystem](guide/operations.md#shared-filesystem) or on
+  [S3](guide/operations.md#direct-s3-writer-experimental) (experimental): a
+  writer can start, index, commit, and exit, and the next one with the same node
+  id continues from its last commit, on any machine. Only one writer at a time
+  can commit. While one is still running, a second one is refused on a shared
+  filesystem, and takes over on S3.
 - [Replication](guide/replication.md): followers keep a verified, continuously
   updated copy of a writer's collections and serve searches from it. Writes can
   wait until followers serve them, and reads can wait for a given commit.
-  Failover is manual (`luxir promote`).
+  `luxir promote` turns a follower's copy into a writer.
 - Background merging that parallelizes inside a single merge, admitted
   against a node-wide indexing-RAM budget. `--max-ram-mb` sizes the whole node
   from one number (25% of system or cgroup RAM by default).
@@ -518,7 +536,6 @@ Anywhere a query goes, it can be a structured object or an expression string.
 ## Status
 
 Luxir is pre-1.0 and moving fast; interfaces can change without
-back-compat. Each query runs on one node, and failover between replicas is
-manual. There is no distributed query execution or authentication. This page
-lists shipped capabilities; the [operations guide](guide/operations.md)
-states the deployment boundary and the current limitations.
+back-compat. There is no built-in authentication. This page lists shipped
+capabilities; the [operations guide](guide/operations.md) states the deployment
+boundary and the current limitations.

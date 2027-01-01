@@ -11,6 +11,12 @@ Two queries for a search box have it:
 | [`simple_query`](query-reference.md#simple-query) | off, `"typos": true` turns them on |
 | [`instant_query`](query-reference.md#instant-query) | on, for [results that appear while someone types](instant-search.md) |
 
+It is not only for plain lists of words. Both queries also correct words in groups,
+alternatives and named fields. With the name `author` in
+[`qualifiers`](query-reference.md#qualifiers), `author:(atwod | herbrt) -messiah` finds the
+books of *Atwood* and *Herbert* without *Dune Messiah*. See
+[Precise searches that forgive typos](instant-search.md#precise-searches-that-forgive-typos).
+
 There is nothing to prepare in the index: it works on the text fields that are
 there already. This page shows what is found, which fields suit it, and what to
 change if it finds too much or too little. The
@@ -88,12 +94,17 @@ marks the words that were found, so users see why a result is there.
 - **Words nobody uses** get help earlier, from 4 and 7 letters on: `dnue` is in no
   document, so it finds *Dune*. The same goes for a word that is rare beside a
   similar one.
-- **Split and joined words:** `bladerunner` finds *Blade Runner*, and `wifi`,
-  `wi-fi` and `wi fi` find each other. A word in more than 1,000 documents that
-  are also more than 1 in 800 is not split. When both halves are very common
-  in the same field, a word already in the index is split only if the pair
-  appears in at least 1,000 times as many documents. That applies once the word
-  is finished: while it is typed, `thema` also finds *The Matrix*.
+- **Split and joined words:** `bladerunner` finds *Blade Runner*, and `wifi`, `wi-fi` and
+  `wi fi` find each other. A word in more than 1,000 documents that are also more than 1
+  in 800 is not split. A word already in the index is not split in a field where both
+  halves are very common (each in more than 1,000 documents and more than 1 in 20): `asan`
+  does not find every text with "as an". Other fields still split it: `the oldman and the
+  sea` finds *The Old Man and the Sea* by its title, even if many descriptions have "old"
+  and "man". If both halves have only one or two letters, as in `isa`, one such field is
+  enough, and no field splits the word. All fields split it, however common the halves, if
+  one of them has the pair in at least 1,000 times as many documents as the word, as is
+  likely for `tobe`. That applies once the word is finished: while it is typed, `thema`
+  also finds *The Matrix*.
 - **Numbers in text** are words like any others. `fahrenheit 452` does not find
   *Fahrenheit 451*, as three digits are too short, but `1948` finds a title with
   *1984* if no document has 1948. `"no_edits": "digits"` keeps every digit as it was
@@ -140,9 +151,15 @@ counts a fifth as usual. [Few results](query-reference.md#few-results) has the e
 |---|---|
 | `"blade runer"` | Quotes ask for exactly these words. |
 | `dune -mesiah` | An exclusion that guessed could hide good results. |
-| `year:1965`, with `year` as a filter | A filter is exact. |
+| `year:1965`, where `year` searches a number field | The value `1965` is exact. |
 | `mess*`, `mesiah~` | The pattern says itself what may differ. |
-| `AB-1201`, in a string field | Another part number is another part. |
+| `AB-1201`, in a string filter without `typos` on the name | String filters leave typos alone by default. |
+
+With `typos` on a string filter's name, `brand:nkie` can find `Nike`, and
+`genre:scifi` can find `sci-fi`. If the exact value is absent, `brand:IBM`
+can find `ibm` even when edits are disallowed for the word. The list reports
+that as `other_case`. For a part number, set `"no_edits": ["digits"]` to keep
+its digits.
 
 ## Choose the fields
 
@@ -163,12 +180,16 @@ value a second time. That is not meant for a box that searches while people type
 only [the title](instant-search.md#find-other-endings-of-a-word) should have such a
 variant.
 
-**String and id fields match as typed**, as a whole value. List them beside the text
+**String and id fields match whole values.** List them beside the text
 fields to let people paste a part number into the same box. With
 `"fields": ["title_name","sku_s"]`, `AB-1210` finds the one book, and
 `wify AB-1210` does too: only the word is corrected. While someone types, the
 beginning of a value is enough for `instant_query`: `AB-12` finds both books that have
 such a number.
+
+A named string filter in `instant_query` tries the exact value, other letter
+case, and, at the caret, a beginning in that order. A named ID filter uses
+the typed case.
 
 ## When a word is not there at all
 
@@ -246,6 +267,78 @@ for.
 With your own lengths, those are exact: words nobody uses get no earlier help.
 [`?explain=resolved`](http-api.md#explain-modes) shows the fields and weights that a
 request ends up with.
+
+## Synonyms
+
+Use synonyms in an `instant_query` when people search for the same thing by
+different names. An equal list lets every side find every other side. Use an
+object for one-way matching. The typed word can still match as written.
+Both `from` and `to` accept a string or a list of strings. A side can be a
+word or a phrase.
+
+```http
+POST /collections/furniture/_update
+
+{
+  "docs": [
+    {"id":"1","title_t":"Leather couch"},
+    {"id":"2","title_t":"Velvet sofa"},
+    {"id":"3","title_t":"Ceiling light"}
+  ],
+  "commit": {}
+}
+```
+
+```http
+POST /collections/furniture/_search
+
+{
+  "query": {"instant_query": {
+    "q": "couch",
+    "fields": ["title_t"],
+    "synonyms": [
+      ["couch","sofa"],
+      {"from":["ceiling lamp","overhead lamp"],"to":"ceiling light","weight":0.7}
+    ]
+  }},
+  "fields": ["id"],
+  "highlight": {"fields":["title_t"]}
+}
+```
+
+This finds the couch and the sofa, and highlights the word each title has.
+Change `q` to `ceiling lamp` to find the ceiling light. Fields read both sides
+using their own analysis by default. If the query names an analyzer, it reads
+the source and the field's analyzer reads the target. A phrase target needs a
+field with positions. Its words match in order, including gaps left by stop
+words. In each group of fields that reads the source
+the same way, a longer source takes precedence over sources it contains.
+Sources that overlap without containing each other can both apply.
+
+The word at the caret can be a source as soon as it reads as the complete
+source, so `couch` works before the user types a space. The beginning `cou`
+still behaves as a prefix. Quotes, exclusions, and filters typed into the box
+keep their usual meanings. A spelling correction or an automatic split does
+not open a synonym entry. Entries do not chain. If `usa` finds `united states
+of america`, that phrase cannot open another entry in the same search. Include
+spellings such as `u.s.a.` as their own sides unless the field reads them alike.
+A word that [`optional_between`](query-reference.md#optional-between-its-neighbors)
+lets a document leave out needs its neighbors as typed or corrected. So `couch and
+lamp` finds a sofa lamp only once the list relaxes.
+
+A synonym counts as a match from the first round, with no typo, spacing, or
+missing-word penalty. The target's rarity can contribute up to what the
+source's words contribute together. Use an entry `weight` in `(0, 1]` to
+lower the score from that entry. `factors.synonyms` applies another multiplier
+to all synonym matches. Both default to `1`. A single-word synonym target
+protects the typed word from free correction whenever it exists in a live
+document. A phrase protects the word only if the index sample finds it.
+
+Use `{"field":"title_t","synonyms":false}` to skip synonyms in a field.
+Use `"synonyms":[]` to use none in this request. To reuse entries across
+searches, [store a set in the schema](schema.md#synonym-sets) and include its
+name in the array alongside any inline entries. Add `?explain=resolved` to a
+search to see which entries apply and how each field reads the targets.
 
 ## Write the correction yourself
 

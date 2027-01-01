@@ -93,6 +93,7 @@ enum class QueryKind : uint8_t {
   TO_PARENT,
   PHRASE_PREFIX,
   TYPO,
+  FIRST_FOUND,
   TEST,
 };
 
@@ -173,6 +174,12 @@ public:
   virtual void setTopKDepth(int32_t topK, bool allowPruning) {
     unused(topK, allowPruning);
   }
+
+  // The consumer decides near ties by exact scores, or lets no clause be left
+  // out. Then windows may add their clauses in the order that is fastest, if
+  // that moves no sum by more than the consumer's margin. A wrapper that
+  // decides by the sums it gets does not pass this on.
+  virtual void allowAnySumOrder() {}
 
   virtual bool willCountDense() const {
     return false;
@@ -403,6 +410,14 @@ public:
 // band on pull, where it lost up to 1.85x overall and 2.98x on unions.
 inline constexpr int64_t kMaskFilterDensityInverse = 256;
 
+inline bool filterDensityBelow(int64_t cost, int32_t maxDoc,
+                                int64_t densityInverse) noexcept {
+  assert(cost >= 0);
+  assert(maxDoc >= 0);
+  assert(densityInverse > 0);
+  return maxDoc > 0 && cost <= ((int64_t) maxDoc - 1) / densityInverse;
+}
+
 class Query {
 protected:
   const QueryKind kind;
@@ -481,7 +496,7 @@ public:
       CHILD, FORWARD, EQUIVALENT, MANDATORY, RAW_MANDATORY, OPTIONAL, PROHIBITED, FILTER,
       MAIN, ROUTED_MEMBERSHIP, EXHAUSTIVE, COMPOSED_COUNT, COMPOSED_RANKING,
       EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT, WORDS,
-      MATCH_COUNTS, QUOTE_COUNT
+      MATCH_COUNTS, QUOTE_COUNT, QUOTE_LEAD
     };
     Role role;
     size_t slot;
@@ -505,6 +520,8 @@ public:
   /// expensive exact-fill scorers expose the window contract only to
   /// exclusion consumers, without changing positive-side execution.
   static constexpr int32_t EXCLUSION_WINDOW_FILL = 1 << 2;
+  // An optional open-quote lead can use the term facts the request already has.
+  static constexpr int32_t TERM_STATS_ONLY = 1 << 3;
 
   static int32_t membershipWeightFlags(int32_t flags) {
     return flags & ~(NEED_SCORES | ALLOW_PRUNING);
@@ -1461,7 +1478,7 @@ public:
     }
 
   public:
-    enum class Stage : uint8_t { INACTIVE, LOGICAL, MATERIALIZING, MATERIALIZED };
+    enum class Stage : uint8_t { INACTIVE, LOGICAL, LEXICAL_READS, MATERIALIZING, MATERIALIZED };
 
     struct Limits {
       // Request-wide multi-term work allowance, shared by every planning
@@ -1486,6 +1503,7 @@ public:
     FilterKeyContext filterKeyContext;
     Limits limits;
     std::vector<api::Warning>* warnings = nullptr;
+    bool commonGrams = true;
     bool quiet = false;  // see QuietScope
     std::shared_ptr<QueryPruning> pruning;
     std::shared_ptr<TermHeadsSearch> ownTermHeads;  // for planning without a request
@@ -1521,6 +1539,7 @@ public:
 
     bool inTermPlanningPhase() const noexcept {
       return requestStage == nullptr || *requestStage == Stage::MATERIALIZING
+          || *requestStage == Stage::LEXICAL_READS
           || *requestStage == Stage::INACTIVE;
     }
 #endif
@@ -1638,11 +1657,10 @@ public:
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
     }
 
-    // For facts about one version of the reader that belong to no query. The key begins with a
-    // tag of its own.
-    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane) {
+    // Facts that belong to no query have a tag of their own.
+    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane,
+                                 FilterKeyScope scope = FilterKeyScope::READER_STABLE) {
       if (filterUses == nullptr) return nullptr;
-      constexpr auto scope = FilterKeyScope::READER_STABLE;
       return filterUses->get(std::move(key).finishStructural(scope, filterKeyContext), scope, lane);
     }
 
@@ -2007,6 +2025,45 @@ public:
                                          );
     }
 
+    CachedFieldInfo* commonGramFacts(const CachedFieldInfo& parent, bool residentOnly = false) {
+      assertTermPlanning();
+      return termFacts.commonGramFacts(parent, residentOnly);
+    }
+
+    SegmentSet commonGramSegments(const CachedFieldInfo& field, std::span<const int32_t> upper = {}) {
+      return SegmentSet::select(retainedReadMemory(), numSegments(), [&](size_t i) {
+        if (!(i % 256)) planning.termReadCheckpoint();
+        if (!consumerSegments.test(i) || (!upper.empty() && upper[i] == 0)) return false;
+        const auto* record = field.segInfos.at(i);
+        return record && record->commonGrams();
+      });
+    }
+
+    TermFactsCache::RetainedWords retainedReadMemory() { return {termFacts}; }
+    bool hasTermStats(std::string_view field, std::string_view term) const {
+      auto* facts = termFacts.findTerm(field, term);
+      return facts && !facts->unresolved;
+    }
+
+    CommonGramLookup prepareCommonGram(CachedFieldInfo& field,
+        std::string_view first, const CachedTermInfo& firstFacts,
+        std::string_view second, const CachedTermInfo& secondFacts, SegmentSet segments, bool residentOnly = false) {
+      assertTermPlanning();
+      auto pair = termFacts.lookupCommonGramPair(field, first, firstFacts, second, secondFacts, segments, residentOnly);
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests && pair.field && pair.field->staged())
+        checkRead(field.segInfos.name(), pair.key, TERM_STATS);
+#endif
+      return pair;
+    }
+
+    void readCommonGramStats(std::span<const StreamUse> products) {
+      assertTermPlanning();
+      termFacts.bindReadBatch(products);
+    }
+
+    void bindSelectedStreams(const Query& owner, std::span<StreamUse> products);
+
     bool lookupTermStats(CachedFieldInfo& field, std::string_view term, Similarity::TermStats& result) {
       assertTermPlanning();
 #ifndef NDEBUG
@@ -2238,6 +2295,12 @@ public:
     /// running them in one segment pass. Composites forward to the weights
     /// they release.
     virtual bool hasReleasableSegmentState() const noexcept { return false; }
+
+    /// True when further suppliers for a segment cost about a term lookup: no
+    /// dictionary expansion, set materialization or filter cache traffic is
+    /// repeated. Several threads may then each score a part of the segment
+    /// with a supplier of their own.
+    virtual bool reopensCheaply() const noexcept { return false; }
 
     /// True when the request permits scorer-level competitive pruning.
     bool allowsPruning() const noexcept { return (inputFlags & ALLOW_PRUNING) != 0; }
@@ -3036,12 +3099,6 @@ public:
     return currentBits;
   }
 
-  bool accepts(int32_t index) const {
-    assert(index >= 0 && index < kWindowSize);
-    return (currentBits[(size_t) (index >> 6)]
-            & (1ULL << (index & 63))) != 0;
-  }
-
   void intersect(std::span<uint64_t> bits) const {
     assert(bits.size() == currentBits.size());
     for (size_t word = 0; word < bits.size(); word++) {
@@ -3058,6 +3115,10 @@ class WindowFilter {
   std::span<Query::Scorer*> scorers;
   std::span<DocsFreqEnum*> probeEnums;
   WindowBitIntersection bitIntersection;
+  DocSet* exact = nullptr;
+  DomainWindow exactWindow;
+  std::span<uint64_t> exactScratch;
+  DomainWindow::Mask accepted;  // of the prepared window, or a whole probed set
   int32_t windowStart = 0;
   int32_t windowEnd = 0;
   bool probeMode;
@@ -3074,7 +3135,24 @@ public:
   [[gnu::cold]] void reset() {
     for (Query::Scorer* scorer : scorers) scorer->reset();
     windowStart = windowEnd = 0;
+    exactWindow = {};
+    if (!probeMode) accepted = {};
   }
+
+  // A finished set. Only a bitmap can be probed.
+  WindowFilter(MemPool& pool, DocSet& exact, bool probeMode = false)
+      : exact(&exact),
+        exactScratch(asArray(&exact) == nullptr ? std::span<uint64_t>{}
+                     : pool.make_span<uint64_t>(kWindowSize / 64)),
+        probeMode(probeMode), filterCost(exact.card()) {
+    assert(!probeMode || exact.type == DocSet::BITSET);
+    if (probeMode) {
+      const auto& bits = ((const BitDocSet&) exact).bits();
+      accepted = {{bits.words, FixedBitSet::sizeInWords(bits.size())}, 0};
+    }
+  }
+
+  DocSet* exactDocSet() const { return exact; }
 
   WindowFilter(MemPool& pool, std::span<Query::Scorer*> scorers,
                bool probeMode = false, int64_t filterCost = 0)
@@ -3092,25 +3170,54 @@ public:
     return probeMode;
   }
 
+  bool requiresBoundedWindow() const {
+    return !probeMode && (exact == nullptr || exact->type == DocSet::ARRAY);
+  }
+
   int64_t cost() const {
     return filterCost;
   }
 
-  int32_t prepare(int32_t start, int32_t end) {
+  // False if the window has no accepted doc.
+  bool prepare(int32_t start, int32_t end) {
     assert(start >= 0);
     assert(end >= start);
-    assert(end - start <= kWindowSize);
+    assert(!requiresBoundedWindow() || end - start <= kWindowSize);
     windowStart = start;
     windowEnd = end;
 
-    return probeMode ? (int32_t)(end > start)
-                     : bitIntersection.prepare(scorers, start, end);
+    if (probeMode) return end > start;
+    if (exact != nullptr) {
+      auto mask = exactWindow.prepareMask(exact, exactScratch, start, end);
+      if (!mask) {
+        windowEnd = start;  // nothing to ask about
+        return false;
+      }
+      accepted = *mask;
+      return true;
+    }
+    int32_t card = bitIntersection.prepare(scorers, start, end);
+    accepted = {bitIntersection.bits(), start};
+    return card != 0;
+  }
+
+  // The first member of a finished set in [min, max), or max. Its cursor stands
+  // there already after a window without members. Other filters answer min.
+  int32_t nextMember(int32_t min, int32_t max) {
+    return exact == nullptr ? min : exactWindow.nextMember(*exact, min, max);
+  }
+
+  // A borrowed bitmap has words even in probe mode. Other filters expose
+  // words only after a successful fill.
+  DomainWindow::Mask mask() const {
+    assert(exact != nullptr || !probeMode);
+    return accepted;
   }
 
   bool accepts(int32_t doc) const {
     assert(!probeMode);
     assert(doc >= windowStart && doc < windowEnd);
-    return bitIntersection.accepts(doc - windowStart);
+    return accepted.get(doc);
   }
 
   // Candidates must arrive in ascending order. Each filter scorer advances
@@ -3119,6 +3226,7 @@ public:
   // postings enum for the docs-only fast path; other scorers verify only
   // the candidate, through the same bounded protocol as window fill.
   bool acceptsProbe(int32_t doc) {
+    if (exact != nullptr) return accepted.get(doc);
     assert(probeEnums.size() == scorers.size());
     for (size_t i = 0; i < scorers.size(); i++) {
       DocsFreqEnum* docsEnum = probeEnums[i];
@@ -3141,7 +3249,13 @@ public:
   void intersect(std::span<uint64_t> bits, int32_t base) {
     if (!probeMode) {
       assert(base == windowStart);
-      bitIntersection.intersect(bits);
+      if (exact == nullptr) bitIntersection.intersect(bits);
+      else accepted.intersect(bits, base, windowEnd);
+      return;
+    }
+    if (exact != nullptr) {
+      int32_t maxDoc = ((const BitDocSet*) exact)->bits().size();
+      accepted.intersect(bits, base, base + std::min((int32_t) bits.size() * 64, maxDoc - base));
       return;
     }
     for (size_t i = 0; i < scorers.size(); i++) {

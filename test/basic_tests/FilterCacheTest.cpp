@@ -49,6 +49,8 @@
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/ops/RootOp.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/Directory.h"
@@ -4762,6 +4764,28 @@ TEST(FilterCacheTest, factsStayWithTheirReader) {
   EXPECT_EQ(0u, cache.metadataBytesUsed());
 }
 
+// The entry of a fact is no reason to keep a set as well.
+TEST(FilterCacheTest, factsAdmitNoSets) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 3;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, 1, segments);
+  for (auto scope : {FilterKeyScope::SEGMENT_STABLE, FilterKeyScope::READER_STABLE}) {
+    FilterKey key("scope-" + std::to_string((int)scope));
+    auto admissions = cache.counters().admissions;
+    for (int i = 0; i < 3; i++) {
+      FilterCache::UseRegistry request(cache, 1, 1, segments);
+      auto* use = request.get(key, scope);
+      EXPECT_EQ(i > 0, use->loadFact() != nullptr);
+      if (i == 0) use->storeFact(std::make_shared<Number>(7));
+      EXPECT_EQ(i == 2, use->wasAdmitted());
+    }
+    EXPECT_EQ(admissions + 1, cache.counters().admissions);
+  }
+  cache.validateForTest();
+}
+
 // A set is not given up for facts, however long nobody has asked for it.
 TEST(FilterCacheTest, factsGoBeforeSets) {
   FilterCacheConfig config = testConfig();
@@ -6465,6 +6489,7 @@ TEST(FilterCacheIntegrationTest,
     int64_t multiTermEngagements = 0;
     int64_t postingsFeedEngagements = 0;
     int64_t termFeedEngagements = 0;
+    int64_t termPostingsWindows = 0;
   };
   enum class QueryShape {
     ONE_TERM,
@@ -6573,6 +6598,7 @@ TEST(FilterCacheIntegrationTest,
         SkipStats::filteredConjBatchPostingsFeedEngagements;
     result.termFeedEngagements =
         SkipStats::candidateTermFeedEngagements;
+    result.termPostingsWindows = SkipStats::termPostingsLeadWindows;
     return result;
   };
 
@@ -6628,9 +6654,8 @@ TEST(FilterCacheIntegrationTest,
   EXPECT_EQ(maskPruned.ids, postingsPruned.ids);
   EXPECT_EQ(maskPruned.scores, postingsPruned.scores);
 
-  // A rare scoring term reverses ownership: its docs-only postings feed is
-  // cheaper than the filter, while an independent cursor scores the lead
-  // survivors and the original scoring cursors retain whole-window bounds.
+  // A rare term can own the docs-only feed of a multi-clause body. A lone
+  // scoring term uses its own competitive windows with either filter source.
   auto verifyTermLead = [&](QueryShape shape, bool multiTerm) {
     run(cachedNode, "semidense", true, false, false, shape);
     run(cachedNode, "semidense", true, false, false, shape);
@@ -6642,13 +6667,15 @@ TEST(FilterCacheIntegrationTest,
         uncachedNode, "semidense", true, false, true, shape);
 
     EXPECT_EQ(100u, cachedTermLead.ids.size());
-    EXPECT_GT(cachedTermLead.batchEngagements, 0);
+    EXPECT_EQ(multiTerm, cachedTermLead.batchEngagements > 0);
     EXPECT_EQ(multiTerm, cachedTermLead.multiTermEngagements > 0);
-    EXPECT_GT(cachedTermLead.termFeedEngagements, 0);
+    EXPECT_EQ(multiTerm, cachedTermLead.termFeedEngagements > 0);
+    EXPECT_EQ(!multiTerm, cachedTermLead.termPostingsWindows > 0);
     EXPECT_EQ(0, cachedTermLead.postingsFeedEngagements);
-    EXPECT_GT(postingsTermLead.batchEngagements, 0);
+    EXPECT_EQ(multiTerm, postingsTermLead.batchEngagements > 0);
     EXPECT_EQ(multiTerm, postingsTermLead.multiTermEngagements > 0);
-    EXPECT_GT(postingsTermLead.termFeedEngagements, 0);
+    EXPECT_EQ(multiTerm, postingsTermLead.termFeedEngagements > 0);
+    EXPECT_EQ(!multiTerm, postingsTermLead.termPostingsWindows > 0);
     EXPECT_EQ(0, postingsTermLead.postingsFeedEngagements);
     EXPECT_EQ(0, maskTermLead.batchEngagements);
     EXPECT_EQ(0, maskTermLead.multiTermEngagements);
@@ -8237,9 +8264,10 @@ TEST(DocSetScorerTest, windowFilterSupportsBitsetAndArray) {
     QueryPrep::DocSetScorer scorer(&docs, 192);
     std::array<Query::Scorer*, 1> scorers{&scorer};
     WindowFilter filter(pool, scorers);
-    EXPECT_EQ(1, filter.prepare(1, 64));
+    EXPECT_TRUE(filter.prepare(1, 64));
     EXPECT_TRUE(filter.accepts(3));
-    EXPECT_EQ(2, filter.prepare(64, 130));
+    EXPECT_TRUE(filter.prepare(64, 130));
+    EXPECT_FALSE(filter.accepts(64));
     EXPECT_TRUE(filter.accepts(65));
     EXPECT_TRUE(filter.accepts(129));
   };
@@ -8881,6 +8909,76 @@ TEST(FilterCacheIntegrationTest, membershipProjectionCachesScoreOnlyAndMembershi
   EXPECT_EQ(uncachedDisjunction, run(false));
   EXPECT_GT(cache->counters().readerStableHits,
             afterReaderBuild.readerStableHits);
+}
+
+// A filter prepared in a group that a failed sibling has cancelled loses the
+// segments whose tasks never start. The partial value must not be cached.
+TEST(FilterCacheIntegrationTest, filterCutShortByFailedSiblingIsNotCached) {
+  using namespace luxir::test;
+  LuxirNode node;
+  constexpr std::string_view collection = "filter_cache_cut_short";
+  CollectionHelper helper(node, collection);
+  installVectorSchema(helper.collection());
+  auto cacheConfig = testConfig();
+  cacheConfig.admissionThreshold = 1;
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(cacheConfig);
+  helper.getIndexWriter()->setMergeFactor(100);
+  // Each of the six segments holds one of the six nearest documents.
+  for (int segment = 0; segment < 6; segment++) {
+    std::vector<Doc> docs;
+    for (int n = segment; n < 60; n += 6) {
+      docs.push_back(flatdoc("id", "d" + std::to_string(n), "cat_s", n % 2 ? "odd" : "even",
+                             "embedding_v", std::vector<float>{(float)n, 0}));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  std::atomic<bool> armed{false}, preparing{false}, cancelled{false};
+  auto waitFor = [](auto&& done) {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    return done();
+  };
+  Signal::listen("searchRootChildStart", [&](void* calc, void*, void*) -> void* {
+    if (!armed) return nullptr;
+    if (static_cast<SearchOp::Calculator*>(calc)->getOp().name == "bad") {
+      waitFor([&] { return preparing.load(); });
+      throw RequestError("sibling failed");
+    }
+    preparing = true;
+    cancelled = waitFor([] { return oneapi::tbb::is_current_task_group_canceling(); });
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("searchRootChildStart"); });
+  auto run = [&](const std::string& ops, int32_t maxParallel) {
+    auto request = localReq(node.getSearchEngine());
+    parseQueryRequest("{\"ops\":{" + ops + "}}", request->rawRequest(), request->mr);
+    request->collection(collection);
+    request->execute(maxParallel);
+    std::vector<std::string> ids;
+    if (!request->ok()) return std::vector<std::string>{request->errorMsg()};
+    for (const auto& doc : request->getDocs("q")) ids.push_back(std::get<std::string>(*find(doc, "id")));
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+
+  const std::string knn = R"({"knn":{"field":"embedding_v","query":[0,0],"k":6,"exact":true}})";
+  const std::string both = R"({"boolean":{"required":[)" + knn
+      + R"(],"filter":[{"match":{"field":"cat_s","val":"even"}}]}})";
+  for (const auto& [filter, expected] : {
+           std::pair{knn, std::vector<std::string>{"d0", "d1", "d2", "d3", "d4", "d5"}},
+           std::pair{both, std::vector<std::string>{"d0", "d10", "d2", "d4", "d6", "d8"}}}) {
+    SCOPED_TRACE(filter);
+    armed = true;
+    preparing = cancelled = false;
+    std::string q = R"("q":{"top_docs":{"query":{"all":true},"limit":-1,"fields":["id"],"filter":[)" + filter + "]}}";
+    auto failed = run(q + R"(,"bad":{"top_docs":{"query":{"all":true}}})", -1);
+    ASSERT_EQ(1u, failed.size());
+    EXPECT_NE(std::string::npos, failed[0].find("sibling failed")) << failed[0];
+    EXPECT_TRUE(cancelled);
+    armed = false;
+    EXPECT_EQ(expected, run(q, 1));
+  }
 }
 
 TEST(FilterCacheIntegrationTest, minMatchFilterCachesDistinctDuplicatePatterns) {

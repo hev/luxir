@@ -91,7 +91,8 @@ public:
                std::span<const FileDescriptor> files = {}, bool bound = false);
 
   const std::string& name() const { return mapName; }
-  // The map, reading it on the first call; null if it is unreadable.
+  // The map, reading it on the first call; null if it is unreadable.  A lack of
+  // memory propagates and leaves it to be read again.
   const SourceMap* sourceMap() const;
 
   // Whether the map loaded (its files may still be missing); reads it on the first call.
@@ -165,6 +166,7 @@ public:
 private:
   struct OpenFile {
     std::shared_ptr<InputFile> input;
+    std::atomic<bool>* readerFailed = nullptr;  // the reader's `failed`
     // Pins the whole file while `reader` views it; null when read by range.
     mutable std::unique_ptr<ResourceReadScope> whole;
     mutable OnceFlag parsed;
@@ -179,6 +181,9 @@ private:
   static void loadMaps(std::span<const Prefetch> segments);
   static void openFiles(std::span<const std::pair<const OpenFile*, const std::string*>> unread);
 
+  // sourceMap() for a prefetch: any failure is left for the fetch.
+  const SourceMap* mapToPrefetch() const noexcept;
+
   // Reads the map and matches each file it names to an open handle, opening
   // the ones not opened yet.
   void load() const;
@@ -187,7 +192,7 @@ private:
   const int32_t maxDoc;
   mutable std::atomic<std::shared_ptr<InputFile>> mapInput;  // released once the map is read
   bool opened = true;                   // every handle taken at construction opened
-  mutable std::atomic<bool> failed{false};  // load() found the map or a file missing or unreadable
+  mutable std::atomic<bool> failed{false};  // the map or a file was found missing or unreadable
   // Source files opened at construction, by name, until load() claims them.
   mutable std::vector<std::pair<std::string, std::shared_ptr<InputFile>>> pending;
   mutable OnceFlag loaded;

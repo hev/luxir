@@ -34,6 +34,8 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/ops/RootOp.h"
+#include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/server/JsonRequest.h"
@@ -1753,6 +1755,25 @@ TEST_F(KnnBooleanDomainTest, structuralTopDocsInheritAndResetExtraDomains) {
   expectDomainIds(*ops.at("reset")->docList(), {"3"});
 }
 
+TEST_F(KnnBooleanDomainTest, pinnedListSharesPreparedFilterWithRanking) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"all_s:t","sort":"rank_i asc","fields":["id"],"count_limit":-1,
+      "filter":[{"knn":{"field":"body_v","query":[0,0],"k":2,"exact":true}}],
+      "pins":["1","3"],"explain_pins":true})", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"1", "0"}), resultIds(*req));
+  EXPECT_EQ(0, req->docList()->found_pinned);
+  auto pins = req->docList()->pins;
+  ASSERT_EQ(2u, pins.size());
+  EXPECT_EQ(1, pins[0].at);
+  EXPECT_EQ(api::PinResult::DropReason::FILTER, pins[1].dropped);
+  auto& root = static_cast<RootOp::Calc*>(req->rootCalc.get())->getOp();
+  auto& list = static_cast<TopDocsReq&>(*root.subOps.at("q"));
+  EXPECT_EQ(1u, list.filterWeights.size());
+  EXPECT_TRUE(list.foldedPinFilterWeights.empty());
+}
+
 TEST_F(KnnBooleanDomainTest, fullFiltersReuseReaderStableMembership) {
   TopDocsFilterFoldGuard separateFilters(true);
   std::string query = R"({"boolean":{"required":["all_s:t"],
@@ -2453,6 +2474,44 @@ TEST_F(KnnQueryTest, filteredCoverageBudgetAndCaps) {
   EXPECT_EQ(live.lists, liveScaled.lists);
   EXPECT_EQ(live.live, liveScaled.live);
   EXPECT_DOUBLE_EQ(live.budget, liveScaled.budget);
+}
+
+TEST_F(KnnQueryTest, filterFillingOneSegmentKeepsTheMergedEffort) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  SearchOverridesGuard saved(KnnQuery::statsForTests);
+  CollectionHelper h("main");
+  h.getIndexWriter()->setAutomaticMerges(false);
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(16, 2, 2), 4);
+  std::mt19937 rng(32);
+  std::normal_distribution<float> gauss;
+  for (int seg = 0; seg < 4; seg++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 256; i++) docs.push_back(flatdoc("id", std::to_string(seg * 256 + i),
+        "keep_s", seg == 0 ? "yes" : "no",
+        "embedding_v", std::vector<float>{gauss(rng), gauss(rng), gauss(rng), gauss(rng)}));
+    h.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  auto budget = [&](bool filter, size_t segments) {
+    EXPECT_EQ(segments, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+    KnnQuery::Stats stats;
+    KnnQuery::statsForTests = &stats;
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& cur = req->collection("main").topDocs();
+    configKnn(cur, "embedding_v", {0, 0, 0, 0}, 5, 0, 12, false, 0);
+    if (filter) addMatchFilter(cur, "keep_s", "yes");
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    KnnQuery::statsForTests = nullptr;
+    return stats.initialBudget.load();
+  };
+  h.commit({"*"});
+  double plain = budget(false, 4), split = budget(true, 4);
+  EXPECT_DOUBLE_EQ(std::min(1.0, plain * std::sqrt(2.0)), split);
+  CollectionHelper::UpdateBuilder merge;
+  h.submit(merge.commit(true, 1));
+  h.commit({"*"});
+  EXPECT_DOUBLE_EQ(split, budget(true, 1));
 }
 
 TEST_F(KnnQueryTest, exactWitnessesDoNotReplaceFilteredCoverage) {
@@ -5992,10 +6051,13 @@ TEST_F(KnnQueryTest, rabitqScorerScanMatchesFaissComputer) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
   SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::forceFaissRaBitQ, KnnQuery::tuning.selector);
-  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) for (int32_t dims : {100, 384}) {
+  // Code bits 2 and 4 take the scorer for the 1-bit gate and FAISS for the
+  // full score of its survivors; 2 is the automatic width below 384 dims.
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) for (int32_t dims : {100, 384})
+      for (int32_t bits : {1, 2, 4}) {
     CollectionHelper h("main");
     h.clear();
-    installVecSchema(h.collection(), metric, rabitqAnn(4), dims);
+    installVecSchema(h.collection(), metric, rabitqAnn(4, bits), dims);
     std::mt19937 rng((uint32_t)dims);
     for (int i = 0; i < 1200; i++)
       h.index(flatdoc("id", std::to_string(i), "keep_s", i % 3 == 0 ? "yes" : "no",
@@ -6006,7 +6068,8 @@ TEST_F(KnnQueryTest, rabitqScorerScanMatchesFaissComputer) {
       if (deletes) h.deleteByIds({"0", "6", "900"}, UpdateMessage::COMMIT);
       // No selector or rank liveness, resolve, folded bitmap; interval and bounded.
       for (int mode : {0, 1, 2}) for (int refine : {0, 40}) {
-        SCOPED_TRACE(::testing::Message() << (int)metric << '/' << dims << '/' << deletes << '/' << mode << '/' << refine);
+        SCOPED_TRACE(::testing::Message() << (int)metric << '/' << dims << '/' << bits << '/' << deletes << '/' << mode
+                                          << '/' << refine);
         KnnQuery::tuning.selector = mode == 2 ? KnnPlanner::Selector::FOLD : KnnPlanner::Selector::RESOLVE;
         std::vector<std::string> ids[2];
         std::vector<uint32_t> scores[2];
@@ -6042,6 +6105,16 @@ TEST_F(KnnQueryTest, rabitqScorerScanMatchesFaissComputer) {
                            &VectorSearchWork::resolveIdentity, &VectorSearchWork::selectorBitmap, &VectorSearchWork::selectorNone,
                            &VectorSearchWork::bitProbes, &VectorSearchWork::listSetups})
           EXPECT_EQ(stats[1].work.*field, stats[0].work.*field);
+        // Each kernel's 1-bit estimates gate the full scores: every scanned
+        // code is rejected or scored in full, and some are rejected. The two
+        // counts differ by the rows whose estimates straddle the gate.
+        for (const auto& stat : stats) {
+          EXPECT_EQ(bits > 1 ? stat.work.oneBitScores : 0, stat.work.gateRejections + stat.work.extraBitScores);
+          EXPECT_EQ(bits > 1, stat.work.extraBitScores > 0);
+          EXPECT_EQ(bits > 1, stat.work.gateRejections > 0);
+        }
+        EXPECT_NEAR((double)stats[1].work.extraBitScores, (double)stats[0].work.extraBitScores,
+                    0.02 * (double)stats[0].work.oneBitScores);
         // Scan/selector work is fixed by coverage; interval seed/remaining
         // reads depend on approximate cuts and may change by a few candidates.
         for (const auto& stat : stats) {
@@ -6807,7 +6880,10 @@ TEST_F(KnnQueryTest, examinedSamplingSlackAvoidsExtraBreadth) {
   EXPECT_FALSE(rounds[0].result.breadthExhausted);
 }
 
-TEST_F(KnnQueryTest, documentCompletionPreservesSatisfiedPool) {
+// Completing segment 0 exactly leaves the scan fraction of segment 1 as it was:
+// its share of the lists is not all scanned yet, and the next round scans the
+// rest of it without repeating a list or folding the domain again.
+TEST_F(KnnQueryTest, documentCompletionPreservesScannedPool) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
   SearchOverridesGuard saved(KnnQuery::tuning, KnnQuery::statsForTests);
@@ -6846,10 +6922,13 @@ TEST_F(KnnQueryTest, documentCompletionPreservesSatisfiedPool) {
       EXPECT_EQ(expected, resultIds(*req));
       ASSERT_EQ(1u, stats.completions.size());
       EXPECT_EQ(0, stats.completions[0].segment);
-      ASSERT_EQ(2u, rounds.size());
-      EXPECT_EQ(VectorSearchRound::COMPLETION, rounds.back().kind);
-      EXPECT_EQ(0, rounds.back().result.work.physicalEntries);
-      EXPECT_EQ(1, stats.segmentWork[1].ivfRounds);
+      ASSERT_EQ(3u, rounds.size());
+      EXPECT_EQ(VectorSearchRound::COMPLETION, rounds[1].kind);
+      EXPECT_EQ(0, rounds[1].result.work.physicalEntries);
+      EXPECT_EQ(VectorSearchRound::BREADTH, rounds[2].kind);
+      EXPECT_GE(rounds[2].result.coveredFraction, rounds[0].target);
+      EXPECT_EQ(2, stats.segmentWork[1].ivfRounds);
+      EXPECT_LE(stats.segmentWork[1].physicalEntries, 1025); // No list twice.
       EXPECT_EQ(1, stats.segmentWork[1].foldDocs); // The one-doc complement.
       EXPECT_EQ(17, stats.segmentWork[1].foldWords); // One fold, no reopening.
     }

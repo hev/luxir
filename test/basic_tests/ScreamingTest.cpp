@@ -1029,6 +1029,48 @@ TEST_F(ScreamingTest, selectSingleValue) {
   ASSERT_EQ(bs.select(0), 0xabcdef);
 }
 
+TEST_F(ScreamingTest, openBitSetFlipStopsAtWordCount) {
+  using Bits = screaming::OpenBitSet<128, uint64_t, int32_t>;
+  uint64_t words[2] = {0, 5};
+  Bits bits(words);
+  bits.flip(0);
+  EXPECT_EQ(words[0], 0ULL);
+  EXPECT_EQ(words[1], 5ULL);
+  bits.flip(1);
+  EXPECT_EQ(words[0], ~0ULL);
+  EXPECT_EQ(words[1], 5ULL);
+  bits.flip();
+  EXPECT_EQ(words[0], 0ULL);
+  EXPECT_EQ(words[1], ~5ULL);
+}
+
+TEST_F(ScreamingTest, fixedBitSetFlip) {
+  constexpr uint64_t guard = 0x123456789abcdef0ULL;
+  uint64_t words[3] = {0, 0, guard};
+  screaming::FixedBitSet bits(words, 100);
+  uint64_t used = (1ULL << 36) - 1;
+  bits.flip(0);
+  EXPECT_EQ(words[0], 0ULL);
+  EXPECT_EQ(words[1], 0ULL);
+  bits.flip(1);
+  EXPECT_EQ(words[0], ~0ULL);
+  EXPECT_EQ(words[1], 0ULL);
+  bits.flip();
+  EXPECT_EQ(words[0], 0ULL);
+  EXPECT_EQ(words[1], used);
+  bits.flip(2);
+  EXPECT_EQ(words[0], ~0ULL);
+  EXPECT_EQ(words[1], 0ULL);
+  bits.flip();
+  EXPECT_EQ(bits.card(), 36);
+  EXPECT_EQ(words[2], guard);
+
+  uint64_t full = 5;
+  screaming::FixedBitSet(&full, 64).flip();
+  EXPECT_EQ(full, ~5ULL);
+  screaming::FixedBitSet(nullptr, 0).flip();
+}
+
 TEST_F(ScreamingTest, ramFixedBitSet) {
   // Test with all bits initially false
   {
@@ -1174,6 +1216,12 @@ TEST_F(ScreamingTest, ramFixedBitSetRandom) {
       EXPECT_EQ(bitset.nextClearBit(startIdx), expected);
     }
   }
+}
+
+// A size that is a multiple of 64 has no word to read at index == size().
+TEST_F(ScreamingTest, nextClearBitAtSize) {
+  screaming::FixedBitSet empty(nullptr, 0);
+  EXPECT_EQ(empty.nextClearBit(0), screaming::FixedBitSet::MAX_INDEX);
 }
 
 // visitZeroes/visitOnes word-walkers: edge bits 0 and 63, all-zero and
